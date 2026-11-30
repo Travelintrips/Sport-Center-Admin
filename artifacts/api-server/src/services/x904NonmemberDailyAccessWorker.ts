@@ -443,8 +443,8 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       -- Verified paid grants cover both VIS cards and ordinary nonmember PINs.
       -- The card allowlist must not silently exclude verified PIN bookings.
     AND (NOT ${expiryOnly} OR (a.activated_at IS NOT NULL AND (
-      LEAST(a.expires_at,a.activated_at+interval '12 hours',
-        ((a.activated_at AT TIME ZONE 'Asia/Jakarta')::date+time '23:00') AT TIME ZONE 'Asia/Jakarta') <= ${now}
+      (CASE WHEN a.access_policy='court_slot' THEN a.expires_at ELSE LEAST(a.expires_at,a.activated_at+interval '12 hours',
+        ((a.activated_at AT TIME ZONE 'Asia/Jakarta')::date+time '23:00') AT TIME ZONE 'Asia/Jakarta') END) <= ${now}
       OR p.status::text IS DISTINCT FROM 'confirmed'
     )))
     ORDER BY CASE WHEN a.activated_at IS NOT NULL AND

@@ -172,6 +172,7 @@ suite(
         "20261102_x904_nonmember_verified_activation_clock.sql",
         "20261105_x904_nonmember_2300_wib_cutoff.sql",
         "20261116_x904_gym_day_admission_clock.sql",
+        "20261130_x904_court_slot_access_clock.sql",
         "20261107_x904_review_required_not_live.sql",
         "20261106_x904_guest_pin_payment_review_guard.sql",
         "20261116_x904_verified_self_pin_auto_payment.sql",
