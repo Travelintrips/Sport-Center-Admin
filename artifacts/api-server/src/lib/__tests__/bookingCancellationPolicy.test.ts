@@ -35,8 +35,21 @@ describe("universal booking cancellation policy", () => {
       .toEqual({ allowed: false, kind: "company_invoice" });
   });
 
-  it("blocks operationally final statuses", () => {
-    for (const status of ["completed", "refunded", "expired", "rejected", "paid", "confirmed", "waiting_confirmation"]) {
+  it("allows expired bookings only when all payment, invoice, and usage guards are clear", () => {
+    expect(evaluateBookingCancellation({ ...base, bookingStatuses: ["expired"] }))
+      .toEqual({ allowed: true });
+    expect(evaluateBookingCancellation({ ...base, bookingStatuses: ["expired"], paymentStatuses: ["pending"] }))
+      .toEqual({ allowed: false, kind: "payment_pending" });
+    expect(evaluateBookingCancellation({ ...base, bookingStatuses: ["expired"], paymentStatuses: ["confirmed"] }))
+      .toEqual({ allowed: false, kind: "payment_confirmed" });
+    expect(evaluateBookingCancellation({ ...base, bookingStatuses: ["expired"], invoiceNumbers: ["INV/SC/2026/001"] }))
+      .toEqual({ allowed: false, kind: "company_invoice" });
+    expect(evaluateBookingCancellation({ ...base, bookingStatuses: ["expired"], hasCheckIn: true }))
+      .toEqual({ allowed: false, kind: "booking_used" });
+  });
+
+  it("continues to block operationally final statuses", () => {
+    for (const status of ["completed", "refunded", "rejected", "paid", "confirmed", "waiting_confirmation"]) {
       expect(evaluateBookingCancellation({ ...base, bookingStatuses: [status] }))
         .toEqual({ allowed: false, kind: "terminal_status" });
     }
