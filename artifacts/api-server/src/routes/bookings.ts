@@ -4066,16 +4066,18 @@ router.patch("/bookings/:id", adminMiddleware, async (req, res) => {
           membershipPaymentStatuses: membershipPayments.map((payment) => String(payment.status)),
           invoiceNumbers: linkedInvoices.map((invoice) => invoice.invoiceNumber),
           groupStatus: groupRecord?.status ? String(groupRecord.status) : null,
+          hasCheckIn: activeRows.some((row) => row.checkedInAt != null),
         });
         if (!decision.allowed) {
           if (decision.kind === "terminal_status") {
             return {
               kind: "terminal_status" as const,
               orders: activeRows.filter((row) =>
-                ["completed", "refunded", "expired", "rejected", "paid", "confirmed", "waiting_confirmation"].includes(row.status),
+                ["completed", "refunded", "rejected", "paid", "confirmed", "waiting_confirmation"].includes(row.status),
               ).map((row) => row.orderNumber),
             };
           }
+          if (decision.kind === "booking_used") return { kind: "booking_used" as const };
           if (decision.kind === "payment_confirmed") return { kind: "payment_confirmed" as const };
           if (decision.kind === "payment_pending") return { kind: "payment_pending" as const, paymentCount: paymentRows.length };
           if (decision.kind === "membership_payment") return { kind: "membership_payment_exists" as const, paymentCount: membershipPayments.length };
@@ -4134,6 +4136,13 @@ router.patch("/bookings/:id", adminMiddleware, async (req, res) => {
         res.status(409).json({
           code: "BOOKING_CANCELLATION_REQUIRES_REFUND_OR_REVIEW",
           error: `Pembatalan langsung ditolak karena ada booking berstatus selesai/refund/kedaluwarsa: ${cancellation.orders.join(", ")}. Periksa prosedur refund atau audit terlebih dahulu.`,
+        });
+        return;
+      }
+      if (cancellation.kind === "booking_used") {
+        res.status(409).json({
+          code: "BOOKING_CANCELLATION_AFTER_CHECKIN_BLOCKED",
+          error: "Booking sudah digunakan/check-in. Pembatalan langsung ditolak; periksa prosedur koreksi atau refund.",
         });
         return;
       }

@@ -23,5 +23,7 @@ describe("universal booking cancellation route contract", () => {
     expect(statusRoute).toContain("paymentsTable.status");
     expect(statusRoute).toContain("companyInvoiceItemsTable");
     expect(statusRoute).toContain("membershipPaymentsTable");
+    expect(statusRoute).toContain("hasCheckIn: activeRows.some((row) => row.checkedInAt != null)");
+    expect(statusRoute).toContain("BOOKING_CANCELLATION_AFTER_CHECKIN_BLOCKED");
   });
 });
