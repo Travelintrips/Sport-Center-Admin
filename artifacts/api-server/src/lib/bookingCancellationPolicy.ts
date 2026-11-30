@@ -1,6 +1,7 @@
 export type BookingCancellationDecision =
   | { allowed: true }
   | { allowed: false; kind: "terminal_status" }
+  | { allowed: false; kind: "booking_used" }
   | { allowed: false; kind: "payment_confirmed" }
   | { allowed: false; kind: "payment_pending" }
   | { allowed: false; kind: "membership_payment" }
@@ -17,9 +18,14 @@ export function evaluateBookingCancellation(input: {
   membershipPaymentStatuses: string[];
   invoiceNumbers: string[];
   groupStatus?: string | null;
+  hasCheckIn?: boolean;
 }): BookingCancellationDecision {
+  if (input.hasCheckIn) return { allowed: false, kind: "booking_used" };
+
+  // Expired is an operational timeout, not proof of payment or facility use.
+  // It may be cancelled administratively only after all financial guards below pass.
   if (input.bookingStatuses.some((status) =>
-    ["completed", "refunded", "expired", "rejected"].includes(status),
+    ["completed", "refunded", "rejected"].includes(status),
   )) {
     return { allowed: false, kind: "terminal_status" };
   }
