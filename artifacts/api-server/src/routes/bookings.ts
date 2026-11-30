@@ -4066,6 +4066,7 @@ router.patch("/bookings/:id", adminMiddleware, async (req, res) => {
           membershipPaymentStatuses: membershipPayments.map((payment) => String(payment.status)),
           invoiceNumbers: linkedInvoices.map((invoice) => invoice.invoiceNumber),
           groupStatus: groupRecord?.status ? String(groupRecord.status) : null,
+          hasCheckIn: activeRows.some((row) => row.checkedInAt != null),
         });
         if (!decision.allowed) {
           if (decision.kind === "terminal_status") {
@@ -4134,6 +4135,13 @@ router.patch("/bookings/:id", adminMiddleware, async (req, res) => {
         res.status(409).json({
           code: "BOOKING_CANCELLATION_REQUIRES_REFUND_OR_REVIEW",
           error: `Pembatalan langsung ditolak karena ada booking berstatus selesai/refund/kedaluwarsa: ${cancellation.orders.join(", ")}. Periksa prosedur refund atau audit terlebih dahulu.`,
+        });
+        return;
+      }
+      if (cancellation.kind === "booking_used") {
+        res.status(409).json({
+          code: "BOOKING_CANCELLATION_AFTER_CHECKIN_BLOCKED",
+          error: "Booking sudah digunakan/check-in. Pembatalan langsung ditolak; periksa prosedur koreksi atau refund.",
         });
         return;
       }
