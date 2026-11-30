@@ -13,7 +13,7 @@ import { releaseExpiredUnusedVisReservations } from "./x904VisUnusedReservationC
 // simulated confirmation time. A wall-clock now() fixture would unpredictably
 // fall after closing and invalidate 06:00–23:00 operating-hours assertions.
 const url = process.env.X904_NONMEMBER_ISOLATED_PG_URL;
-if (!url || !/^postgres(?:ql)?:\/\/[^@/]+@127\.0\.0\.1:5544[45]\/x904_nonmember(?:_safe[0-9]?)?(?:\?|$)/.test(url)) throw new Error("NONMEMBER_ISOLATED_DATABASE_REQUIRED");
+if (!url || !/^postgres(?:ql)?:\/\/[^@/]+@127\.0\.0\.1:5544[457]\/x904_nonmember(?:_safe[0-9]?)?(?:\?|$)/.test(url)) throw new Error("NONMEMBER_ISOLATED_DATABASE_REQUIRED");
 const pool = new pg.Pool({ connectionString: url, max: 2 });
 const db = drizzle(pool);
 const run = (query: string, params?: unknown[]) => pool.query(query, params);
@@ -23,13 +23,14 @@ const migration = readFileSync("migrations/20261031_x904_nonmember_daily_access.
 const activationClockMigration = readFileSync("migrations/20261102_x904_nonmember_verified_activation_clock.sql","utf8");
 const businessHoursMigration = readFileSync("migrations/20261105_x904_nonmember_2300_wib_cutoff.sql","utf8");
 const liveAccessIndexMigration = readFileSync("migrations/20261107_x904_review_required_not_live.sql","utf8");
+const courtClockMigration = readFileSync("migrations/20261130_x904_court_slot_access_clock.sql","utf8");
 
 beforeAll(async () => {
   await run("CREATE SCHEMA sport_center");
   await run(`CREATE TABLE sport_center.users(id int primary key,name text,registration_source text,account_status text,email text,password_hash text,role text NOT NULL DEFAULT 'customer');
     CREATE TABLE sport_center.audit_logs(id serial primary key,user_id int,user_name text,user_role text,action text NOT NULL,entity text,entity_id int,"before" jsonb,"after" jsonb,ip_address text,user_agent text,created_at timestamptz DEFAULT now());
     CREATE TABLE sport_center.gym_x904_member_mapping(membership_id int,user_pin text,device_serial text,status text);
-    CREATE TABLE sport_center.sport_bookings(id int primary key, booking_date text NOT NULL DEFAULT '2026-11-06', start_time text NOT NULL DEFAULT '06:00', source text, notes text, status text NOT NULL DEFAULT 'confirmed');
+    CREATE TABLE sport_center.sport_bookings(id int primary key, booking_date text NOT NULL DEFAULT '2026-11-06', start_time text NOT NULL DEFAULT '06:00', end_time text NOT NULL DEFAULT '07:00', facility_id int NOT NULL DEFAULT 6, source text, notes text, status text NOT NULL DEFAULT 'confirmed');
     CREATE TABLE sport_center.sport_payments(id int primary key,booking_id int references sport_center.sport_bookings(id),status text,confirmed_at timestamptz,paid_at timestamptz);
     CREATE TABLE sport_center.gym_x904_access_snapshots(snapshot_id bigserial primary key,device_serial text,observed_at timestamptz,user_count int,users jsonb);
     CREATE TABLE sport_center.x904_user_commands(
@@ -46,6 +47,7 @@ beforeAll(async () => {
   await run(businessHoursMigration);
   await run(readFileSync("migrations/20261116_x904_gym_day_admission_clock.sql","utf8"));
   await run(liveAccessIndexMigration);
+  await run(courtClockMigration);
   // Supabase roles are absent from bare PostgreSQL; create only in isolated fixture.
   await run("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='anon') THEN CREATE ROLE anon; END IF; END $$");
   await run("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='authenticated') THEN CREATE ROLE authenticated; END IF; END $$");
