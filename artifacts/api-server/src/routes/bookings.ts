@@ -4073,10 +4073,11 @@ router.patch("/bookings/:id", adminMiddleware, async (req, res) => {
             return {
               kind: "terminal_status" as const,
               orders: activeRows.filter((row) =>
-                ["completed", "refunded", "expired", "rejected", "paid", "confirmed", "waiting_confirmation"].includes(row.status),
+                ["completed", "refunded", "rejected", "paid", "confirmed", "waiting_confirmation"].includes(row.status),
               ).map((row) => row.orderNumber),
             };
           }
+          if (decision.kind === "booking_used") return { kind: "booking_used" as const };
           if (decision.kind === "payment_confirmed") return { kind: "payment_confirmed" as const };
           if (decision.kind === "payment_pending") return { kind: "payment_pending" as const, paymentCount: paymentRows.length };
           if (decision.kind === "membership_payment") return { kind: "membership_payment_exists" as const, paymentCount: membershipPayments.length };
