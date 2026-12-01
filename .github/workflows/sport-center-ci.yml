@@ -165,6 +165,9 @@ jobs:
       - name: Verify posted settlement correction planner never authorizes financial writes
         run: node --test scripts/qa/posted-settlement-correction-plan.test.mjs
 
+      - name: Verify Issue 886 balanced compensation preview remains nonposting
+        run: node --test scripts/qa/qris-posted-compensation-ledger-886.test.mjs
+
 
       - name: Verify combined Gym receipt remains pending and single-counted
         run: node --test scripts/test-gym-combined-receipt-review.mjs
