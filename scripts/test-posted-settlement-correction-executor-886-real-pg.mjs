@@ -32,7 +32,7 @@ const sql=[
 "INSERT INTO public.approval_requests VALUES(901,1,5738,'Owner',now(),'approved','owner','{\"payment_id\":856,\"bank_mutation_id\":434462,\"purpose\":\"posted_qris_date_compensation_v1\"}'::jsonb,'sport_center','posted_settlement_correction')",
 "CREATE FUNCTION sport_center.guard_fixture_posted_journal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.status='posted' THEN RAISE EXCEPTION 'POSTED_JOURNAL_IMMUTABLE'; END IF; RETURN NEW; END; $$",
 "CREATE TRIGGER guard_posted_journal BEFORE UPDATE OR DELETE ON sport_center.accounting_journals FOR EACH ROW EXECUTE FUNCTION sport_center.guard_fixture_posted_journal()",
-"CREATE FUNCTION sport_center.fail_restate_fixture() RETURNS trigger LANGUAGE plpgsql AS $ BEGIN IF current_setting('qris886.force_restate_failure',true)='on' AND NEW.source_id LIKE '%:restate' THEN RAISE EXCEPTION 'INJECTED_RESTATE_FAILURE'; END IF; RETURN NEW; END; $",
+"CREATE FUNCTION sport_center.fail_restate_fixture() RETURNS trigger LANGUAGE plpgsql AS $qris886$ BEGIN IF current_setting('qris886.force_restate_failure',true)='on' AND NEW.source_id LIKE '%:restate' THEN RAISE EXCEPTION 'INJECTED_RESTATE_FAILURE'; END IF; RETURN NEW; END; $qris886$",
 "CREATE TRIGGER fail_restate_fixture BEFORE INSERT ON sport_center.accounting_journals FOR EACH ROW EXECUTE FUNCTION sport_center.fail_restate_fixture()"
 ];
 before(async()=>{await db.connect();for(const s of sql)await db.query(s);await db.query(migration);process.env.APP_ENV="development";process.env.POSTED_CORRECTION_DEV_WRITE_ENABLED="true"});
