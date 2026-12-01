@@ -9,6 +9,7 @@ const baseline = () => ({
     affectedPaymentId: 856, sourceSettlementDate: "2026-11-05",
     correctSettlementDate: "2026-11-04",
     removeFromWrongDatePreview: { gross: 300000, mdr: 2100, net: 297900 },
+    retainedPostedCohort: { gross: 630000, mdr: 4200, net: 625800 },
   },
   bankAccountCode: "1-1023-CST",
   mdrAccountCode: "5-3050-CST",
@@ -65,4 +66,13 @@ test("rejects nonsensical dates and unrepresentable amounts", () => {
   assert.throws(()=>planQrisDateCompensation(v),/QRIS_COMPENSATION_CORRECTION_PLAN_INVALID/);
   v=baseline();v.correctionPlan.removeFromWrongDatePreview.net=297900.001;
   assert.throws(()=>planQrisDateCompensation(v),/QRIS_COMPENSATION_INVALID_MONEY/);
+});
+
+
+test("rejects a balanced but unrelated source ledger that cannot preserve the three other payments", () => {
+  const input=baseline();
+  input.journalLines[0].amount=297900;
+  input.journalLines[1].amount=2100;
+  input.journalLines[2].amount=300000;
+  assert.throws(()=>planQrisDateCompensation(input),/QRIS_COMPENSATION_ORIGINAL_BATCH_LEDGER_MISMATCH/);
 });
