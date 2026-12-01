@@ -162,6 +162,10 @@ jobs:
       - name: Verify static QRIS diagnostic is read-only and reference-aware
         run: node --test scripts/test-qris-static-bank-match-dev.mjs
 
+      - name: Verify posted settlement correction planner never authorizes financial writes
+        run: node --test scripts/qa/posted-settlement-correction-plan.test.mjs
+
+
       - name: Verify combined Gym receipt remains pending and single-counted
         run: node --test scripts/test-gym-combined-receipt-review.mjs
 
