@@ -47,11 +47,11 @@ export async function executeApprovedDevCorrection(db, {
     }
 
     const prior=await db.query(
-      "SELECT id,correction_key,reverse_journal_id,restate_journal_id FROM sport_center.posted_settlement_correction_ledger WHERE payment_id=$1",
+      "SELECT id,correction_key,bank_mutation_id,reverse_journal_id,restate_journal_id FROM sport_center.posted_settlement_correction_ledger WHERE payment_id=$1",
       [sourcePaymentId],
     );
     if (prior.rows.length) {
-      if (prior.rows[0].correction_key !== correctionKey) {
+      if (prior.rows[0].correction_key !== correctionKey || Number(prior.rows[0].bank_mutation_id) !== bankMutationId) {
         throw new Error("POSTED_CORRECTION_PAYMENT_ALREADY_CORRECTED");
       }
       await db.query("COMMIT");done=true;
