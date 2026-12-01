@@ -28,16 +28,38 @@ export async function executeApprovedDevCorrection(db, {
     await db.query("SET LOCAL lock_timeout = '5s'");
     await db.query("SELECT pg_advisory_xact_lock(hashtext($1))",[correctionKey]);
 
+    // The ordinary admin-login OTP is never a financial posting permit.
+    // A verified, purpose-separated email OTP must bind all three immutable
+    // source identifiers to the same Owner approval and email address.
+    const otpPurpose = [
+      "posted-qris-date-compensation", "1", sourceBatchId,
+      sourcePaymentId, bankMutationId,
+    ].join(":");
     const approved = await db.query([
-      "SELECT id,company_id,doc_id,approved_by,approved_at,status,approver_role,metadata",
-      "FROM public.approval_requests WHERE id=$1 AND company_id=1",
-      "AND lower(module)='sport_center'",
-      "AND doc_type='posted_settlement_correction' AND doc_id=$2 FOR UPDATE",
-    ].join(" "),[approvalRequestId,sourceBatchId]);
+      "SELECT a.id,a.company_id,a.doc_id,a.approved_by,a.approved_at,",
+      "a.status,a.approver_role,a.approval_type,a.metadata,",
+      "o.email AS otp_email,o.verified_at AS otp_verified_at,",
+      "o.expires_at AS otp_expires_at,o.created_at AS otp_created_at",
+      "FROM public.approval_requests a",
+      "JOIN public.bizportal_email_otp_codes o",
+      "ON o.id::text=a.metadata->>'otpEvidenceId'",
+      "AND o.purpose=$3",
+      "AND lower(o.email)=lower(a.approved_by)",
+      "AND o.attempts<5 AND o.verified_at IS NOT NULL",
+      "AND o.verified_at>=o.created_at AND o.verified_at<=o.expires_at",
+      "AND o.verified_at<=a.approved_at",
+      "AND a.approved_at-o.verified_at<=interval '10 minutes'",
+      "WHERE a.id=$1 AND a.company_id=1",
+      "AND lower(a.module)='sport_center'",
+      "AND a.doc_type='posted_settlement_correction' AND a.doc_id=$2",
+      "FOR UPDATE OF a",
+    ].join(" "),[approvalRequestId,sourceBatchId,otpPurpose]);
     const auth=approved.rows[0];
     if (!auth || auth.status !== "approved" ||
         !["owner","super_admin"].includes(String(auth.approver_role||"").toLowerCase()) ||
-        !auth.approved_by || !auth.approved_at ||
+        auth.approval_type!=="signed_email_otp" ||
+        !auth.approved_by || !auth.approved_at || !auth.otp_verified_at ||
+        !auth.otp_email || String(auth.otp_email).toLowerCase()!==String(auth.approved_by).toLowerCase() ||
         Date.now()-new Date(auth.approved_at).getTime() > 30*60*1000 ||
         Date.now()-new Date(auth.approved_at).getTime() < 0 ||
         Number(auth.metadata?.payment_id)!==sourcePaymentId ||

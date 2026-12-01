@@ -19,7 +19,8 @@ const sql=[
 "CREATE TABLE sport_center.accounting_journal_lines(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,journal_id int,line_type text,account_code text,account_name text,amount numeric,description text,CONSTRAINT line_positive CHECK(amount>0),CONSTRAINT type_check CHECK(line_type IN ('debit','credit')))",
 "CREATE TABLE public.bank_mutations(id int PRIMARY KEY,company_id int,transaction_date date,amount numeric,status text,direction text,bank_account_id int,journal_entry_id int)",
 "CREATE TABLE public.company_bank_accounts(id int PRIMARY KEY,company_id int,is_active boolean,account_number text)",
-"CREATE TABLE public.approval_requests(id int PRIMARY KEY,company_id int,doc_id int,approved_by text,approved_at timestamptz,status text,approver_role text,metadata jsonb,module text,doc_type text)",
+"CREATE TABLE public.approval_requests(id int PRIMARY KEY,company_id int,doc_id int,approved_by text,approved_at timestamptz,status text,approver_role text,approval_type text,metadata jsonb,module text,doc_type text)",
+"CREATE TABLE public.bizportal_email_otp_codes(id bigint PRIMARY KEY,email text NOT NULL,purpose text NOT NULL,attempts int NOT NULL,created_at timestamptz NOT NULL,expires_at timestamptz NOT NULL,verified_at timestamptz)",
 "INSERT INTO sport_center.sport_bookings VALUES(1753,'SC-1707')",
 "INSERT INTO sport_center.sport_payments VALUES(856,1753,1,300000,2100,297900,'confirmed','unsettled','2026-11-04','mandiri_direct','1640006707220','qris'),(859,1753,1,300000,2100,297900,'confirmed','settled','2026-11-05','mandiri_direct','1640006707220','qris'),(860,1753,1,300000,2100,297900,'confirmed','settled','2026-11-05','mandiri_direct','1640006707220','qris'),(861,1753,1,30000,0,30000,'confirmed','settled','2026-11-05','mandiri_direct','1640006707220','qris'),(834,1753,1,30000,0,30000,'confirmed','unsettled','2026-11-04','mandiri_direct','1640006707220','qris'),(843,1753,1,30000,0,30000,'confirmed','unsettled','2026-11-04','mandiri_direct','1640006707220','qris'),(853,1753,1,30000,0,30000,'confirmed','unsettled','2026-11-04','mandiri_direct','1640006707220','qris'),(858,1753,1,300000,2100,297900,'confirmed','unsettled','2026-11-04','mandiri_direct','1640006707220','qris')",
 "INSERT INTO sport_center.accounting_journals(id,booking_id,payment_id,company_id,order_number,journal_type,status,debit_account,debit_amount,credit_revenue_account,credit_revenue_amount,journal_date,is_reversal,gross_amount,mdr_amount,net_amount,settlement_batch_id) VALUES(7207,1753,NULL,1,'SC-1707','settlement','posted','1-1023-CST',930000,'1-1024-CST',930000,'2026-11-05',false,930000,6300,923700,5738)",
@@ -29,15 +30,34 @@ const sql=[
 "INSERT INTO sport_center.payment_settlement_items VALUES(36881,5738,856,'active'),(36882,5738,859,'active'),(36883,5738,860,'active'),(36884,5738,861,'active')",
 "INSERT INTO public.bank_mutations VALUES(434462,1,'2026-11-04',685800,'unmatched','IN',3,NULL)",
 "INSERT INTO public.company_bank_accounts VALUES(3,1,true,'1640006707220')",
-"INSERT INTO public.approval_requests VALUES(901,1,5738,'Owner',now(),'approved','owner','{\"payment_id\":856,\"bank_mutation_id\":434462,\"purpose\":\"posted_qris_date_compensation_v1\"}'::jsonb,'sport_center','posted_settlement_correction')",
+"INSERT INTO public.bizportal_email_otp_codes VALUES(991,'owner@example.test','posted-qris-date-compensation:1:5738:856:434462',0,now()-interval '3 minutes',now()+interval '5 minutes',now()-interval '1 minute')",
+"INSERT INTO public.approval_requests VALUES(901,1,5738,'owner@example.test',now(),'approved','owner','signed_email_otp','{\"payment_id\":856,\"bank_mutation_id\":434462,\"purpose\":\"posted_qris_date_compensation_v1\",\"otpEvidenceId\":\"991\"}'::jsonb,'sport_center','posted_settlement_correction')",
 "CREATE FUNCTION sport_center.guard_fixture_posted_journal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.status='posted' THEN RAISE EXCEPTION 'POSTED_JOURNAL_IMMUTABLE'; END IF; RETURN NEW; END; $$",
 "CREATE TRIGGER guard_posted_journal BEFORE UPDATE OR DELETE ON sport_center.accounting_journals FOR EACH ROW EXECUTE FUNCTION sport_center.guard_fixture_posted_journal()",
 "CREATE FUNCTION sport_center.fail_restate_fixture() RETURNS trigger LANGUAGE plpgsql AS $qris886$ BEGIN IF current_setting('qris886.force_restate_failure',true)='on' AND NEW.source_id LIKE '%:restate' THEN RAISE EXCEPTION 'INJECTED_RESTATE_FAILURE'; END IF; RETURN NEW; END; $qris886$",
 "CREATE TRIGGER fail_restate_fixture BEFORE INSERT ON sport_center.accounting_journals FOR EACH ROW EXECUTE FUNCTION sport_center.fail_restate_fixture()"
 ];
 before(async()=>{await db.connect();for(const s of sql)await db.query(s);await db.query(migration);process.env.APP_ENV="development";process.env.POSTED_CORRECTION_DEV_WRITE_ENABLED="true"});
-after(async()=>{await db.query("DROP SCHEMA sport_center CASCADE");await db.query("DROP TABLE public.bank_mutations");await db.query("DROP TABLE public.company_bank_accounts");await db.query("DROP TABLE public.approval_requests");await db.end()});
+after(async()=>{await db.query("DROP SCHEMA sport_center CASCADE");await db.query("DROP TABLE public.bank_mutations");await db.query("DROP TABLE public.company_bank_accounts");await db.query("DROP TABLE public.approval_requests");await db.query("DROP TABLE public.bizportal_email_otp_codes");await db.end()});
 const args={approvalRequestId:901,sourceBatchId:5738,sourcePaymentId:856,bankMutationId:434462};
+test("login-purpose OTP cannot approve a financial correction",async()=>{
+ await db.query("UPDATE public.bizportal_email_otp_codes SET purpose='admin-email-login' WHERE id=991");
+ try {
+   await assert.rejects(executeApprovedDevCorrection(db,args),/POSTED_CORRECTION_OWNER_APPROVAL_REQUIRED/);
+   const n=await db.query("SELECT count(*)::int n FROM sport_center.accounting_journals");
+   assert.equal(n.rows[0].n,1);
+ } finally {
+   await db.query("UPDATE public.bizportal_email_otp_codes SET purpose='posted-qris-date-compensation:1:5738:856:434462' WHERE id=991");
+ }
+});
+test("unverified or mismatched email OTP cannot approve correction",async()=>{
+ await db.query("UPDATE public.bizportal_email_otp_codes SET verified_at=NULL WHERE id=991");
+ await assert.rejects(executeApprovedDevCorrection(db,args),/POSTED_CORRECTION_OWNER_APPROVAL_REQUIRED/);
+ await db.query("UPDATE public.bizportal_email_otp_codes SET verified_at=now()-interval '1 minute', email='other@example.test' WHERE id=991");
+ await assert.rejects(executeApprovedDevCorrection(db,args),/POSTED_CORRECTION_OWNER_APPROVAL_REQUIRED/);
+ await db.query("UPDATE public.bizportal_email_otp_codes SET email='owner@example.test' WHERE id=991");
+});
+
 test("wrong bank net rolls back entirely",async()=>{
  await db.query("UPDATE public.bank_mutations SET amount=685799 WHERE id=434462");
  await assert.rejects(executeApprovedDevCorrection(db,args),/POSTED_CORRECTION_BANK_NET_MISMATCH/);
