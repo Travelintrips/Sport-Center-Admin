@@ -45,7 +45,7 @@ FOR EACH ROW EXECUTE FUNCTION sport_center.guard_posted_settlement_correction_im
 CREATE OR REPLACE FUNCTION sport_center.guard_posted_correction_journal_pair()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path TO 'pg_catalog','sport_center'
-AS $
+AS $qris886$
 BEGIN
   PERFORM pg_advisory_xact_lock(88601, LEAST(NEW.reverse_journal_id, NEW.restate_journal_id));
   PERFORM pg_advisory_xact_lock(88601, GREATEST(NEW.reverse_journal_id, NEW.restate_journal_id));
@@ -58,7 +58,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END;
-$;
+$qris886$;
 DROP TRIGGER IF EXISTS trg_posted_correction_journal_pair
 ON sport_center.posted_settlement_correction_ledger;
 CREATE TRIGGER trg_posted_correction_journal_pair
