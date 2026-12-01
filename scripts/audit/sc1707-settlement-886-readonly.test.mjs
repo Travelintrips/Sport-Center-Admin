@@ -11,7 +11,8 @@ const sql = readFileSync(
 test("Issue #886 audit does not mutate financial rows or bypass posted guards", () => {
   assert.match(sql, /BEGIN TRANSACTION READ ONLY;/i);
   assert.match(sql, /\bCOMMIT;/i);
-  assert.doesNotMatch(sql, /\b(?:INSERT|UPDATE|DELETE|TRUNCATE|ALTER|DROP|GRANT|REVOKE|CALL|PERFORM)\b(?![^\n]*--)/i);
+  const withoutComments = sql.split("\n").filter(line => !line.trimStart().startsWith("--")).join("\n");
+  assert.doesNotMatch(withoutComments, /\b(?:INSERT|UPDATE|DELETE|TRUNCATE|ALTER|DROP|GRANT|REVOKE|CALL|PERFORM)\b/i);
   assert.doesNotMatch(sql, /(?:session_replication_role|disable trigger|set_config\s*\()/i);
 });
 
