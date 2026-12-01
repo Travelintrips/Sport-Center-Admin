@@ -60,4 +60,16 @@ SELECT count(*) AS eligible_nov4_count,
         AND b.status IN ('draft','calculated','posted','reconciled')
    );
 
+-- Report-only blast-radius baseline: identify count, never mass-correct.
+SELECT count(DISTINCT b.id) AS posted_batches_with_wrong_date,
+       count(*) AS affected_items
+  FROM sport_center.payment_settlement_batches b
+  JOIN sport_center.payment_settlement_items i ON i.settlement_id = b.id
+  JOIN sport_center.sport_payments p ON p.id = i.payment_id
+ WHERE b.company_id = 1
+   AND b.status IN ('posted','reconciled')
+   AND i.item_status = 'active'
+   AND p.expected_settlement_date IS NOT NULL
+   AND p.expected_settlement_date <> b.settlement_date::text;
+
 COMMIT;
