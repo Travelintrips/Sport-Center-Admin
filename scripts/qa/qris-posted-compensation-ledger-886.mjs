@@ -62,6 +62,15 @@ export function planQrisDateCompensation({
   if (originalBank + originalMdr !== originalGross || net > originalBank || mdr > originalMdr || gross > originalGross) {
     throw new Error("QRIS_COMPENSATION_ORIGINAL_JOURNAL_UNBALANCED");
   }
+  // The original journal must be the exact ledger of the validated posted
+  // batch, not merely any balanced journal large enough to cover BUAN.
+  const retained = correctionPlan.retainedPostedCohort;
+  if (!retained ||
+      originalBank !== net + toCents(retained.net, "retainedNet") ||
+      originalMdr !== mdr + toCents(retained.mdr, "retainedMdr") ||
+      originalGross !== gross + toCents(retained.gross, "retainedGross")) {
+    throw new Error("QRIS_COMPENSATION_ORIGINAL_BATCH_LEDGER_MISMATCH");
+  }
   const lines = [
     { accountCode: bankAccountCode, originalType: "debit", amount: net / 100 },
     { accountCode: mdrAccountCode, originalType: "debit", amount: mdr / 100 },
