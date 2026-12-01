@@ -334,6 +334,11 @@ jobs:
           VIS_TEST_DATABASE_URL: postgresql://postgres:vis_ci_only@127.0.0.1:5432/vis_ci
         run: node --test scripts/test-gym-vis-real-postgres.mjs
 
+      - name: Test Issue 886 balanced compensation preview, rollback and replay on isolated PostgreSQL
+        env:
+          VIS_TEST_DATABASE_URL: postgresql://postgres:vis_ci_only@127.0.0.1:5432/vis_ci
+        run: node --test scripts/qa/qris-posted-compensation-ledger-886.postgres.test.mjs
+
   # Runs the actual nonmember worker against disposable local PostgreSQL, never X904.
   vis-worker-real-postgres:
     name: VIS handover — actual worker isolated PostgreSQL
