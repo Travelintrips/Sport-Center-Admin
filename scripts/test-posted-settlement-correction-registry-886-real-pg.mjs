@@ -24,9 +24,9 @@ before(async()=>{
  await db.query("CREATE TABLE IF NOT EXISTS sport_center.payment_settlement_batches(id bigint PRIMARY KEY)");
  await db.query("CREATE TABLE IF NOT EXISTS sport_center.accounting_journals(id integer PRIMARY KEY)");
  await db.query("CREATE TABLE IF NOT EXISTS public.bank_mutations(id integer PRIMARY KEY)");
- await db.query("INSERT INTO sport_center.sport_payments(id) VALUES (856) ON CONFLICT DO NOTHING");
+ await db.query("INSERT INTO sport_center.sport_payments(id) VALUES (856),(857) ON CONFLICT DO NOTHING");
  await db.query("INSERT INTO sport_center.payment_settlement_batches(id) VALUES (5738) ON CONFLICT DO NOTHING");
- await db.query("INSERT INTO sport_center.accounting_journals(id) VALUES (7207),(7208),(7209) ON CONFLICT DO NOTHING");
+ await db.query("INSERT INTO sport_center.accounting_journals(id) VALUES (7207),(7208),(7209),(7210) ON CONFLICT DO NOTHING");
  await db.query("INSERT INTO public.bank_mutations(id) VALUES (434462) ON CONFLICT DO NOTHING");
  await db.query(migration);
 });
@@ -63,4 +63,15 @@ test("invalid gross/net/MDR and duplicate journal references are rejected",async
  (correction_key,company_id,source_settlement_id,source_journal_id,payment_id,bank_mutation_id,source_date,target_date,
  gross_amount,mdr_amount,net_amount,reverse_journal_id,restate_journal_id,owner_actor,owner_approval_reference)
  VALUES('invalid',1,5738,7207,857,434462,'2026-11-05','2026-11-04',300000,2100,300000,7209,7209,'OWNER','approval-reference-123456')`),e=>e.code==="23514");
+});
+
+
+test("prevents cross-role journal reuse between two distinct correction payments",async()=>{
+ await assert.rejects(db.query(
+   "INSERT INTO sport_center.posted_settlement_correction_ledger "+
+   "(correction_key,company_id,source_settlement_id,source_journal_id,payment_id,bank_mutation_id,"+
+   "source_date,target_date,gross_amount,mdr_amount,net_amount,reverse_journal_id,restate_journal_id,owner_actor,owner_approval_reference) "+
+   "VALUES('SC886:5738:857',1,5738,7207,857,434462,'2026-11-05','2026-11-04',300000,2100,297900,"+
+   "7209,7210,'OWNER','approval-reference-cross-role-123456')"
+ ),e=>e.code==="P0001"&&String(e.message).includes("POSTED_CORRECTION_JOURNAL_REUSE_FORBIDDEN"));
 });
