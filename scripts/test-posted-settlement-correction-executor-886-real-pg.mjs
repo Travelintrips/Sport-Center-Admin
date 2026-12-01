@@ -31,7 +31,9 @@ const sql=[
 "INSERT INTO public.company_bank_accounts VALUES(3,1,true,'1640006707220')",
 "INSERT INTO public.approval_requests VALUES(901,1,5738,'Owner',now(),'approved','owner','{\"payment_id\":856,\"bank_mutation_id\":434462,\"purpose\":\"posted_qris_date_compensation_v1\"}'::jsonb,'sport_center','posted_settlement_correction')",
 "CREATE FUNCTION sport_center.guard_fixture_posted_journal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.status='posted' THEN RAISE EXCEPTION 'POSTED_JOURNAL_IMMUTABLE'; END IF; RETURN NEW; END; $$",
-"CREATE TRIGGER guard_posted_journal BEFORE UPDATE OR DELETE ON sport_center.accounting_journals FOR EACH ROW EXECUTE FUNCTION sport_center.guard_fixture_posted_journal()"
+"CREATE TRIGGER guard_posted_journal BEFORE UPDATE OR DELETE ON sport_center.accounting_journals FOR EACH ROW EXECUTE FUNCTION sport_center.guard_fixture_posted_journal()",
+"CREATE FUNCTION sport_center.fail_restate_fixture() RETURNS trigger LANGUAGE plpgsql AS $ BEGIN IF current_setting('qris886.force_restate_failure',true)='on' AND NEW.source_id LIKE '%:restate' THEN RAISE EXCEPTION 'INJECTED_RESTATE_FAILURE'; END IF; RETURN NEW; END; $",
+"CREATE TRIGGER fail_restate_fixture BEFORE INSERT ON sport_center.accounting_journals FOR EACH ROW EXECUTE FUNCTION sport_center.fail_restate_fixture()"
 ];
 before(async()=>{await db.connect();for(const s of sql)await db.query(s);await db.query(migration);process.env.APP_ENV="development";process.env.POSTED_CORRECTION_DEV_WRITE_ENABLED="true"});
 after(async()=>{await db.query("DROP SCHEMA sport_center CASCADE");await db.query("DROP TABLE public.bank_mutations");await db.query("DROP TABLE public.company_bank_accounts");await db.query("DROP TABLE public.approval_requests");await db.end()});
@@ -45,6 +47,19 @@ test("wrong bank net rolls back entirely",async()=>{
  assert.equal(registry.rows[0].n,0);
  await db.query("UPDATE public.bank_mutations SET amount=685800 WHERE id=434462");
 });
+test("failure during second journal INSERT reverses the first journal and registry atomically",async()=>{
+ await db.query("SELECT set_config('qris886.force_restate_failure','on',false)");
+ try {
+   await assert.rejects(executeApprovedDevCorrection(db,args),/INJECTED_RESTATE_FAILURE/);
+ } finally {
+   await db.query("SELECT set_config('qris886.force_restate_failure','off',false)");
+ }
+ const journalCount=await db.query("SELECT count(*)::int n FROM sport_center.accounting_journals");
+ const ledgerCount=await db.query("SELECT count(*)::int n FROM sport_center.posted_settlement_correction_ledger");
+ assert.equal(journalCount.rows[0].n,1);
+ assert.equal(ledgerCount.rows[0].n,0);
+});
+
 test("approved execution creates two balanced journals, keeping posted source intact",async()=>{
  const written=await executeApprovedDevCorrection(db,args);
  assert.equal(written.status,"recorded");
