@@ -25,3 +25,10 @@ test("UI does not pretend this is PROD settlement posting or bank approval",()=>
   assert.match(page,/belum ada jurnal yang diposting/);
   assert.doesNotMatch(page,/autoApprove|automaticApprove|autoPost/);
 });
+
+test("OTP can be resent and prior consent is reset on every source ID change",()=>{
+  assert.match(page,/Minta OTP baru jika kode kedaluwarsa atau habis percobaan/);
+  assert.equal((page.match(/setStage\("ready"\);setApprovalId\(null\);setConfirm\(false\);setOtp\(""\);/g)??[]).length,3);
+  assert.match(page,/setStage\("otp_sent"\);\s*setOtp\(""\);\s*setApprovalId\(null\);\s*setConfirm\(false\);/);
+  assert.match(page,/setStage\("approved"\);\s*setConfirm\(false\);/);
+});
