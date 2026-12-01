@@ -54,6 +54,9 @@ export default function PostedSettlementCorrectionDev() {
         const response = await post("/admin/settlement-corrections/dev/otp/request", source);
         if (response.status !== "otp_sent") throw new Error("OTP belum terkonfirmasi terkirim");
         setStage("otp_sent");
+        setOtp("");
+        setApprovalId(null);
+        setConfirm(false);
         setResult("Kode OTP khusus koreksi ini telah dikirim ke email akun Owner yang sedang login. Berlaku 5 menit.");
       } else if (which === "verify") {
         if (!/^\d{6}$/.test(otp)) throw new Error("Masukkan 6 digit OTP.");
@@ -61,6 +64,7 @@ export default function PostedSettlementCorrectionDev() {
         if (response.status !== "approved" || !Number.isSafeInteger(response.approvalId)) throw new Error("Persetujuan belum valid.");
         setApprovalId(response.approvalId!);
         setStage("approved");
+        setConfirm(false);
         setResult("OTP Owner terverifikasi. Koreksi belum diposting; periksa rincian sebelum melanjutkan.");
         setOtp("");
       } else {
@@ -92,9 +96,9 @@ export default function PostedSettlementCorrectionDev() {
         <CardContent className="space-y-4">
           <p className="text-sm text-muted-foreground">Hanya Owner/Super Admin dengan sesi aktif dan OTP email khusus transaksi yang dapat melanjutkan. Ini bukan tombol approval mutasi bank dan tidak akan mengubah PROD.</p>
           <div className="grid gap-3 md:grid-cols-3">
-            <div className="space-y-1"><Label htmlFor="correction-batch">Batch sumber</Label><Input id="correction-batch" value={batch} onChange={(e) => {setBatch(e.target.value);setStage("ready");setApprovalId(null);}} disabled={loading || stage === "recorded"}/></div>
-            <div className="space-y-1"><Label htmlFor="correction-payment">Payment ID</Label><Input id="correction-payment" value={payment} onChange={(e) => {setPayment(e.target.value);setStage("ready");setApprovalId(null);}} disabled={loading || stage === "recorded"}/></div>
-            <div className="space-y-1"><Label htmlFor="correction-mutation">Mutasi bank ID</Label><Input id="correction-mutation" value={mutation} onChange={(e) => {setMutation(e.target.value);setStage("ready");setApprovalId(null);}} disabled={loading || stage === "recorded"}/></div>
+            <div className="space-y-1"><Label htmlFor="correction-batch">Batch sumber</Label><Input id="correction-batch" value={batch} onChange={(e) => {setBatch(e.target.value);setStage("ready");setApprovalId(null);setConfirm(false);setOtp("");}} disabled={loading || stage === "recorded"}/></div>
+            <div className="space-y-1"><Label htmlFor="correction-payment">Payment ID</Label><Input id="correction-payment" value={payment} onChange={(e) => {setPayment(e.target.value);setStage("ready");setApprovalId(null);setConfirm(false);setOtp("");}} disabled={loading || stage === "recorded"}/></div>
+            <div className="space-y-1"><Label htmlFor="correction-mutation">Mutasi bank ID</Label><Input id="correction-mutation" value={mutation} onChange={(e) => {setMutation(e.target.value);setStage("ready");setApprovalId(null);setConfirm(false);setOtp("");}} disabled={loading || stage === "recorded"}/></div>
           </div>
           <p className="text-xs text-muted-foreground">Contoh kasus historis: SC-1707 BUAN / batch 5738 / payment 856 / mutasi 434462. Data historis PROD tidak otomatis disalin ke DEV.</p>
           <div className="space-y-2">
@@ -104,6 +108,7 @@ export default function PostedSettlementCorrectionDev() {
             <Label htmlFor="correction-otp">OTP email khusus koreksi</Label>
             <Input id="correction-otp" value={otp} onChange={(e) => setOtp(e.target.value)} inputMode="numeric" maxLength={6} autoComplete="one-time-code" type="password"/>
             <Button onClick={() => action("verify")} disabled={loading || !/^\d{6}$/.test(otp)}>2. Verifikasi OTP</Button>
+            <Button type="button" variant="outline" onClick={() => action("request")} disabled={loading}>Minta OTP baru jika kode kedaluwarsa atau habis percobaan</Button>
           </div>}
           {stage === "approved" && <div className="space-y-2 border rounded-md p-3">
             <p className="font-medium">Persetujuan Owner diterima, belum ada jurnal yang diposting.</p>
