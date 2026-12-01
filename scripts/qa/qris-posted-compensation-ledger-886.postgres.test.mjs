@@ -13,7 +13,8 @@ const plan = planQrisDateCompensation({
  correctionPlan: {status:"PRECHECK_ONLY_POSTED_LEDGER_IMMUTABLE",permittedToWrite:false,
    originalJournalId:7207,originalBatchId:5738,affectedPaymentId:856,
    sourceSettlementDate:"2026-11-05",correctSettlementDate:"2026-11-04",
-   removeFromWrongDatePreview:{gross:300000,mdr:2100,net:297900}},
+   removeFromWrongDatePreview:{gross:300000,mdr:2100,net:297900},
+   retainedPostedCohort:{gross:630000,mdr:4200,net:625800}},
  bankAccountCode:"1-1023-CST",mdrAccountCode:"5-3050-CST",clearingAccountCode:"1-1024-CST",
  journalLines:[
   {accountCode:"1-1023-CST",lineType:"debit",amount:923700},
