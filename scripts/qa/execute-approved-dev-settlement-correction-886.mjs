@@ -62,7 +62,9 @@ export async function executeApprovedDevCorrection(db, {
       "SELECT b.id batch_id,b.status batch_status,b.company_id,b.provider_code,b.bank_account_id,",
       "b.settlement_date::text source_date,b.settlement_journal_id,",
       "b.gross_amount batch_gross,b.mdr_amount batch_mdr,b.net_amount batch_net,",
-      "b.bank_mutation_id,b.canonical_bank_mutation_id,",
+      "b.bank_mutation_id,b.canonical_bank_mutation_id,
+      "j.journal_type original_journal_type,j.company_id original_journal_company_id,",
+      "j.settlement_batch_id original_journal_batch_id,j.journal_date original_journal_date,"",
       "j.status journal_status,j.is_reversal original_is_reversal,",
       "p.id payment_id,p.amount,p.mdr_amount,p.net_amount,p.status::text payment_status,",
       "p.settlement_status,p.expected_settlement_date,p.payment_provider::text payment_provider,",
@@ -80,6 +82,10 @@ export async function executeApprovedDevCorrection(db, {
     const source=evidence.rows[0];
     if (!source || source.company_id!==1 || source.bank_company_id!==1 ||
         source.batch_status!=="posted" || source.journal_status!=="posted" ||
+        source.original_journal_type!=="settlement" ||
+        Number(source.original_journal_company_id)!==1 ||
+        Number(source.original_journal_batch_id)!==sourceBatchId ||
+        source.original_journal_date!==source.source_date ||
         source.original_is_reversal!==false || source.bank_mutation_id!=null ||
         source.canonical_bank_mutation_id!=null ||
         source.payment_status!=="confirmed" || source.settlement_status!=="unsettled" ||
