@@ -119,19 +119,21 @@ export async function executeApprovedDevMandiri894Correction(db, { approvalReque
       payment.postedConfirmationJournal=true;
     }
     const bankAccount=payments[0]?.bankAccountId;
-    if (!bankAccount || payments.some(x=>x.bankAccountId!==bankAccount) ||
-        String(bank.bank_account_id)!=="2" ||
+    if (!bankAccount || bankAccount!=="1640006707220" ||
+        payments.some(x=>x.bankAccountId!==bankAccount) ||
+        !/^\\d+$/.test(String(bank.bank_account_id)) ||
         payments.some(x=>x.rule!=="PROD-MANDIRI-SC-20260831-v1")) {
       throw new Error("QRIS894_PROVIDER_ACCOUNT_OR_RULE_MISMATCH");
     }
-    // Verify the bank mutation's account ID against the company's active
-    // Mandiri account registry, not merely a hard-coded ID or string suffix.
+    // The same Mandiri account number is represented by different internal
+    // IDs in CST-DEV and PROD. Require an active company-owned registry row
+    // whose ID matches THIS bank mutation, not a hard-coded environment ID.
     const accountMapping = await db.query([
       "SELECT id FROM public.company_bank_accounts",
-      "WHERE id=2 AND company_id=1 AND is_active=true",
+      "WHERE id::text=$1 AND company_id=1 AND is_active=true",
       "AND lower(bank_name) LIKE '%mandiri%'",
-      "AND account_number=$1 LIMIT 1"
-    ].join(" "),[bankAccount]);
+      "AND account_number=$2 LIMIT 1"
+    ].join(" "),[String(bank.bank_account_id),bankAccount]);
     if (accountMapping.rows.length!==1) {
       throw new Error("QRIS894_REGISTERED_BANK_ACCOUNT_MISMATCH");
     }
