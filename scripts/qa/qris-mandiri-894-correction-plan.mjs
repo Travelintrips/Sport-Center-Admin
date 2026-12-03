@@ -31,8 +31,23 @@ export function planMandiriQrisCorrection894({ report, bankMutation, payments, s
       throw new Error("PAYMENT_SOURCE_NOT_CORRECTABLE");
     }
   }
+  const target894 = payments.find(p=>p.id===894);
   const target895 = payments.find(p=>p.id===895);
   const target896 = payments.find(p=>p.id===896);
+  const target897 = payments.find(p=>p.id===897);
+  // The attested report's Rp480k / Rp30k grouping must not be used to
+  // fabricate per-payment bank identifiers. Preserve each known source
+  // amount and fee exactly before proposing any correction.
+  if (
+    money(target894.amount) !== 35000000 ||
+    money(target894.mdrAmount) !== 245000 ||
+    money(target894.netAmount) !== 34755000 ||
+    money(target897.amount) !== 3000000 ||
+    money(target897.mdrAmount) !== 0 ||
+    money(target897.netAmount) !== 3000000
+  ) {
+    throw new Error("SOURCE_BASELINE_CHANGED");
+  }
   if (money(target895.amount) !== 10000000 || money(target895.mdrAmount) !== 0 || money(target895.netAmount) !== 10000000 || money(target896.amount) !== 3000000 || money(target896.mdrAmount) !== 0 || money(target896.netAmount) !== 0 || providerMdrRate !== 0.007) {
     throw new Error("SOURCE_BASELINE_CHANGED");
   }
