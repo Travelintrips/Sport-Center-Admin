@@ -57,6 +57,7 @@ before(async()=>{
  process.env.APP_ENV="development";
  process.env.QRIS894_DEV_WRITE_ENABLED="true";
  process.env.QRIS894_DISPOSABLE_TEST="true";
+ process.env.QRIS894_REPORT_SHA256_DEV="a".repeat(64);
  process.env.SUPABASE_DATABASE_URL_DEV="postgresql://fixture:xssrfshdrtdfupgqwfdw@127.0.0.1/only-local-ci";
 });
 after(async()=>{
@@ -70,6 +71,13 @@ const snapshot=async()=>({
  journals:(await client.query("SELECT id,mdr_amount,gross_amount,debit_amount,credit_revenue_amount,status FROM sport_center.accounting_journals ORDER BY id")).rows,
  lines:(await client.query("SELECT id,journal_id,line_type,amount FROM sport_center.accounting_journal_lines ORDER BY id")).rows,
  audit:Number((await client.query("SELECT count(*) n FROM sport_center.qris_mdr_source_correction_audit")).rows[0].n)
+});
+test("wrong trusted report digest rejects without modifying source",async()=>{
+ const baseline=await snapshot();
+ process.env.QRIS894_REPORT_SHA256_DEV="b".repeat(64);
+ try{await assert.rejects(execute(),/QRIS894_TRUSTED_REPORT_DIGEST_MISMATCH/);}
+ finally{process.env.QRIS894_REPORT_SHA256_DEV="a".repeat(64);}
+ assert.deepEqual(await snapshot(),baseline);
 });
 test("wrong bank amount rejects and preserves source",async()=>{
  const baseline=await snapshot();
