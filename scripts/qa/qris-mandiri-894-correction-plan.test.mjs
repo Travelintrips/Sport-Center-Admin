@@ -41,6 +41,18 @@ test("blocks changed source amounts and fee-rate assumptions",()=>{
  }
  const x=input();x.providerMdrRate=0;assert.throws(()=>planMandiriQrisCorrection894(x),/SOURCE_BASELINE_CHANGED/);
 });
+test("rejects drift in any of the other two payments (never reassigns Mandiri fee)",()=>{
+ for (const entry of [
+  {index:0,patch:{mdrAmount:2300}},
+  {index:0,patch:{netAmount:347500}},
+  {index:3,patch:{mdrAmount:150}},
+  {index:3,patch:{amount:31000}}
+ ]) {
+  const x=input();
+  Object.assign(x.payments[entry.index],entry.patch);
+  assert.throws(()=>planMandiriQrisCorrection894(x),/SOURCE_BASELINE_CHANGED|GROSS_BANK_REPORT_MISMATCH/);
+ }
+});
 test("cannot turn the planning proposal into financial authorization",()=>{
  const x=input();x.perPaymentEvidenceVerified=true;
  const r=planMandiriQrisCorrection894(x);
