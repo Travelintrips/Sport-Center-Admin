@@ -43,7 +43,10 @@ export async function executeApprovedDevMandiri894Correction(db, { approvalReque
     if (!a) throw new Error("QRIS894_OWNER_REPORT_OTP_REQUIRED");
     const md = a.metadata ?? {};
     const reportDigest = String(process.env.QRIS894_REPORT_SHA256_DEV ?? "").toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(reportDigest) || String(md.report_sha256 ?? "").toLowerCase() !== reportDigest) {
+    const approvedScreenshotSha256 = "87a92d520b92b7dd05f70f9003c5c9d80053cec672a73a83d2fce0cf051612eb";
+    if (reportDigest !== approvedScreenshotSha256 ||
+        String(md.report_sha256 ?? "").toLowerCase() !== reportDigest ||
+        md.report_source_type !== "user_attested_screenshot") {
       throw new Error("QRIS894_TRUSTED_REPORT_DIGEST_MISMATCH");
     }
     if (!a || a.status!=="approved" ||
@@ -169,7 +172,7 @@ export async function executeApprovedDevMandiri894Correction(db, { approvalReque
       "(correction_key,bank_mutation_id,company_id,settlement_date,report_gross,report_discount,report_net,",
       "before_values,after_values,owner_approval_id)",
       "VALUES($1,434494,1,'2026-11-14',510000,3150,506850,$2::jsonb,$3::jsonb,$4) RETURNING id"
-    ].join(" "),[correctionKey,JSON.stringify({payments,originalJournals:journal.rows,reportSha256:md.report_sha256}),
+    ].join(" "),[correctionKey,JSON.stringify({payments,originalJournals:journal.rows,reportSha256:md.report_sha256,reportSourceType:md.report_source_type}),
       JSON.stringify({correctedPayments:proposal.proposedChanges,bankAmount:506850}),approvalRequestId]);
     await db.query("COMMIT");committed=true;
     return {status:"recorded_dev",auditId:audit.rows[0].id,reportedNet:506850};
