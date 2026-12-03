@@ -13,6 +13,16 @@ test("new financial-correction HTTP endpoints are default-off DEV-only and Owner
  assert.match(route,/QRIS894_DEV_DATABASE_REF_MISMATCH/);
  assert.doesNotMatch(route,/req\.query\._token|queryToken/);
 });
+test("Owner readiness is SELECT-only and blocks absent DEV source or untrusted report",()=>{
+ assert.match(route,/router\.get\("\/admin\/qris-mdr-corrections\/dev\/readiness"/);
+ assert.match(route,/BANK_MUTATION_NOT_IN_DEV/);
+ assert.match(route,/PAYMENT_COHORT_NOT_IN_DEV/);
+ assert.match(route,/TRUSTED_REPORT_NOT_CONFIGURED/);
+ assert.match(route,/CORRECTION_ALREADY_RECORDED/);
+ assert.match(route,/readyForExecution:false/);
+ assert.match(route,/financialPostingPerformed:false/);
+ assert.doesNotMatch(route.slice(route.indexOf('// Read-only preflight'),route.indexOf('router.post("/admin/qris-mdr-corrections/dev/otp/request"')),/INSERT INTO|UPDATE |DELETE FROM/i);
+});
 test("OTP is new, purpose-bound and never accepts caller-supplied amounts or report SHA",()=>{
  assert.match(route,/qris-mdr-source-correction:1:434494:2026-11-14/);
  assert.match(route,/String\(process\.env\.QRIS894_REPORT_SHA256_DEV/);
