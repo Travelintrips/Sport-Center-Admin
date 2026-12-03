@@ -142,7 +142,7 @@ router.post("/admin/qris-mdr-corrections/dev/otp/verify",async(req,res)=>{
   try {
     const code=req.body?.code;
     if(typeof code!=="string" || !/^\d{6}$/.test(code) || Object.keys(req.body??{}).sort().join(",")!=="code") {
-      return res.status(400).json({code:"QRIS894_OTP_INVALID"});
+      res.status(400).json({code:"QRIS894_OTP_INVALID"}); return;
     }
     const {email,role}=await currentOwnerEmail(req);
     const reportSha256=trustedDigest();
@@ -159,7 +159,7 @@ router.post("/admin/qris-mdr-corrections/dev/otp/verify",async(req,res)=>{
     if(!otp || !safeCompare(String(otp.code_hash??""),digestOtp(email,code))) {
       if(otp)await client.query("UPDATE public.bizportal_email_otp_codes SET attempts=attempts+1 WHERE id=$1",[otp.id]);
       await client.query("COMMIT");committed=true;
-      return res.status(401).json({code:"QRIS894_OTP_INVALID"});
+      res.status(401).json({code:"QRIS894_OTP_INVALID"}); return;
     }
     await client.query(
       "UPDATE public.bizportal_email_otp_codes SET verified_at=now(),code_hash=NULL WHERE id=$1",
@@ -188,12 +188,12 @@ router.post("/admin/qris-mdr-corrections/dev/execute",async(req,res)=>{
   let client:pg.PoolClient|null=null;
   try{
     if(process.env.QRIS894_DEV_WRITE_ENABLED!=="true"){
-      return res.status(423).json({code:"QRIS894_DEV_WRITE_DISABLED"});
+      res.status(423).json({code:"QRIS894_DEV_WRITE_DISABLED"}); return;
     }
     const approvalId=req.body?.approvalRequestId;
     if(Object.keys(req.body??{}).sort().join(",")!=="approvalRequestId" ||
       !Number.isSafeInteger(approvalId) || approvalId<=0) {
-      return res.status(400).json({code:"QRIS894_APPROVAL_ID_INVALID"});
+      res.status(400).json({code:"QRIS894_APPROVAL_ID_INVALID"}); return;
     }
     const {email}=await currentOwnerEmail(req);
     client=await getPool().connect();
