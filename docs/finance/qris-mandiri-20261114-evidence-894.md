@@ -17,6 +17,14 @@ Evidence supplied directly in conversation on 3 December 2026: a user-provided W
 
 The screenshot confirms *batch-level arithmetic* but not the banking source authenticity of the original email attachment. It also does **not** specify whether payment #895 bears exactly Rp700 or which Rp30,000 item belongs to the zero-fee group. That attribution is currently an inference from the 0.7% provider rule and the source payment cohort.
 
-Do **not** use the screenshot digest as if it were the original bank PDF digest or silently set `QRIS894_REPORT_SHA256_DEV` to this value. Obtain an actual original bank attachment or explicit authenticated Owner evidence-custody attestation with clearly stated file type and bank-policy attribution. The correction API must remain disabled until provenance, payment assignment, DEV source fixture, and Owner OTP are validated.
+## User acceptance — 3 December 2026
+
+The user explicitly confirmed in the same conversation: **"bukti sudah valid, silahkan lanjutkan"** (evidence is valid; continue). Record this as acceptance of the **supplied screenshot evidence** for this settlement review. This is not a verified signed bank PDF or a cryptographic proof of the sender, and it is **not** the separate purpose-bound Owner email OTP used to authorize any financial write.
+
+The named cohort reconciles in aggregate with the approved source report: 350000 + 100000 + 30000 + 30000 = 510000. The Mandiri 0.7% provider rule yields Rp2450 on the Rp350000 payment and Rp700 on the Rp100000 payment; the two Rp30000 payments are recorded as 0 MDR. Total proposed MDR = Rp3150, exactly the report discount. The report's gross Rp480000 group consists of Rp350000 + Rp100000 + one Rp30000, but the report does not identify which of the two Rp30000 payments is included in that grouping. Both have zero fee and no monetary difference between them.
+
+The file fingerprint above is **specifically the WebP screenshot SHA-256**. With the user's explicit evidence acceptance, it is permissible to use it for the **fixed-scope DEV-only evidence binding** `QRIS894_REPORT_SHA256_DEV`, provided the runtime checks equality to the exact hash and audit metadata clearly says `source_type=user_attested_screenshot`. Do **not** label it an original Mandiri PDF/email attachment and do not insert it into the user's Gmail.
+
+The remaining independent controls still apply: authenticated Owner/Super Admin session, fresh purpose-bound OTP email, exact source cohort in DEV, append-only audit, financial journal protections, explicit DEV write flag and verification before any PROD correction. Do not infer that a chat attestation alone authorizes posting to PROD.
 
 Source user data is not embedded in this repository: the above fingerprint and summary are for audit traceability only. No financial writes, approval or posting are performed by this manifest.
