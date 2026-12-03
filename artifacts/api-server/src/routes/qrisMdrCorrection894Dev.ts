@@ -93,6 +93,44 @@ async function sourcePreflight(client:pg.PoolClient) {
   ].join(" "),[[894,895,896,897]]);
   if (payments.rows.length!==4) throw new Error("QRIS894_PAYMENT_SCOPE_CHANGED");
 }
+// Read-only preflight prevents issuing OTP for historical IDs that do not
+// exist in the isolated CST-DEV database. No report digest or secrets returned.
+router.get("/admin/qris-mdr-corrections/dev/readiness",async(req,res)=>{
+  let client:pg.PoolClient|null=null;
+  try {
+    await currentOwnerEmail(req);
+    const reportConfigured=/^[0-9a-f]{64}$/i.test(String(process.env.QRIS894_REPORT_SHA256_DEV??""));
+    client=await getPool().connect();
+    const bank=await client.query(
+      "SELECT count(*)::int AS n FROM public.bank_mutations WHERE id=434494 AND company_id=1 AND transaction_date='2026-11-14' AND amount=506850 AND status='unmatched' AND direction='IN'"
+    );
+    const payments=await client.query([
+      "SELECT count(*)::int AS n FROM sport_center.sport_payments",
+      "WHERE id=ANY($1::integer[]) AND company_id=1 AND status::text='confirmed'",
+      "AND payment_method='QRIS' AND payment_provider::text='mandiri_direct'",
+      "AND expected_settlement_date='2026-11-14' AND settlement_status='unsettled'"
+    ].join(" "),[[894,895,896,897]]);
+    const audit=await client.query(
+      "SELECT count(*)::int AS n FROM sport_center.qris_mdr_source_correction_audit WHERE correction_key=$1",
+      ["mandiri:1:434494:2026-11-14"]
+    );
+    const reasons:string[]=[];
+    if(Number(bank.rows[0]?.n)!==1) reasons.push("BANK_MUTATION_NOT_IN_DEV");
+    if(Number(payments.rows[0]?.n)!==4) reasons.push("PAYMENT_COHORT_NOT_IN_DEV");
+    if(!reportConfigured) reasons.push("TRUSTED_REPORT_NOT_CONFIGURED");
+    if(Number(audit.rows[0]?.n)!==0) reasons.push("CORRECTION_ALREADY_RECORDED");
+    res.json({
+      status:reasons.length===0?"source_present":"blocked",
+      readyForOtp:reasons.length===0,
+      readyForExecution:false,
+      reasons,
+      environment:"CST-DEV",
+      financialPostingPerformed:false
+    });
+  }catch(err){responseError(req,res,err,"readiness");}
+  finally{client?.release();}
+});
+
 router.post("/admin/qris-mdr-corrections/dev/otp/request",async (req,res)=>{
   let client:pg.PoolClient|null=null, committed=false;
   try {
