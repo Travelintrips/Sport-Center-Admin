@@ -1,0 +1,43 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+const route=readFileSync(new URL("../artifacts/api-server/src/routes/qrisMdrCorrection894Dev.ts",import.meta.url),"utf8");
+const index=readFileSync(new URL("../artifacts/api-server/src/routes/index.ts",import.meta.url),"utf8");
+const executor=readFileSync(new URL("./qa/execute-approved-dev-mandiri-894-correction.mjs",import.meta.url),"utf8");
+test("new financial-correction HTTP endpoints are default-off DEV-only and Owner scoped",()=>{
+ assert.match(index,/router\.use\(qrisMdrCorrection894DevRouter\)/);
+ assert.match(route,/roleMiddleware\("owner", "super_admin"\)/);
+ assert.match(route,/process\.env\.APP_ENV === "development"/);
+ assert.match(route,/QRIS894_DEV_APPROVAL_ENABLED/);
+ assert.match(route,/QRIS894_DEV_WRITE_ENABLED/);
+ assert.match(route,/QRIS894_DEV_DATABASE_REF_MISMATCH/);
+ assert.doesNotMatch(route,/req\.query\._token|queryToken/);
+});
+test("OTP is new, purpose-bound and never accepts caller-supplied amounts or report SHA",()=>{
+ assert.match(route,/qris-mdr-source-correction:1:434494:2026-11-14/);
+ assert.match(route,/String\(process\.env\.QRIS894_REPORT_SHA256_DEV/);
+ assert.match(route,/Object\.keys\(req\.body \?\? \{\}\)\.length!==0/);
+ assert.match(route,/crypto\.randomInt\(0,1000000\)/);
+ assert.match(route,/crypto\.createHmac\("sha256"/);
+ assert.match(route,/crypto\.timingSafeEqual/);
+ assert.match(route,/expires_at>now\(\) AND attempts<5/);
+ assert.match(route,/code_hash=NULL/);
+ assert.match(route,/otpEvidenceId/);
+ assert.match(route,/signed_email_otp/);
+ assert.match(executor,/QRIS894_TRUSTED_REPORT_DIGEST_MISMATCH/);
+});
+test("separate explicit execute requires signed Owner identity, scoped approval and never approves bank",()=>{
+ assert.match(route,/currentOwnerEmail\(req\)/);
+ assert.match(route,/executeApprovedDevMandiri894Correction\(client/);
+ assert.match(route,/approvalRequestId/);
+ assert.match(route,/approved_at>now\(\)-interval '10 minutes'/);
+ assert.match(route,/QRIS894_OWNER_APPROVAL_REQUIRED/);
+ assert.doesNotMatch(route,/UPDATE public\.bank_mutations|UPDATE sport_center\.accounting_journals/);
+});
+test("default-off runtime cannot override project or purpose from request",()=>{
+ assert.match(route,/\.hostname\.includes\(DEV_REF\)/);
+ assert.match(route,/report_gross:510000,report_discount:3150,report_net:506850/);
+ assert.match(route,/payment_method='QRIS'/);
+ assert.match(route,/expected_settlement_date='2026-11-14'/);
+ assert.doesNotMatch(route,/app\.post\(|req\.body\?\.companyId/);
+});
