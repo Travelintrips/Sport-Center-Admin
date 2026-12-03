@@ -47,7 +47,7 @@ BEGIN IF current_setting('qris894.fail_audit',true)='on' THEN RAISE EXCEPTION 'I
 "INSERT INTO sport_center.accounting_journals VALUES(7230,894,1,'payment_confirmed','posted',350000,0.007,2450,350000,350000),(7231,895,1,'payment_confirmed','posted',100000,0,0,100000,100000),(7234,896,1,'payment_confirmed','posted',30000,0,0,30000,30000),(7251,897,1,'payment_confirmed','posted',30000,0,0,30000,30000)",
 "INSERT INTO sport_center.accounting_journal_lines VALUES(1,7230,'debit',350000),(2,7230,'credit',350000),(3,7231,'debit',100000),(4,7231,'credit',100000),(5,7234,'debit',30000),(6,7234,'credit',30000),(7,7251,'debit',30000),(8,7251,'credit',30000)",
 "INSERT INTO public.bizportal_email_otp_codes VALUES(501,'owner@example.invalid','qris-mdr-source-correction:1:434494:2026-11-14',0,now(),now()-interval '1 minute',now()+interval '4 minutes')",
-"INSERT INTO public.approval_requests VALUES(501,1,'sport_center','qris_mdr_source_correction',434494,'owner@example.invalid',now(),'approved','owner','signed_email_otp',jsonb_build_object('otpEvidenceId','501','purpose','qris_mdr_source_correction_894','report_sha256',repeat('a',64),'report_date','2026-11-14','report_gross',510000,'report_discount',3150,'report_net',506850))"
+"INSERT INTO public.approval_requests VALUES(501,1,'sport_center','qris_mdr_source_correction',434494,'owner@example.invalid',now(),'approved','owner','signed_email_otp',jsonb_build_object('otpEvidenceId','501','purpose','qris_mdr_source_correction_894','report_sha256','87a92d520b92b7dd05f70f9003c5c9d80053cec672a73a83d2fce0cf051612eb','report_source_type','user_attested_screenshot','report_date','2026-11-14','report_gross',510000,'report_discount',3150,'report_net',506850))"
 ];
 before(async()=>{
  await client.connect();
@@ -57,7 +57,7 @@ before(async()=>{
  process.env.APP_ENV="development";
  process.env.QRIS894_DEV_WRITE_ENABLED="true";
  process.env.QRIS894_DISPOSABLE_TEST="true";
- process.env.QRIS894_REPORT_SHA256_DEV="a".repeat(64);
+ process.env.QRIS894_REPORT_SHA256_DEV="87a92d520b92b7dd05f70f9003c5c9d80053cec672a73a83d2fce0cf051612eb";
  process.env.SUPABASE_DATABASE_URL_DEV="postgresql://fixture:xssrfshdrtdfupgqwfdw@127.0.0.1/only-local-ci";
 });
 after(async()=>{
@@ -76,7 +76,7 @@ test("wrong trusted report digest rejects without modifying source",async()=>{
  const baseline=await snapshot();
  process.env.QRIS894_REPORT_SHA256_DEV="b".repeat(64);
  try{await assert.rejects(execute(),/QRIS894_TRUSTED_REPORT_DIGEST_MISMATCH/);}
- finally{process.env.QRIS894_REPORT_SHA256_DEV="a".repeat(64);}
+ finally{process.env.QRIS894_REPORT_SHA256_DEV="87a92d520b92b7dd05f70f9003c5c9d80053cec672a73a83d2fce0cf051612eb";}
  assert.deepEqual(await snapshot(),baseline);
 });
 test("wrong bank amount rejects and preserves source",async()=>{
