@@ -38,8 +38,9 @@ test("source writes are atomic, amount constrained and preserve posted journal f
 });
 test("Mandiri payment account matches the verified active company bank account",()=>{
  assert.match(source,/public\.company_bank_accounts/);
- assert.match(source,/id=2 AND company_id=1 AND is_active=true/);
- assert.match(source,/account_number=\$1 LIMIT 1/);
+ assert.match(source,/id::text=\$1 AND company_id=1 AND is_active=true/);
+ assert.match(source,/account_number=\$2 LIMIT 1/);
+ assert.match(source,/String\(bank\.bank_account_id\),bankAccount/);
  assert.match(source,/QRIS894_REGISTERED_BANK_ACCOUNT_MISMATCH/);
 });
 test("financial correction audit is append-only and public privileges are revoked",()=>{
