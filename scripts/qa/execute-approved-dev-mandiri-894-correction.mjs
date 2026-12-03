@@ -11,6 +11,15 @@ export async function executeApprovedDevMandiri894Correction(db, { approvalReque
       !String(process.env.SUPABASE_DATABASE_URL_DEV ?? "").includes("xssrfshdrtdfupgqwfdw")) {
     throw new Error("QRIS894_DEV_WRITE_DISABLED");
   }
+  // The trusted caller must pass a DB client actually bound to the dedicated DEV
+  // project, not a PROD connection with an arbitrary DEV env string beside it.
+  const cp = db?.connectionParameters ?? {};
+  const realDev = String(cp.host ?? "").includes("xssrfshdrtdfupgqwfdw") ||
+    String(cp.user ?? "").includes("xssrfshdrtdfupgqwfdw");
+  const disposableFixture = process.env.QRIS894_DISPOSABLE_TEST === "true" &&
+    (cp.host === "127.0.0.1" || cp.host === "localhost") &&
+    cp.database === "qris894_ci";
+  if (!realDev && !disposableFixture) throw new Error("QRIS894_DATABASE_PROJECT_MISMATCH");
   if (!Number.isSafeInteger(approvalRequestId) || approvalRequestId <= 0) throw new Error("QRIS894_APPROVAL_ID_INVALID");
   await db.query("BEGIN");
   let committed = false;
