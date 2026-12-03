@@ -177,6 +177,9 @@ jobs:
       - name: Verify Issue 894 Owner correction DEV UI needs fresh OTP and consent
         run: node --test scripts/test-qris-mdr-owner-page-894.mjs
 
+      - name: Verify Issue 894 Owner HTTP handlers reject unauthenticated and disabled financial actions
+        run: node --test scripts/test-qris894-owner-http-smoke.mjs
+
       - name: Verify Issue 886 Owner OTP issuance route is strictly DEV and purpose scoped
         run: node --test scripts/test-posted-correction-owner-otp-api-886.mjs
 
