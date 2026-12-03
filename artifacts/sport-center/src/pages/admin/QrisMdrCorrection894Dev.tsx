@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect,useState } from "react";
 import { Card,CardHeader,CardTitle,CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,6 +10,7 @@ const allowedDevHost = () => {
   return host==="localhost" || host.startsWith("dev-") || host.startsWith("dev.");
 };
 type Result = {status?:string;code?:string;approvalId?:number;auditId?:number};
+type Readiness = {readyForOtp:boolean;reasons:string[];environment?:string};
 async function action(path:string,body:Record<string,unknown>):Promise<Result>{
   const response=await fetch(apiBase+path,{
     method:"POST",
@@ -28,11 +29,28 @@ export default function QrisMdrCorrection894Dev(){
   const [busy,setBusy]=useState(false);
   const [message,setMessage]=useState("");
   const [error,setError]=useState("");
+  const [readiness,setReadiness]=useState<Readiness|null>(null);
+  const [checkingReadiness,setCheckingReadiness]=useState(true);
   const endpoint="/admin/qris-mdr-corrections/dev";
+  useEffect(()=>{
+    if(!allowedDevHost()){setCheckingReadiness(false);return;}
+    let active=true;
+    fetch(apiBase+endpoint+"/readiness",{
+      headers:{"Authorization":"Bearer "+getToken()}
+    }).then(async response=>{
+      const body:Readiness&{code?:string}=await response.json().catch(()=>({readyForOtp:false,reasons:["READINESS_UNAVAILABLE"]}));
+      if(!response.ok)throw Error(body.code??"READINESS_HTTP_"+response.status);
+      if(active)setReadiness(body);
+    }).catch(err=>{
+      if(active)setReadiness({readyForOtp:false,reasons:[err instanceof Error?err.message:"READINESS_UNAVAILABLE"]});
+    }).finally(()=>{if(active)setCheckingReadiness(false);});
+    return ()=>{active=false;};
+  },[]);
   async function proceed(kind:"request"|"verify"|"execute"){
     setError("");setMessage("");setBusy(true);
     try{
       if(kind==="request"){
+        if(readiness?.readyForOtp!==true)throw Error("Sumber DEV atau bukti laporan belum siap.");
         const result=await action(endpoint+"/otp/request",{});
         if(result.status!=="otp_sent")throw Error("QRIS894_OTP_NOT_SENT");
         setStage("otp_sent");setApprovalId(null);setConfirmed(false);setCode("");
@@ -65,7 +83,12 @@ export default function QrisMdrCorrection894Dev(){
         <span>Payment #896 / SC-1779</span><strong>Netto Rp0 → Rp30.000</strong>
       </div>
       <p className="text-sm">Bukti laporan hanya merinci potongan secara agregat, sehingga alokasi Rp700 pada payment #895 masih memerlukan pembuktian kebijakan provider dan bukti sumber resmi.</p>
-      <Button disabled={busy||stage!=="ready"} onClick={()=>proceed("request")}>1. Kirim OTP Owner</Button>
+      <div role="status" className="rounded border p-3 text-sm">
+        {checkingReadiness ? "Memeriksa kesiapan CST-DEV (baca-saja)..." :
+          readiness?.readyForOtp ? "Sumber DEV ditemukan; OTP dapat diminta setelah memeriksa bukti." :
+          "Koreksi belum tersedia: "+(readiness?.reasons.join(", ")??"READINESS_UNAVAILABLE")}
+      </div>
+      <Button disabled={busy||checkingReadiness||!readiness?.readyForOtp||stage!=="ready"} onClick={()=>proceed("request")}>1. Kirim OTP Owner</Button>
       {stage==="otp_sent" && <div className="space-y-2">
         <label className="block text-sm" htmlFor="qris894-otp">OTP khusus koreksi</label>
         <Input id="qris894-otp" value={code} onChange={e=>setCode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" type="password" maxLength={6}/>
