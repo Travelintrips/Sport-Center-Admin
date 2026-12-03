@@ -89,9 +89,12 @@ test("wrong bank amount rejects and preserves source",async()=>{
 test("expired purpose-bound OTP rejects and leaves financials intact",async()=>{
  const baseline=await snapshot();
  await client.query("UPDATE public.bizportal_email_otp_codes SET expires_at=now()-interval '1 minute' WHERE id=501");
- await assert.rejects(execute(),/QRIS894_OWNER_REPORT_OTP_REQUIRED/);
- assert.deepEqual(await snapshot(),baseline);
- await client.query("UPDATE public.bizportal_email_otp_codes SET expires_at=now()+interval '4 minutes' WHERE id=501");
+ try {
+  await assert.rejects(execute(),/QRIS894_OWNER_REPORT_OTP_REQUIRED/);
+  assert.deepEqual(await snapshot(),baseline);
+ } finally {
+  await client.query("UPDATE public.bizportal_email_otp_codes SET expires_at=now()+interval '4 minutes' WHERE id=501");
+ }
 });
 test("failure inserting audit rolls back payment metadata and posted journal metadata",async()=>{
  const baseline=await snapshot();
