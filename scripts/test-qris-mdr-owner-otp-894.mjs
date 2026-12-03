@@ -36,6 +36,15 @@ test("OTP is new, purpose-bound and never accepts caller-supplied amounts or rep
  assert.match(route,/signed_email_otp/);
  assert.match(executor,/QRIS894_TRUSTED_REPORT_DIGEST_MISMATCH/);
 });
+test("fixed accepted screenshot is cryptographically bound without impersonating original bank PDF",()=>{
+  const screenshotSha="87a92d520b92b7dd05f70f9003c5c9d80053cec672a73a83d2fce0cf051612eb";
+  assert.match(route,/const APPROVED_SCREENSHOT_SHA256 = "/);
+  assert.ok(route.includes(screenshotSha));
+  assert.ok(executor.includes(screenshotSha));
+  assert.match(route,/digest !== APPROVED_SCREENSHOT_SHA256/);
+  assert.match(route,/report_source_type:"user_attested_screenshot"/);
+  assert.match(executor,/md.report_source_type !== "user_attested_screenshot"/);
+});
 test("separate explicit execute requires signed Owner identity, scoped approval and never approves bank",()=>{
  assert.match(route,/currentOwnerEmail\(req\)/);
  assert.match(route,/executeApprovedDevMandiri894Correction\(client/);
