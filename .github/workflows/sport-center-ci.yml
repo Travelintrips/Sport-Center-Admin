@@ -165,6 +165,9 @@ jobs:
       - name: Verify posted settlement correction planner never authorizes financial writes
         run: node --test scripts/qa/posted-settlement-correction-plan.test.mjs
 
+      - name: Verify Issue 894 Mandiri evidence correction planner remains read-only
+        run: node --test scripts/qa/qris-mandiri-894-correction-plan.test.mjs
+
       - name: Verify Issue 886 Owner OTP issuance route is strictly DEV and purpose scoped
         run: node --test scripts/test-posted-correction-owner-otp-api-886.mjs
 
