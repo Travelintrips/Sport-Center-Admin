@@ -36,6 +36,12 @@ test("source writes are atomic, amount constrained and preserve posted journal f
  assert.match(source,/QRIS894_JOURNAL_METADATA_READBACK_FAILED/);
  assert.doesNotMatch(source,/UPDATE sport_center\.accounting_journals|DELETE FROM sport_center\.accounting_journals|UPDATE public\.bank_mutations/);
 });
+test("Mandiri payment account matches the verified active company bank account",()=>{
+ assert.match(source,/public\.company_bank_accounts/);
+ assert.match(source,/id=2 AND company_id=1 AND is_active=true/);
+ assert.match(source,/account_number=\$1 LIMIT 1/);
+ assert.match(source,/QRIS894_REGISTERED_BANK_ACCOUNT_MISMATCH/);
+});
 test("financial correction audit is append-only and public privileges are revoked",()=>{
  assert.match(ddl,/correction_key text not null unique/);
  assert.match(ddl,/before_values jsonb not null/);
