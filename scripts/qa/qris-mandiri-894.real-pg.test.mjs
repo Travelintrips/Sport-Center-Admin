@@ -43,8 +43,8 @@ END; $$`,
 "CREATE TRIGGER fixture_payment_mdr_sync AFTER UPDATE OF mdr_rate,mdr_amount ON sport_center.sport_payments FOR EACH ROW EXECUTE FUNCTION sport_center.fixture_payment_sync()",
 `CREATE FUNCTION sport_center.fixture_audit_failure() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN IF current_setting('qris894.fail_audit',true)='on' THEN RAISE EXCEPTION 'INJECTED_AUDIT_FAILURE'; END IF; RETURN NEW; END; $$`,
-"INSERT INTO public.bank_mutations VALUES(434494,1,'2026-11-14',506850,'unmatched','IN','2')",
-"INSERT INTO public.company_bank_accounts VALUES(2,1,'Bank Mandiri','1640006707220',true)",
+"INSERT INTO public.bank_mutations VALUES(434494,1,'2026-11-14',506850,'unmatched','IN','17')",
+"INSERT INTO public.company_bank_accounts VALUES(17,1,'Bank Mandiri','1640006707220',true)",
 "INSERT INTO sport_center.sport_payments VALUES(894,1,350000,0.007,2450,347550,'QRIS','mandiri_direct','confirmed','unsettled','2026-11-14','1640006707220','PROD-MANDIRI-SC-20260831-v1'),(895,1,100000,0,0,100000,'QRIS','mandiri_direct','confirmed','unsettled','2026-11-14','1640006707220','PROD-MANDIRI-SC-20260831-v1'),(896,1,30000,0,0,0,'QRIS','mandiri_direct','confirmed','unsettled','2026-11-14','1640006707220','PROD-MANDIRI-SC-20260831-v1'),(897,1,30000,0,0,30000,'QRIS','mandiri_direct','confirmed','unsettled','2026-11-14','1640006707220','PROD-MANDIRI-SC-20260831-v1')",
 "INSERT INTO sport_center.accounting_journals VALUES(7230,894,1,'payment_confirmed','posted',350000,0.007,2450,350000,350000),(7231,895,1,'payment_confirmed','posted',100000,0,0,100000,100000),(7234,896,1,'payment_confirmed','posted',30000,0,0,30000,30000),(7251,897,1,'payment_confirmed','posted',30000,0,0,30000,30000)",
 "INSERT INTO sport_center.accounting_journal_lines VALUES(1,7230,'debit',350000),(2,7230,'credit',350000),(3,7231,'debit',100000),(4,7231,'credit',100000),(5,7234,'debit',30000),(6,7234,'credit',30000),(7,7251,'debit',30000),(8,7251,'credit',30000)",
@@ -100,12 +100,22 @@ test("expired purpose-bound OTP rejects and leaves financials intact",async()=>{
 });
 test("registered Mandiri account mismatch rejects before any financial write",async()=>{
  const baseline=await snapshot();
- await client.query("UPDATE public.company_bank_accounts SET is_active=false WHERE id=2");
+ await client.query("UPDATE public.company_bank_accounts SET is_active=false WHERE id=17");
  try {
   await assert.rejects(execute(),/QRIS894_REGISTERED_BANK_ACCOUNT_MISMATCH/);
   assert.deepEqual(await snapshot(),baseline);
  } finally {
-  await client.query("UPDATE public.company_bank_accounts SET is_active=true WHERE id=2");
+  await client.query("UPDATE public.company_bank_accounts SET is_active=true WHERE id=17");
+ }
+});
+test("bank mutation must link to the same active Mandiri registry account",async()=>{
+ const baseline=await snapshot();
+ await client.query("UPDATE public.bank_mutations SET bank_account_id='2' WHERE id=434494");
+ try{
+  await assert.rejects(execute(),/QRIS894_REGISTERED_BANK_ACCOUNT_MISMATCH/);
+  assert.deepEqual(await snapshot(),baseline);
+ }finally{
+  await client.query("UPDATE public.bank_mutations SET bank_account_id='17' WHERE id=434494");
  }
 });
 test("failure inserting audit rolls back payment metadata and posted journal metadata",async()=>{
