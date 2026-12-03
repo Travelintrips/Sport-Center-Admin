@@ -168,6 +168,9 @@ jobs:
       - name: Verify Issue 894 Mandiri evidence correction planner remains read-only
         run: node --test scripts/qa/qris-mandiri-894-correction-plan.test.mjs
 
+      - name: Verify Issue 894 DEV financial writer is purpose OTP gated with immutable audit
+        run: node --test scripts/qa/execute-approved-dev-mandiri-894-correction.test.mjs
+
       - name: Verify Issue 886 Owner OTP issuance route is strictly DEV and purpose scoped
         run: node --test scripts/test-posted-correction-owner-otp-api-886.mjs
 
