@@ -41,6 +41,10 @@ export async function executeApprovedDevMandiri894Correction(db, { approvalReque
     ].join(" "), [approvalRequestId]);
     const a = approvals.rows[0];
     const md = a?.metadata ?? {};
+    const reportDigest = String(process.env.QRIS894_REPORT_SHA256_DEV ?? "").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(reportDigest) || String(md.report_sha256 ?? "").toLowerCase() !== reportDigest) {
+      throw new Error("QRIS894_TRUSTED_REPORT_DIGEST_MISMATCH");
+    }
     if (!a || a.status!=="approved" ||
       !["owner","super_admin"].includes(String(a.approver_role ?? "").toLowerCase()) ||
       a.approval_type!=="signed_email_otp" || !a.otp_verified_at ||
