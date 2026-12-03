@@ -18,6 +18,7 @@ const router = Router();
 const ONLY_OWNER = roleMiddleware("owner", "super_admin");
 const PURPOSE = "qris-mdr-source-correction:1:434494:2026-11-14";
 const DEV_REF = "xssrfshdrtdfupgqwfdw";
+const APPROVED_SCREENSHOT_SHA256 = "87a92d520b92b7dd05f70f9003c5c9d80053cec672a73a83d2fce0cf051612eb";
 let correctionPool: pg.Pool | null = null;
 
 function enabled() {
@@ -26,7 +27,9 @@ function enabled() {
 }
 function trustedDigest() {
   const digest = String(process.env.QRIS894_REPORT_SHA256_DEV ?? "").toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(digest)) throw new Error("QRIS894_TRUSTED_REPORT_UNAVAILABLE");
+  // User-accepted WebP screenshot, not an original PDF/bank email attachment.
+  // Require exact content fingerprint rather than an arbitrary 64-hex value.
+  if (digest !== APPROVED_SCREENSHOT_SHA256) throw new Error("QRIS894_TRUSTED_REPORT_UNAVAILABLE");
   return digest;
 }
 function getPool() {
@@ -99,7 +102,7 @@ router.get("/admin/qris-mdr-corrections/dev/readiness",async(req,res)=>{
   let client:pg.PoolClient|null=null;
   try {
     await currentOwnerEmail(req);
-    const reportConfigured=/^[0-9a-f]{64}$/i.test(String(process.env.QRIS894_REPORT_SHA256_DEV??""));
+    const reportConfigured=String(process.env.QRIS894_REPORT_SHA256_DEV??"").toLowerCase()===APPROVED_SCREENSHOT_SHA256;
     client=await getPool().connect();
     const bank=await client.query(
       "SELECT count(*)::int AS n FROM public.bank_mutations WHERE id=434494 AND company_id=1 AND transaction_date='2026-11-14' AND amount=506850 AND status='unmatched' AND direction='IN'"
@@ -204,7 +207,7 @@ router.post("/admin/qris-mdr-corrections/dev/otp/verify",async(req,res)=>{
       [otp.id]);
     const metadata={
       purpose:"qris_mdr_source_correction_894",
-      report_sha256:reportSha256,report_date:"2026-11-14",
+      report_sha256:reportSha256,report_source_type:"user_attested_screenshot",report_date:"2026-11-14",
       report_gross:510000,report_discount:3150,report_net:506850,
       bank_mutation_id:434494,otpEvidenceId:String(otp.id)
     };
