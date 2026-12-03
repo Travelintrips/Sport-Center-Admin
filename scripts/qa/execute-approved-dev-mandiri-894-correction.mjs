@@ -124,6 +124,17 @@ export async function executeApprovedDevMandiri894Correction(db, { approvalReque
         payments.some(x=>x.rule!=="PROD-MANDIRI-SC-20260831-v1")) {
       throw new Error("QRIS894_PROVIDER_ACCOUNT_OR_RULE_MISMATCH");
     }
+    // Verify the bank mutation's account ID against the company's active
+    // Mandiri account registry, not merely a hard-coded ID or string suffix.
+    const accountMapping = await db.query([
+      "SELECT id FROM public.company_bank_accounts",
+      "WHERE id=2 AND company_id=1 AND is_active=true",
+      "AND lower(bank_name) LIKE '%mandiri%'",
+      "AND account_number=$1 LIMIT 1"
+    ].join(" "),[bankAccount]);
+    if (accountMapping.rows.length!==1) {
+      throw new Error("QRIS894_REGISTERED_BANK_ACCOUNT_MISMATCH");
+    }
     const proposal=planMandiriQrisCorrection894({
       report:{date:"2026-11-14",accountEnding:"7220",gross:510000,discount:3150,net:506850},
       bankMutation:{id:Number(bank.id),companyId:Number(bank.company_id),transactionDate:String(bank.transaction_date),
