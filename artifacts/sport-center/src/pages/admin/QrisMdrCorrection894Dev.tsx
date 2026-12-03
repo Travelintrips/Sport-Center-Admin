@@ -82,7 +82,7 @@ export default function QrisMdrCorrection894Dev(){
         <span>Payment #895 / SC-1778</span><strong>MDR Rp0 → Rp700, Netto Rp99.300</strong>
         <span>Payment #896 / SC-1779</span><strong>Netto Rp0 → Rp30.000</strong>
       </div>
-      <p className="text-sm">Bukti screenshot Mandiri sudah dikonfirmasi valid oleh pengguna untuk total settlement. MDR Rp700 pada payment #895 adalah atribusi berdasarkan tarif Mandiri 0,7% dan total laporan; laporan tidak mencantumkan MDR per payment. OTP Owner khusus transaksi tetap wajib.</p>
+      <p className="text-sm">Bukti screenshot Mandiri sudah dikonfirmasi valid oleh pengguna untuk total settlement secara agregat. MDR Rp700 pada payment #895 adalah atribusi berdasarkan tarif Mandiri 0,7% dan total laporan; laporan tidak mencantumkan MDR per payment. OTP Owner khusus transaksi tetap wajib.</p>
       <div role="status" className="rounded border p-3 text-sm">
         {checkingReadiness ? "Memeriksa kesiapan CST-DEV (baca-saja)..." :
           readiness?.readyForOtp ? "Sumber DEV ditemukan; OTP dapat diminta setelah memeriksa bukti." :
