@@ -121,7 +121,7 @@ export async function executeApprovedDevMandiri894Correction(db, { approvalReque
     const bankAccount=payments[0]?.bankAccountId;
     if (!bankAccount || bankAccount!=="1640006707220" ||
         payments.some(x=>x.bankAccountId!==bankAccount) ||
-        !/^\\d+$/.test(String(bank.bank_account_id)) ||
+        !/^\d+$/.test(String(bank.bank_account_id)) ||
         payments.some(x=>x.rule!=="PROD-MANDIRI-SC-20260831-v1")) {
       throw new Error("QRIS894_PROVIDER_ACCOUNT_OR_RULE_MISMATCH");
     }
