@@ -27,8 +27,8 @@ test("the Owner OTP is isolated from BizPortal and AI Core's shared OTP table",(
 });
 test("the dedicated route cannot fall back to booking role or connect to PROD",()=>{
  assert.match(route,/QRIS894_FINANCE_DATABASE_URL_DEV/);
- assert.match(route,/login\.split\("\."\)\[0\] !== "sc_qris894_dev_finance"/);
- assert.match(exec,/String\(cp\.user \?\? ""\)\.split\("\."\)\[0\] === "sc_qris894_dev_finance"/);
+ assert.match(route,/login\.split\("\."\)\[0\] !== "sc_qris894_dev_login"/);
+ assert.match(exec,/String\(cp\.user \?\? ""\)\.split\("\."\)\[0\] === "sc_qris894_dev_login"/);
  assert.match(route,/DEV_REF = "xssrfshdrtdfupgqwfdw"/);
  assert.doesNotMatch(route,/const raw = process\.env\.SUPABASE_DATABASE_URL_DEV/);
  assert.match(exec,/QRIS894_DEV_WRITE_ENABLED/);
