@@ -8,14 +8,15 @@ import { planMandiriQrisCorrection894 } from "./qris-mandiri-894-correction-plan
  */
 export async function executeApprovedDevMandiri894Correction(db, { approvalRequestId }) {
   if (process.env.APP_ENV !== "development" || process.env.QRIS894_DEV_WRITE_ENABLED !== "true" ||
-      !String(process.env.SUPABASE_DATABASE_URL_DEV ?? "").includes("xssrfshdrtdfupgqwfdw")) {
+      !String(process.env.QRIS894_FINANCE_DATABASE_URL_DEV ?? "").includes("xssrfshdrtdfupgqwfdw")) {
     throw new Error("QRIS894_DEV_WRITE_DISABLED");
   }
   // The trusted caller must pass a DB client actually bound to the dedicated DEV
   // project, not a PROD connection with an arbitrary DEV env string beside it.
   const cp = db?.connectionParameters ?? {};
-  const realDev = String(cp.host ?? "").includes("xssrfshdrtdfupgqwfdw") ||
-    String(cp.user ?? "").includes("xssrfshdrtdfupgqwfdw");
+  const realDev = String(cp.user ?? "").split(".")[0] === "sc_qris894_dev_finance" &&
+    (String(cp.host ?? "").includes("xssrfshdrtdfupgqwfdw") ||
+     String(cp.user ?? "").includes("xssrfshdrtdfupgqwfdw"));
   const disposableFixture = process.env.QRIS894_DISPOSABLE_TEST === "true" &&
     (cp.host === "127.0.0.1" || cp.host === "localhost") &&
     cp.database === "qris894_ci";
