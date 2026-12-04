@@ -41,7 +41,7 @@ function getPool() {
   const url = new URL(raw);
   const login = decodeURIComponent(url.username);
   if (!["postgres:","postgresql:"].includes(url.protocol) ||
-      login.split(".")[0] !== "sc_qris894_dev_finance" ||
+      login.split(".")[0] !== "sc_qris894_dev_login" ||
       (!url.hostname.includes(DEV_REF) && !login.includes(DEV_REF))) {
     throw new Error("QRIS894_DEV_DATABASE_REF_MISMATCH");
   }
