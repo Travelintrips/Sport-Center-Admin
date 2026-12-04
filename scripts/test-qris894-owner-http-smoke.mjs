@@ -14,7 +14,7 @@ const request = requireApi("supertest");
 test("Issue #894: real Express Owner routes fail closed without secrets, DB, session or OTP", async () => {
   const tmp = mkdtempSync(join(apiDir, ".qris894-http-smoke-"));
   const old = Object.fromEntries(
-    ["NODE_ENV", "APP_ENV", "SUPABASE_DATABASE_URL_DEV", "SESSION_SECRET",
+    ["NODE_ENV", "APP_ENV", "QRIS894_FINANCE_DATABASE_URL_DEV", "SESSION_SECRET",
       "QRIS894_DEV_APPROVAL_ENABLED", "QRIS894_DEV_WRITE_ENABLED"]
       .map(name => [name, process.env[name]])
   );
@@ -24,7 +24,7 @@ test("Issue #894: real Express Owner routes fail closed without secrets, DB, ses
     Object.assign(process.env, {
       NODE_ENV: "development",
       APP_ENV: "development",
-      SUPABASE_DATABASE_URL_DEV: "postgresql://nobody:nobody@127.0.0.1:1/qris894_unreachable_qa",
+      QRIS894_FINANCE_DATABASE_URL_DEV: "postgresql://nobody:nobody@127.0.0.1:1/qris894_unreachable_qa",
       SESSION_SECRET: "qris894-only-local-sandbox-session-key-0000000",
       QRIS894_DEV_APPROVAL_ENABLED: "false",
       QRIS894_DEV_WRITE_ENABLED: "false"
