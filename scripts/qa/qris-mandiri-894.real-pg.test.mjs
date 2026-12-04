@@ -60,7 +60,7 @@ before(async()=>{
  process.env.QRIS894_DEV_WRITE_ENABLED="true";
  process.env.QRIS894_DISPOSABLE_TEST="true";
  process.env.QRIS894_REPORT_SHA256_DEV="87a92d520b92b7dd05f70f9003c5c9d80053cec672a73a83d2fce0cf051612eb";
- process.env.SUPABASE_DATABASE_URL_DEV="postgresql://fixture:xssrfshdrtdfupgqwfdw@127.0.0.1/only-local-ci";
+ process.env.QRIS894_FINANCE_DATABASE_URL_DEV="postgresql://fixture:xssrfshdrtdfupgqwfdw@127.0.0.1/only-local-ci";
 });
 after(async()=>{
  await client.query("DROP SCHEMA sport_center CASCADE");
