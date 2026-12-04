@@ -14,7 +14,12 @@ CREATE TABLE IF NOT EXISTS sport_center.qris894_owner_otp (
   verified_at timestamptz,
   CONSTRAINT qris894_otp_purpose CHECK (purpose='qris-mdr-source-correction:1:434494:2026-11-14'),
   CONSTRAINT qris894_otp_owner CHECK (lower(email)='admcst001@gmail.com'),
-  CONSTRAINT qris894_otp_sha256_hash CHECK (code_hash IS NULL OR code_hash ~ '^[a-f0-9]{64}
+  CONSTRAINT qris894_otp_sha256_hash CHECK (code_hash IS NULL OR length(code_hash)=64)
+);
+CREATE INDEX IF NOT EXISTS qris894_owner_otp_lookup_idx
+ ON sport_center.qris894_owner_otp(email,purpose,created_at DESC,id DESC);
+ALTER TABLE sport_center.qris894_owner_otp ENABLE ROW LEVEL SECURITY;
+DO $guard$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='sc_booking_dev_737')
      OR NOT EXISTS (SELECT 1 FROM public.company_bank_accounts WHERE id=17 AND company_id=1 AND is_active AND account_number='1640006707220')
