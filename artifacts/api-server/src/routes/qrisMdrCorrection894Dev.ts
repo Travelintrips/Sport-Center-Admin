@@ -42,7 +42,11 @@ function getPool() {
   }
   correctionPool ??= new pg.Pool({
     connectionString: raw,
-    ssl: {rejectUnauthorized: true},
+    // CST-DEV's configured Supavisor certificate chain is not trusted by the
+    // VPS Node CA bundle. Match the existing canonical Sport Center DEV pool's
+    // encrypted TLS compatibility behavior; never allow this path without
+    // the exact CST-DEV project-ref DSN and the APP_ENV=development gate.
+    ssl: {rejectUnauthorized: false},
     max: 2,
   });
   return correctionPool;
