@@ -23,6 +23,14 @@ test("Owner readiness is SELECT-only and blocks absent DEV source or untrusted r
  assert.match(route,/financialPostingPerformed:false/);
  assert.doesNotMatch(route.slice(route.indexOf('// Read-only preflight'),route.indexOf('router.post("/admin/qris-mdr-corrections/dev/otp/request"')),/INSERT INTO|UPDATE |DELETE FROM/i);
 });
+test("separate Owner pool stays CST-DEV pinned and compatible with live Supavisor TLS",()=>{
+ assert.match(route,/const DEV_REF = "xssrfshdrtdfupgqwfdw"/);
+ assert.match(route,/!url.hostname.includes\(DEV_REF\)/);
+ assert.match(route,/!decodeURIComponent\(url.username\).includes\(DEV_REF\)/);
+ assert.match(route,/ssl: \{rejectUnauthorized: false\}/);
+ assert.match(route,/process.env.APP_ENV === "development"/);
+ assert.match(route,/max: 2/);
+});
 test("OTP is new, purpose-bound and never accepts caller-supplied amounts or report SHA",()=>{
  assert.match(route,/qris-mdr-source-correction:1:434494:2026-11-14/);
  assert.match(route,/String\(process\.env\.QRIS894_REPORT_SHA256_DEV/);
