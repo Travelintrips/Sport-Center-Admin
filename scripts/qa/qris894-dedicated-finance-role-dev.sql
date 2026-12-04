@@ -39,7 +39,7 @@ GRANT USAGE ON SEQUENCE public.approval_requests_id_seq,public.bizportal_email_o
 CREATE POLICY qris894_dev_bank_read ON public.bank_mutations
  FOR SELECT TO sc_qris894_dev_finance
  USING (CURRENT_USER=SESSION_USER AND id=434494 AND company_id=1
- AND transaction_date=DATE '2026-11-14' AND direction='IN' AND status='unmatched'
+ AND transaction_date::text='2026-11-14' AND direction='IN' AND status='unmatched'
  AND bank_account_id='17');
 CREATE POLICY qris894_dev_bank_registry_read ON public.company_bank_accounts
  FOR SELECT TO sc_qris894_dev_finance
