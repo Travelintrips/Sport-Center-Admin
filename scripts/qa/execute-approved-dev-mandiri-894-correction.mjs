@@ -29,7 +29,7 @@ export async function executeApprovedDevMandiri894Correction(db, { approvalReque
     const approvals = await db.query([
       "SELECT a.id,a.status,a.approver_role,a.approval_type,a.approved_by,a.approved_at,a.metadata,",
       "o.email otp_email,o.verified_at otp_verified_at",
-      "FROM public.approval_requests a JOIN public.bizportal_email_otp_codes o",
+      "FROM public.approval_requests a JOIN sport_center.qris894_owner_otp o",
       "ON o.id::text=a.metadata->>'otpEvidenceId'",
       "AND o.purpose='qris-mdr-source-correction:1:434494:2026-11-14'",
       "AND lower(o.email)=lower(a.approved_by)",
