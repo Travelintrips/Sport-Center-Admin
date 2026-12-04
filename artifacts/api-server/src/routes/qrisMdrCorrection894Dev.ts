@@ -149,13 +149,13 @@ router.post("/admin/qris-mdr-corrections/dev/otp/request",async (req,res)=>{
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+PURPOSE]);
     await sourcePreflight(client);
     const count=await client.query([
-      "SELECT count(*)::int n FROM public.bizportal_email_otp_codes",
+      "SELECT count(*)::int n FROM sport_center.qris894_owner_otp",
       "WHERE email=$1 AND purpose=$2 AND created_at>now()-interval '10 minutes'",
     ].join(" "),[email,PURPOSE]);
     if(Number(count.rows[0]?.n??0)>=3)throw new Error("QRIS894_OTP_RATE_LIMIT");
     const code=String(crypto.randomInt(0,1000000)).padStart(6,"0");
     await client.query([
-      "INSERT INTO public.bizportal_email_otp_codes",
+      "INSERT INTO sport_center.qris894_owner_otp",
       "(email,request_ip,purpose,code_hash,attempts,expires_at)",
       "VALUES($1,$2,$3,$4,0,now()+interval '5 minutes')"
     ].join(" "),[email,String(req.ip??"unknown").slice(0,255),PURPOSE,digestOtp(email,code)]);
@@ -196,18 +196,18 @@ router.post("/admin/qris-mdr-corrections/dev/otp/verify",async(req,res)=>{
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+PURPOSE]);
     await sourcePreflight(client);
     const result=await client.query([
-      "SELECT id,code_hash FROM public.bizportal_email_otp_codes",
+      "SELECT id,code_hash FROM sport_center.qris894_owner_otp",
       "WHERE email=$1 AND purpose=$2 AND verified_at IS NULL",
       "AND expires_at>now() AND attempts<5 ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",
     ].join(" "),[email,PURPOSE]);
     const otp=result.rows[0];
     if(!otp || !safeCompare(String(otp.code_hash??""),digestOtp(email,code))) {
-      if(otp)await client.query("UPDATE public.bizportal_email_otp_codes SET attempts=attempts+1 WHERE id=$1",[otp.id]);
+      if(otp)await client.query("UPDATE sport_center.qris894_owner_otp SET attempts=attempts+1 WHERE id=$1",[otp.id]);
       await client.query("COMMIT");committed=true;
       res.status(401).json({code:"QRIS894_OTP_INVALID"}); return;
     }
     await client.query(
-      "UPDATE public.bizportal_email_otp_codes SET verified_at=now(),code_hash=NULL WHERE id=$1",
+      "UPDATE sport_center.qris894_owner_otp SET verified_at=now(),code_hash=NULL WHERE id=$1",
       [otp.id]);
     const metadata={
       purpose:"qris_mdr_source_correction_894",
