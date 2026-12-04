@@ -180,6 +180,9 @@ jobs:
       - name: Verify Issue 894 Owner HTTP handlers reject unauthenticated and disabled financial actions
         run: node --test scripts/test-qris894-owner-http-smoke.mjs
 
+      - name: Verify Issue 894 correction role is dormant and OTP table isolated from AI Core
+        run: node --test scripts/qa/qris894-dedicated-role.test.mjs
+
       - name: Verify Issue 886 Owner OTP issuance route is strictly DEV and purpose scoped
         run: node --test scripts/test-posted-correction-owner-otp-api-886.mjs
 
