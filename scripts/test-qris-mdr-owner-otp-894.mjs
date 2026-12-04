@@ -26,7 +26,7 @@ test("Owner readiness is SELECT-only and blocks absent DEV source or untrusted r
 test("separate Owner pool stays CST-DEV pinned and compatible with live Supavisor TLS",()=>{
  assert.match(route,/const DEV_REF = "xssrfshdrtdfupgqwfdw"/);
  assert.match(route,/!url.hostname.includes\(DEV_REF\)/);
- assert.match(route,/!decodeURIComponent\(url.username\).includes\(DEV_REF\)/);
+ assert.match(route,/!login.includes\(DEV_REF\)/);
  assert.match(route,/process.env.QRIS894_FINANCE_DATABASE_URL_DEV/);
  assert.match(route,/login.split\("\."\)\[0\] !== "sc_qris894_dev_finance"/);
  assert.doesNotMatch(route,/const raw = process.env.SUPABASE_DATABASE_URL_DEV/);
