@@ -28,7 +28,7 @@ test("separate Owner pool stays CST-DEV pinned and compatible with live Supaviso
  assert.match(route,/!url.hostname.includes\(DEV_REF\)/);
  assert.match(route,/!login.includes\(DEV_REF\)/);
  assert.match(route,/process.env.QRIS894_FINANCE_DATABASE_URL_DEV/);
- assert.match(route,/login.split\("\."\)\[0\] !== "sc_qris894_dev_finance"/);
+ assert.match(route,/login.split\("\."\)\[0\] !== "sc_qris894_dev_login"/);
  assert.doesNotMatch(route,/const raw = process.env.SUPABASE_DATABASE_URL_DEV/);
  assert.match(executor,/String\(cp.user \?\? ""\).split\("\."\)\[0\] === "sc_qris894_dev_login"/);
  assert.match(route,/sport_center.qris894_owner_otp/);
