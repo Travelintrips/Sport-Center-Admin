@@ -14,7 +14,7 @@ const schema=[
 "CREATE TABLE public.bank_mutations(id integer primary key,company_id integer,transaction_date date,amount numeric,status text,direction text,bank_account_id text)",
 "CREATE TABLE public.company_bank_accounts(id integer primary key,company_id integer,bank_name text,account_number text,is_active boolean)",
 "CREATE TABLE public.approval_requests(id integer primary key,company_id integer,module text,doc_type text,doc_id integer,approved_by text,approved_at timestamptz,status text,approver_role text,approval_type text,metadata jsonb)",
-"CREATE TABLE public.bizportal_email_otp_codes(id integer primary key,email text,purpose text,attempts integer,verified_at timestamptz,created_at timestamptz,expires_at timestamptz)",
+"CREATE TABLE sport_center.qris894_owner_otp(id integer primary key,email text,purpose text,attempts integer,verified_at timestamptz,created_at timestamptz,expires_at timestamptz)",
 "CREATE TABLE public.bank_reconciliation_matches(id integer primary key,mutation_id integer,status text)",
 "CREATE TABLE sport_center.sport_payments(id integer primary key,company_id integer,amount numeric,mdr_rate numeric,mdr_amount numeric,net_amount numeric,payment_method text,payment_provider text,status text,settlement_status text,expected_settlement_date text,bank_account_id text,settlement_rule_version text)",
 "CREATE TABLE sport_center.payment_settlement_batches(id bigint primary key,status text)",
@@ -48,7 +48,7 @@ BEGIN IF current_setting('qris894.fail_audit',true)='on' THEN RAISE EXCEPTION 'I
 "INSERT INTO sport_center.sport_payments VALUES(894,1,350000,0.007,2450,347550,'QRIS','mandiri_direct','confirmed','unsettled','2026-11-14','1640006707220','PROD-MANDIRI-SC-20260831-v1'),(895,1,100000,0,0,100000,'QRIS','mandiri_direct','confirmed','unsettled','2026-11-14','1640006707220','PROD-MANDIRI-SC-20260831-v1'),(896,1,30000,0,0,0,'QRIS','mandiri_direct','confirmed','unsettled','2026-11-14','1640006707220','PROD-MANDIRI-SC-20260831-v1'),(897,1,30000,0,0,30000,'QRIS','mandiri_direct','confirmed','unsettled','2026-11-14','1640006707220','PROD-MANDIRI-SC-20260831-v1')",
 "INSERT INTO sport_center.accounting_journals VALUES(7230,894,1,'payment_confirmed','posted',350000,0.007,2450,350000,350000),(7231,895,1,'payment_confirmed','posted',100000,0,0,100000,100000),(7234,896,1,'payment_confirmed','posted',30000,0,0,30000,30000),(7251,897,1,'payment_confirmed','posted',30000,0,0,30000,30000)",
 "INSERT INTO sport_center.accounting_journal_lines VALUES(1,7230,'debit',350000),(2,7230,'credit',350000),(3,7231,'debit',100000),(4,7231,'credit',100000),(5,7234,'debit',30000),(6,7234,'credit',30000),(7,7251,'debit',30000),(8,7251,'credit',30000)",
-"INSERT INTO public.bizportal_email_otp_codes VALUES(501,'owner@example.invalid','qris-mdr-source-correction:1:434494:2026-11-14',0,now(),now()-interval '1 minute',now()+interval '4 minutes')",
+"INSERT INTO sport_center.qris894_owner_otp VALUES(501,'owner@example.invalid','qris-mdr-source-correction:1:434494:2026-11-14',0,now(),now()-interval '1 minute',now()+interval '4 minutes')",
 "INSERT INTO public.approval_requests VALUES(501,1,'sport_center','qris_mdr_source_correction',434494,'owner@example.invalid',now(),'approved','owner','signed_email_otp',jsonb_build_object('otpEvidenceId','501','purpose','qris_mdr_source_correction_894','report_sha256','87a92d520b92b7dd05f70f9003c5c9d80053cec672a73a83d2fce0cf051612eb','report_source_type','user_attested_screenshot','report_date','2026-11-14','report_gross',510000,'report_discount',3150,'report_net',506850))"
 ];
 before(async()=>{
@@ -64,7 +64,7 @@ before(async()=>{
 });
 after(async()=>{
  await client.query("DROP SCHEMA sport_center CASCADE");
- for(const name of ["bank_mutations","company_bank_accounts","approval_requests","bizportal_email_otp_codes","bank_reconciliation_matches"])await client.query(`DROP TABLE public.${name}`);
+ for(const name of ["bank_mutations","company_bank_accounts","approval_requests","bank_reconciliation_matches"])await client.query(`DROP TABLE public.${name}`);
  await client.end();
 });
 const execute=()=>executeApprovedDevMandiri894Correction(client,{approvalRequestId:501});
@@ -90,12 +90,12 @@ test("wrong bank amount rejects and preserves source",async()=>{
 });
 test("expired purpose-bound OTP rejects and leaves financials intact",async()=>{
  const baseline=await snapshot();
- await client.query("UPDATE public.bizportal_email_otp_codes SET expires_at=now()-interval '1 minute' WHERE id=501");
+ await client.query("UPDATE sport_center.qris894_owner_otp SET expires_at=now()-interval '1 minute' WHERE id=501");
  try {
   await assert.rejects(execute(),/QRIS894_OWNER_REPORT_OTP_REQUIRED/);
   assert.deepEqual(await snapshot(),baseline);
  } finally {
-  await client.query("UPDATE public.bizportal_email_otp_codes SET expires_at=now()+interval '4 minutes' WHERE id=501");
+  await client.query("UPDATE sport_center.qris894_owner_otp SET expires_at=now()+interval '4 minutes' WHERE id=501");
  }
 });
 test("registered Mandiri account mismatch rejects before any financial write",async()=>{
