@@ -33,11 +33,16 @@ function trustedDigest() {
   return digest;
 }
 function getPool() {
-  const raw = process.env.SUPABASE_DATABASE_URL_DEV;
-  if (!raw) throw new Error("QRIS894_DEV_DATABASE_UNAVAILABLE");
+  // Finance OTP and bank reconciliation MUST NOT reuse the booking runtime
+  // database identity sc_booking_dev_737. An explicitly provisioned separate
+  // LOGIN identity is required; the staged DB role remains NOLOGIN by default.
+  const raw = process.env.QRIS894_FINANCE_DATABASE_URL_DEV;
+  if (!raw) throw new Error("QRIS894_FINANCE_ROLE_NOT_PROVISIONED");
   const url = new URL(raw);
+  const login = decodeURIComponent(url.username);
   if (!["postgres:","postgresql:"].includes(url.protocol) ||
-      (!url.hostname.includes(DEV_REF) && !decodeURIComponent(url.username).includes(DEV_REF))) {
+      login.split(".")[0] !== "sc_qris894_dev_finance" ||
+      (!url.hostname.includes(DEV_REF) && !login.includes(DEV_REF))) {
     throw new Error("QRIS894_DEV_DATABASE_REF_MISMATCH");
   }
   correctionPool ??= new pg.Pool({
