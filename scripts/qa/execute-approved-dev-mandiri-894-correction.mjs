@@ -14,7 +14,7 @@ export async function executeApprovedDevMandiri894Correction(db, { approvalReque
   // The trusted caller must pass a DB client actually bound to the dedicated DEV
   // project, not a PROD connection with an arbitrary DEV env string beside it.
   const cp = db?.connectionParameters ?? {};
-  const realDev = String(cp.user ?? "").split(".")[0] === "sc_qris894_dev_finance" &&
+  const realDev = String(cp.user ?? "").split(".")[0] === "sc_qris894_dev_login" &&
     (String(cp.host ?? "").includes("xssrfshdrtdfupgqwfdw") ||
      String(cp.user ?? "").includes("xssrfshdrtdfupgqwfdw"));
   const disposableFixture = process.env.QRIS894_DISPOSABLE_TEST === "true" &&
