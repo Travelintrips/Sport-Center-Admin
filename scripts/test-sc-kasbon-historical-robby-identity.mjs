@@ -23,6 +23,22 @@ for(const [period,name,row,g] of [
  assert.equal(plan.writes[0].name,name);
 }
 assert.equal(resolvePayrollIdentity("SC003","Robby Rahman","2026-12").name,"Robby Rahman");
+const seno={employeeId:"SC005",fullName:"Seno Almano Setiawan",total:3000000};
+const senoAlias=resolvePayrollIdentity(seno.employeeId,seno.fullName,"2026-11");
+assert.equal(senoAlias.name,"SENO");
+assert.equal(senoAlias.expectedRow,5);
+const senoPlan=planKasbonSalaryColumnG([seno],payrollRows("SENO",5,""),{SC005:senoAlias.name});
+assert.deepEqual(senoPlan.writes.map(x=>[x.employeeId,x.name,x.range,x.amount]),[["SC005","SENO","G5",3000000]]);
+assert.equal(resolvePayrollIdentity("SC005","Seno Almano Setiawan","2026-12").name,"Seno Almano Setiawan","November alias must not leak into other months");
+assert.throws(()=>resolvePayrollIdentity("SC005","Different Employee","2026-11"),/SALARY_EMPLOYEE_ALIAS_IDENTITY_CHANGED/);
+const rian={employeeId:"SC009",fullName:"Rian Ucok",total:2871000};
+const rianAlias=resolvePayrollIdentity(rian.employeeId,rian.fullName,"2026-11");
+assert.equal(rianAlias.name,"RIAN");
+assert.equal(rianAlias.expectedRow,18);
+const rianPlan=planKasbonSalaryColumnG([rian],payrollRows("RIAN",18,1500000),{SC009:rianAlias.name});
+assert.deepEqual(rianPlan.writes.map(x=>[x.employeeId,x.name,x.range,x.amount]),[["SC009","RIAN","G18",2871000]]);
+assert.equal(resolvePayrollIdentity("SC009","Rian Ucok","2026-12").name,"Rian Ucok","November alias must not leak into other months");
+assert.throws(()=>resolvePayrollIdentity("SC009","Different Employee","2026-11"),/SALARY_EMPLOYEE_ALIAS_IDENTITY_CHANGED/);
 assert.throws(()=>resolvePayrollIdentity("SC003","Other Employee","2026-11"),/SALARY_EMPLOYEE_ALIAS_IDENTITY_CHANGED/);
 for(const [period,row,name] of [["2026-10",8,"ROBBY RAHMAN"],["2026-11",9,"ROBY RAHMAN"]]){
  const alias=resolvePayrollIdentity("SC003","Robby Rahman",period);

@@ -854,9 +854,30 @@ async function printKwitansi(booking: any, settings?: any) {
   const bankAccount = settings?.bankAccount ?? "";
   const bankAccountName = settings?.bankAccountName ?? "";
   const logoUrl = settings?.logoUrl ?? "";
-  const now = new Date().toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" });
+  let now = new Date().toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" });
+  let receiptNumber = booking.groupRef ?? booking.orderNumber;
+  let receiptDraft = false;
+  // An official CST receipt number is distinct from the original GRP/CART/SC
+  // reference. For unpaid Corporate groups preview is visibly DRAFT, never paid.
+  if (booking.payerType === "company" && booking.companyCustomerId != null) {
+    const response = await fetch(`/api/admin/bookings/receipt-number/${booking.id}`, {
+      headers: { Authorization: `Bearer ${getToken() ?? ""}` },
+    });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      window.alert(problem.error || "Nomor kwitansi perusahaan tidak dapat diverifikasi");
+      return;
+    }
+    const issued = await response.json();
+    receiptNumber = String(issued.receiptNumber);
+    receiptDraft = issued.draft === true;
+    now = new Date(String(issued.issuedAt)).toLocaleDateString("id-ID", {
+      day:"numeric", month:"long", year:"numeric", timeZone:"Asia/Jakarta",
+    });
+  }
 
-  const statusLabel = booking.status === "completed" ? "Lunas" :
+  const statusLabel = receiptDraft ? "DRAFT — BELUM LUNAS" :
+    booking.status === "completed" ? "Lunas" :
     booking.status === "confirmed" ? "Dikonfirmasi" :
     booking.status === "cancelled" ? "Dibatalkan" : booking.status;
 
@@ -911,7 +932,7 @@ async function printKwitansi(booking: any, settings?: any) {
 <html lang="id">
 <head>
   <meta charset="UTF-8"/>
-  <title>Kwitansi ${booking.orderNumber}</title>
+  <title>Kwitansi ${receiptNumber}</title>
   <style>
     * { margin:0; padding:0; box-sizing:border-box; }
     body { font-family: Arial, sans-serif; color: #1a1a1a; background: #fff; padding: 40px; max-width: 720px; margin: auto; font-size: 12px; }
@@ -970,7 +991,9 @@ async function printKwitansi(booking: any, settings?: any) {
     </div>
     <div class="header-right">
       <div class="kwitansi-title">KWITANSI</div>
-      <div class="kwitansi-num">${booking.groupRef && isGroup ? booking.groupRef : booking.orderNumber}</div>
+      <div class="kwitansi-num">${receiptNumber}</div>
+      <div style="font-size:11px;color:#555;margin-top:3px;">Referensi Booking: ${booking.groupRef && isGroup ? booking.groupRef : booking.orderNumber}</div>
+      ${receiptDraft ? '<div style="color:#b91c1c;font-weight:900;margin-top:5px;">DRAFT — BELUM LUNAS (BUKAN BUKTI PEMBAYARAN)</div>' : ''}
       <div class="kwitansi-date">Tanggal Kwitansi</div>
       <div style="font-size:11px;color:#333;margin-top:2px;">${now}</div>
     </div>
@@ -3139,7 +3162,9 @@ function BookingDetailDrawer({
                  {booking.groupRef ? "Biaya Tambahan (sekali untuk seluruh grup)" : "Biaya Tambahan"}
               </label>
               <p className="mt-1 text-[11px] text-amber-700/80 dark:text-amber-300/80">
-                Hanya dapat diubah sebelum booking memiliki pembayaran.
+                {booking.groupRef
+                  ? "Biaya dihitung sekali untuk seluruh grup. Untuk Corporate, dapat diubah selama belum dibayar dan belum ditagih. Nominal harus sudah termasuk PPN."
+                  : "Hanya dapat diubah sebelum booking memiliki pembayaran. Nominal sudah termasuk PPN."}
               </p>
             </div>
             {chargeDraft.map((charge, index) => (
@@ -3157,7 +3182,7 @@ function BookingDetailDrawer({
                   onChange={(event) => setChargeDraft((current) => current.map((item, itemIndex) =>
                     itemIndex === index ? { ...item, amount: event.target.value.replace(/[^0-9]/g, "") } : item,
                   ))}
-                  placeholder="Nominal"
+                  placeholder="Total inc. PPN"
                   className="h-8 w-28 bg-white dark:bg-slate-900 text-xs font-mono"
                 />
                 <button
