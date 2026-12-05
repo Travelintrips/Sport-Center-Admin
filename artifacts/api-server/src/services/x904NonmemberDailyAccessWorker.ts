@@ -6,6 +6,7 @@ import { processPaidVisRecoveryCycle } from "./x904PaidVisRecoveryCycle";
 import { sql } from "drizzle-orm";
 import { isX904AutoSuspendExempt, x904NonmemberOpeningHours, x904NonmemberEffectiveExpiry, x904NonmemberSameWibDate } from "./x904NonmemberAccessPolicy";
 import { x904AutomaticCommandKey } from "./x904AutomationDecision";
+import { x904CourtAccessWindow } from "./x904CourtAccessWindow";
 
 type Store = Pick<typeof db, "execute" | "transaction">;
 const DEVICE = "TDBD234200545";
@@ -442,13 +443,13 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       -- Verified paid grants cover both VIS cards and ordinary nonmember PINs.
       -- The card allowlist must not silently exclude verified PIN bookings.
     AND (NOT ${expiryOnly} OR (a.activated_at IS NOT NULL AND (
-      LEAST(a.expires_at,a.activated_at+interval '12 hours',
-        ((a.activated_at AT TIME ZONE 'Asia/Jakarta')::date+time '23:00') AT TIME ZONE 'Asia/Jakarta') <= ${now}
+      (CASE WHEN a.access_policy='court_slot' THEN a.expires_at ELSE LEAST(a.expires_at,a.activated_at+interval '12 hours',
+        ((a.activated_at AT TIME ZONE 'Asia/Jakarta')::date+time '23:00') AT TIME ZONE 'Asia/Jakarta') END) <= ${now}
       OR p.status::text IS DISTINCT FROM 'confirmed'
     )))
     ORDER BY CASE WHEN a.activated_at IS NOT NULL AND
-      LEAST(a.expires_at,a.activated_at+interval '12 hours',
-        ((a.activated_at AT TIME ZONE 'Asia/Jakarta')::date+time '23:00') AT TIME ZONE 'Asia/Jakarta') <= ${now}
+      (CASE WHEN a.access_policy='court_slot' THEN a.expires_at ELSE LEAST(a.expires_at,a.activated_at+interval '12 hours',
+        ((a.activated_at AT TIME ZONE 'Asia/Jakarta')::date+time '23:00') AT TIME ZONE 'Asia/Jakarta') END) <= ${now}
       THEN 0 ELSE 1 END,
       CASE WHEN a.access_id > ${grantSweepCursor} THEN 0 ELSE 1 END, a.access_id LIMIT 25`);
 
@@ -461,6 +462,8 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
           a.payment_id,a.confirmed_at,a.expires_at,a.activated_at,a.access_state,a.verification_state,
           p.status::text AS payment_status,
           booking.booking_date AS booking_date, booking.start_time AS booking_start_time,
+          booking.end_time AS booking_end_time,
+          (to_jsonb(booking)->>'facility_id') AS booking_facility_id,
           booking.source AS booking_source, booking.notes AS booking_notes,
           booking.status::text AS booking_status,
           a.identity_type AS identity_type, a.identity_label AS identity_label
@@ -470,6 +473,15 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         WHERE a.access_id=${Number(row.access_id)} FOR UPDATE OF a`);
       if (locked.rows.length !== 1) return;
       const a = locked.rows[0] as any;
+      // Until court grants have their own payment/clock contract, never let a
+      // non-Gym booking inherit the flexible Gym admission. Existing active
+      // grants must still reach the verified suspension path.
+      const nonGymBooking = a.booking_facility_id != null && String(a.booking_facility_id) !== "6";
+      const courtWindow = nonGymBooking
+        ? x904CourtAccessWindow(String(a.booking_date).slice(0, 10), String(a.booking_start_time), String(a.booking_end_time ?? ""))
+        : null;
+      if (nonGymBooking && !courtWindow) return;
+      const commandSource = nonGymBooking ? "AUTO_NONMEMBER_COURT_SLOT" : "AUTO_NONMEMBER_GYM_12H";
       if (a.verification_state !== "verified" ||
           !/^[0-9]{1,8}$/.test(String(a.user_pin)) ||
           !Number.isSafeInteger(Number(a.device_uid)) || Number(a.device_uid) <= 0 ||
@@ -543,12 +555,10 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       // A pending booking belongs to its scheduled WIB date. If activation
       // was missed, never activate it after the facility reopens next day.
       // Advance payments for future reservations may activate on that day.
-      if (a.activated_at == null && !x904NonmemberSameWibDate(now, new Date(scheduledStart))) {
-        await tx.execute(sql`UPDATE sport_center.x904_nonmember_daily_access
-          SET access_state='review_required'
-          WHERE access_id=${Number(a.access_id)} AND access_state IN ('pending','active')`);
-        return;
-      }
+      const sameBookingDay = x904NonmemberSameWibDate(now, new Date(scheduledStart));
+      if (a.activated_at == null && !sameBookingDay && now.getTime() < scheduledStart) return;
+      // A delayed ACK can arrive after midnight or after a refund. Continue
+      // to ownership/ACK checks, but never reopen yesterday's booking.
       // Do not apply the VIS card allowlist to verified paid nonmember PIN grants.
       // Membership ownership, exempt roles/PINs, device identity and payment
       // verification below remain mandatory for every PIN.
@@ -586,13 +596,16 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       // `completed` can mean the *displayed one-hour slot* ended; on Gym
       // it does not revoke an independently verified paid same-day grant.
       const bookingEligible = ["confirmed","completed"].includes(String(a.booking_status));
-      const shouldBeActive = bookingEligible &&
-        a.payment_status === "confirmed" &&
-        x904NonmemberOpeningHours(now) &&
-        now.getTime() >= new Date(String(a.confirmed_at)).getTime() &&
-        // The clock starts on verified ACTIVATE ACK, not at advance payment.
-        (activeStart === null || (expiry !== null &&
-          Number.isFinite(expiry.getTime()) && now.getTime() < expiry.getTime()));
+      const shouldBeActive = nonGymBooking
+        ? Boolean(courtWindow && bookingEligible && a.payment_status === "confirmed" &&
+            now.getTime() >= new Date(String(a.confirmed_at)).getTime() &&
+            now.getTime() >= courtWindow.from.getTime() && now.getTime() < courtWindow.until.getTime() &&
+            (activeStart === null || now.getTime() < courtWindow.until.getTime()))
+        : sameBookingDay && bookingEligible && a.payment_status === "confirmed" &&
+            x904NonmemberOpeningHours(now) &&
+            now.getTime() >= new Date(String(a.confirmed_at)).getTime() &&
+            (activeStart === null || (expiry !== null &&
+              Number.isFinite(expiry.getTime()) && now.getTime() < expiry.getTime()));
       if (expiryOnly && shouldBeActive) return;
       const targetGroup = shouldBeActive ? 1 : 2;
       const commandType = shouldBeActive ? "ACTIVATE_USER" : "SUSPEND_USER";
@@ -600,10 +613,26 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       // A cancelled payment without verified activation must never suspend a
       // pre-existing Group 1 user (including a member sharing this PIN).
       if (!shouldBeActive && a.activated_at == null) {
-        await tx.execute(sql`UPDATE sport_center.x904_nonmember_daily_access
-          SET access_state='review_required'
-          WHERE access_id=${Number(a.access_id)} AND access_state <> 'review_required'`);
-        return;
+        // Only an ACK bound to this exact command, grant, device and UID can
+        // establish ownership for cleanup. A Group 1 snapshot alone cannot.
+        const evidence = await tx.execute(sql`SELECT 1 FROM sport_center.x904_user_commands
+          WHERE device_serial=${DEVICE} AND user_pin=${pin}
+            AND command_type='ACTIVATE_USER' AND state='completed'
+            AND payload->>'source'=${commandSource}
+            AND payload->>'accessId'=${String(a.access_id)}
+            AND payload->>'expectedUid'=${String(a.device_uid)}
+            AND result->>'readBackConfirmed'='true'
+            AND result->>'deviceUid'=${String(a.device_uid)}
+            AND result->>'afterGroup'='1'
+            AND completed_at>=${new Date(String(a.confirmed_at))}
+            AND completed_at<=${now}
+          LIMIT 1`);
+        if (!evidence.rows.length) {
+          await tx.execute(sql`UPDATE sport_center.x904_nonmember_daily_access
+            SET access_state='review_required'
+            WHERE access_id=${Number(a.access_id)} AND access_state <> 'review_required'`);
+          return;
+        }
       }
       // Never attribute an old Group 1 state to a paid access grant without
       // a verified ACTIVATE ACK. Historical grants remain review_required;
@@ -612,7 +641,7 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         const evidence = await tx.execute(sql`SELECT 1 FROM sport_center.x904_user_commands
           WHERE device_serial=${DEVICE} AND user_pin=${pin}
             AND command_type='ACTIVATE_USER' AND state='completed'
-            AND payload->>'source'='AUTO_NONMEMBER_GYM_12H'
+            AND payload->>'source'=${commandSource}
             AND payload->>'accessId'=${String(a.access_id)}
             AND result->>'readBackConfirmed'='true'
           LIMIT 1`);
@@ -685,7 +714,7 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       const prior = await tx.execute(sql`SELECT command_id,command_type,state,result,payload,completed_at,created_at,attempts
         FROM sport_center.x904_user_commands
         WHERE device_serial=${DEVICE}
-          AND payload->>'source' IN ('AUTO_NONMEMBER_GYM_12H','MANUAL_NONMEMBER_ACCESS_CLOSE')
+          AND payload->>'source' IN ('AUTO_NONMEMBER_GYM_12H','AUTO_NONMEMBER_COURT_SLOT','MANUAL_NONMEMBER_ACCESS_CLOSE')
           AND payload->>'accessId'=${String(a.access_id)}
         ORDER BY created_at DESC LIMIT 1`);
       if (prior.rows.length) {
@@ -735,8 +764,9 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
               }
               await tx.execute(sql`UPDATE sport_center.x904_nonmember_daily_access
                 SET activated_at=COALESCE(activated_at,${ackTime}),
-                    expires_at=LEAST(${ackTime}::timestamptz + interval '12 hours',
-                      (${String(a.booking_date)}::date + time '23:00') AT TIME ZONE 'Asia/Jakarta'),
+                    access_policy=${nonGymBooking ? 'court_slot' : 'gym_12h'},
+                    expires_at=${nonGymBooking && courtWindow ? courtWindow.until : sql`LEAST(${ackTime}::timestamptz + interval '12 hours',
+                      (${String(a.booking_date)}::date + time '23:00') AT TIME ZONE 'Asia/Jakarta')`},
                     access_state='active'
                 WHERE access_id=${Number(a.access_id)} AND verification_state='verified'
                   AND payment_id=${Number(a.payment_id)}`);
@@ -801,7 +831,7 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       const priorCount = Number((await tx.execute(sql`SELECT count(*)::int AS n
         FROM sport_center.x904_user_commands
         WHERE device_serial=${DEVICE} AND command_type=${commandType}
-          AND payload->>'source'='AUTO_NONMEMBER_GYM_12H'
+          AND payload->>'source'=${commandSource}
           AND payload->>'accessId'=${String(a.access_id)}`)).rows[0]?.n ?? 0);
       if (priorCount >= maxCommandAttempts) {
         await tx.execute(sql`UPDATE sport_center.x904_nonmember_daily_access
@@ -809,11 +839,19 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         return;
       }
       const attempt = priorCount + 1;
-      const key = x904AutomaticCommandKey("nonmember-12h:" + a.access_id + ":" + attempt, commandType, pin);
+      const key = x904AutomaticCommandKey(
+        (nonGymBooking ? "nonmember-court:" : "nonmember-12h:") + a.access_id + ":" + attempt,
+        commandType, pin,
+      );
       const payload = JSON.stringify({
         expectedUid: Number(a.device_uid), expectedName: String(a.verified_name),
-        source: "AUTO_NONMEMBER_GYM_12H", accessId: Number(a.access_id),
-        expiresAt: a.expires_at ? new Date(String(a.expires_at)).toISOString() : null, attempt,
+        source: commandSource, accessId: Number(a.access_id),
+        ...(nonGymBooking && courtWindow ? {
+          notBefore: courtWindow.from.toISOString(), expiresAt: courtWindow.until.toISOString(),
+        } : {
+          expiresAt: a.expires_at ? new Date(String(a.expires_at)).toISOString() : null,
+        }),
+        attempt,
       });
       await tx.execute(sql`INSERT INTO sport_center.x904_user_commands
         (device_serial,command_type,user_pin,payload,requested_by,idempotency_key)
