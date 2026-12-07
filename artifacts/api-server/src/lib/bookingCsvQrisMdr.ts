@@ -33,26 +33,33 @@ export function csvQrisMetrics(payments: readonly CsvQrisPayment[]) {
   let allNetRecorded = true;
   let missingAmount = false;
   let allSettled = true;
+  let receiptMismatch = false;
   for (const payment of qris) {
     const amount = toMoney(payment.amount);
     if (amount === null) { missingAmount = true; continue; }
     gross += amount;
-    expectedMdr += amount <= 100000 ? 0 : Math.round(amount * 0.007);
+    // Match computeCanonicalMdrSnapshot: two-decimal precision PER receipt.
+    const fee = amount <= 100000 ? 0 : Math.round(amount * 0.007 * 100) / 100;
+    const net = Math.round((amount - fee) * 100) / 100;
+    expectedMdr += fee;
     const storedFee = toMoney(payment.mdrAmount);
     const storedNet = toMoney(payment.netAmount);
+    // Compare receipts BEFORE aggregation so opposing errors cannot cancel.
+    if ((storedFee !== null && Math.abs(storedFee - fee) > 0.005) ||
+        (storedNet !== null && Math.abs(storedNet - net) > 0.005)) {
+      receiptMismatch = true;
+    }
     if (storedFee === null) allMdrRecorded = false;
     else recordedMdr += storedFee;
     if (storedNet === null) allNetRecorded = false;
     else recordedNet += storedNet;
     if (payment.settlementStatus !== "settled") allSettled = false;
   }
-  const expectedNet = gross - expectedMdr;
-  const mismatch = !missingAmount && (
-    (allMdrRecorded && Math.abs(recordedMdr - expectedMdr) > 0.005) ||
-    (allNetRecorded && Math.abs(recordedNet - expectedNet) > 0.005)
-  );
+  const expectedNet = Math.round((gross - expectedMdr) * 100) / 100;
+  const mismatch = !missingAmount && receiptMismatch;
   return {
-    count: qris.length, gross, expectedMdr, expectedNet,
+    count: qris.length, gross,
+    expectedMdr: Math.round(expectedMdr * 100) / 100, expectedNet,
     recordedMdr: allMdrRecorded ? recordedMdr : null,
     recordedNet: allNetRecorded ? recordedNet : null,
     settlement: allSettled ? "settled" : "not_all_settled",
