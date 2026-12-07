@@ -1,4 +1,5 @@
 import { getBookingPaymentCapture } from "@/lib/bookingPaymentCapture";
+import { bookingTableQrisMdr } from "@/lib/bookingTableQrisMdr";
 import { useState, useMemo, useEffect, useCallback } from "react";
 import { useLocation } from "wouter";
 import {
@@ -6090,6 +6091,10 @@ export default function AdminBookings() {
                           : bookingDisplayTotal;
                       const isGroupTotalRow =
                         isMultiSessionGroup && groupRows[0]?.id === b.id;
+                      // Display only; canonical confirmed receipts avoid repeating a group payment per session.
+                      const qrisMdrSummary = !hasCompanyInvoice
+                        ? bookingTableQrisMdr(uniqueConfirmedPayments, bookingDisplayTotal)
+                        : null;
 
                     return (
                     <motion.tr
@@ -6301,6 +6306,21 @@ export default function AdminBookings() {
                           <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
                              {formatCurrency(bookingDisplayTotal)}
                           </span>
+                           {qrisMdrSummary && (
+                             <div className="mt-1 space-y-0.5 border-t border-slate-100 pt-1 dark:border-slate-700" data-testid="booking-qris-mdr-breakdown">
+                               <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                 MDR QRIS ({qrisMdrSummary.rule}): -{formatCurrency(qrisMdrSummary.fee)}
+                               </div>
+                               <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                                 {qrisMdrSummary.estimated ? "Estimasi setelah MDR" : "Total setelah MDR"}: {formatCurrency(qrisMdrSummary.net)}
+                               </div>
+                               {(qrisMdrSummary.mismatch || qrisMdrSummary.estimated) && (
+                                 <div className="text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+                                   {qrisMdrSummary.estimated ? "MDR belum tercatat — estimasi, bukan settlement bank" : "Perlu rekonsiliasi MDR"}
+                                 </div>
+                               )}
+                             </div>
+                           )}
                           {isGroupTotalRow && groupTaxSummary && (
                             <div className="text-[10px] text-slate-500 dark:text-slate-400">
                               Bruto: {formatCurrency(groupTaxSummary.grandTotal)}
