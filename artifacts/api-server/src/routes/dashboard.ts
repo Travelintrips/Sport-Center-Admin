@@ -2,6 +2,7 @@ import { Router } from "express";
 import { db, bookingsTable, facilitiesTable, paymentsTable, companyInvoicesTable, companyInvoiceItemsTable, gymMembershipsTable, expensesTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { adminMiddleware } from "../lib/auth";
+import { csvQrisColumns } from "../lib/bookingCsvQrisMdr";
 
 const router = Router();
 
@@ -135,9 +136,20 @@ router.get("/admin/bookings/export", adminMiddleware, async (req, res) => {
     const invoiceItems = paymentBasis ? await db.select().from(companyInvoiceItemsTable) : [];
     const invoiceIdByBooking = new Map(invoiceItems.filter((i) => i.bookingId != null).map((i) => [i.bookingId!, i.invoiceId]));
     for (const id of invoiceIdByBooking.values()) invoiceIds.add(id);
-    const [payments, invoices] = paymentBasis
-      ? await Promise.all([db.select().from(paymentsTable), db.select().from(companyInvoicesTable)])
-      : [[], []];
+    // Both export modes may show QRIS payments confirmed for each booking.
+    // Booking-date export keeps its original Total Price: extra columns use
+    // actual confirmed payment records, not the facility price as a proxy.
+    const [payments, invoices] = await Promise.all([
+      db.select().from(paymentsTable),
+      paymentBasis ? db.select().from(companyInvoicesTable) : Promise.resolve([]),
+    ]);
+    const confirmedPaymentsByBooking = new Map<number, typeof payments>();
+    for (const p of payments) {
+      if (p.status !== "confirmed") continue;
+      const existing = confirmedPaymentsByBooking.get(p.bookingId) ?? [];
+      existing.push(p);
+      confirmedPaymentsByBooking.set(p.bookingId, existing);
+    }
     const invoiceById = new Map(invoices.filter((i) => invoiceIds.has(i.id)).map((i) => [i.id, i]));
     const paymentDateByBooking = new Map<number, string>();
     const bookingGroupById = new Map(bookings.filter((b) => !!b.groupRef).map((b) => [b.id, b.groupRef!]));
@@ -187,7 +199,7 @@ router.get("/admin/bookings/export", adminMiddleware, async (req, res) => {
     // Export ONE row per confirmed payment (including DP and final payment).
     // Otherwise a confirmed DP on a recurring group incorrectly exports the
     // full price of all group sessions as money received that month.
-    const header = "Order Number,Customer Name,Customer Email,Customer Phone,Facility,Date,Start Time,End Time,Duration (hours),Total Price,Status,Notes,Admin Notes,Created At,Payment Date,Payment Type,Payment ID,Group Ref,Booking Total\n";
+    const header = "Order Number,Customer Name,Customer Email,Customer Phone,Facility,Date,Start Time,End Time,Duration (hours),Total Price,Status,Notes,Admin Notes,Created At,Payment Date,Payment Type,Payment ID,Group Ref,Booking Total,Payment Method,QRIS Payment Count,QRIS Gross,QRIS MDR Rule,QRIS MDR Expected,QRIS Net Expected,QRIS MDR Recorded,QRIS Net Recorded,QRIS Settlement Status,QRIS MDR Check\n";
     const csvRow = (values: unknown[]) =>
       values.map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",");
     const rows: string[] = [];
@@ -213,6 +225,7 @@ router.get("/admin/bookings/export", adminMiddleware, async (req, res) => {
             ? everyBooking.filter((item) => item.groupRef === b.groupRef)
                 .reduce((sum, item) => sum + Number(item.totalPrice), 0)
             : b.totalPrice,
+          p.paymentMethod ?? "", ...csvQrisColumns([p]),
         ]));
       }
       // Corporate payments are canonical at invoice level: do not multiply
@@ -235,6 +248,7 @@ router.get("/admin/bookings/export", adminMiddleware, async (req, res) => {
           invoice.grandTotal ?? invoice.totalAmount, b.status, b.notes ?? "", b.adminNotes ?? "",
           formatCreatedAtWib(b.createdAt), day, "company_invoice", `INV-${invoice.id}`,
           b.groupRef ?? "", invoice.grandTotal ?? invoice.totalAmount,
+          invoice.paymentMethod ?? "", ...csvQrisColumns([]),
         ]));
       }
     } else {
@@ -245,6 +259,9 @@ router.get("/admin/bookings/export", adminMiddleware, async (req, res) => {
           fac?.name ?? "", b.bookingDate, b.startTime, b.endTime, b.durationHours,
           b.totalPrice, b.status, b.notes ?? "", b.adminNotes ?? "",
           formatCreatedAtWib(b.createdAt), "", "", "", b.groupRef ?? "", b.totalPrice,
+          (confirmedPaymentsByBooking.get(b.id) ?? []).map(p => p.paymentMethod ?? "")
+            .filter(Boolean).filter((value, index, all) => all.indexOf(value) === index).join(" / "),
+          ...csvQrisColumns(confirmedPaymentsByBooking.get(b.id) ?? []),
         ]));
       }
     }
