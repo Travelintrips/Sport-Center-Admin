@@ -18,14 +18,14 @@ test("booking-date export excludes zero-price member usage", () => {
 });
 test("payment-date export records confirmed payments individually at actual amount", () => {
   assert.match(route, /if \(p\.status !== "confirmed"\) continue/);
-  assert.match(route, /p\.amount, b\.status/);
+  assert.ok(route.includes("csvQrisReportColumns([p], p.amount)"));
   assert.match(route, /p\.paymentType \?\? "full_payment"/);
   assert.match(route, /p\.id, b\.groupRef/);
   assert.match(route, /for \(const p of payments\)/);
 });
 test("group booking total is metadata, never booked as paid receipt", () => {
   assert.match(route, /everyBooking\.filter\(\(item\) => item\.groupRef === b\.groupRef\)/);
-  assert.match(route, /p\.amount, b\.status/);
+  assert.ok(route.includes("csvQrisReportColumns([p], p.amount)"));
 });
 test("corporate invoice emits one paid invoice receipt, not one receipt per item", () => {
   assert.match(route, /invoice\.status !== "paid"/);
@@ -36,11 +36,16 @@ test("CSV distinguishes payment type, payment ID and full booking amount", () =>
   assert.match(route, /Payment Date,Payment Type,Payment ID,Group Ref,Booking Total/);
   assert.match(route, /formatCreatedAtWib/);
 });
-test("CSV preserves existing Total Price and adds independently audited QRIS amounts", () => {
-  assert.match(route, /QRIS Gross,QRIS MDR Rule,QRIS MDR Expected,QRIS Net Expected,QRIS MDR Recorded,QRIS Net Recorded/);
-  assert.match(route, /p\.amount, b\.status/);
-  assert.match(route, /b\.totalPrice, b\.status/);
-  assert.match(route, /confirmedPaymentsByBooking/);
-  assert.match(route, /csvQrisColumns\(\[p\]\)/);
-  assert.match(route, /csvQrisColumns\(confirmedPaymentsByBooking\.get\(b\.id\) \?\? \[\]\)/);
+test("CSV places rule, recorded MDR and net Total Price immediately after Duration", () => {
+  assert.ok(route.includes("Duration (hours),QRIS MDR Rule,QRIS MDR,Total Price,Status"));
+  for (const legacy of ["QRIS MDR Expected", "QRIS Net Expected", "QRIS Net Recorded", "QRIS MDR Check"]) {
+    assert.ok(!route.includes(legacy), legacy);
+  }
+  assert.ok(route.includes("csvQrisReportColumns([p], p.amount)"));
+  assert.ok(route.includes("csvQrisReportColumns(confirmedPaymentsByBooking.get(b.id) ?? [], b.totalPrice)"));
+  assert.ok(route.includes("csvQrisReportColumns([], invoice.grandTotal ?? invoice.totalAmount)"));
+  assert.ok(route.includes("...qrisCsv.slice(0, 3), b.status"));
+  assert.ok(route.includes("...bookingQrisCsv.slice(0, 3), b.status"));
+  assert.ok(route.includes('p.paymentMethod ?? "", ...qrisCsv.slice(3)'));
+  assert.ok(route.includes("confirmedPaymentsByBooking"));
 });

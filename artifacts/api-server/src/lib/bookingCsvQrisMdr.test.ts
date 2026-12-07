@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@jest/globals";
-import { csvQrisColumns, csvQrisMetrics } from "./bookingCsvQrisMdr";
+import { csvQrisColumns, csvQrisMetrics, csvQrisReportColumns } from "./bookingCsvQrisMdr";
 
 const qris = (amount: number, mdrAmount: number, netAmount: number, status = "settled") => ({
   amount: String(amount), paymentMethod: "QRIS", mdrAmount: String(mdrAmount),
@@ -49,5 +49,38 @@ describe("Sport Center booking CSV: QRIS MDR, expected vs recorded", () => {
     const m = csvQrisMetrics([{paymentMethod:"qris",amount:200000,mdrAmount:null,netAmount:null}]);
     expect(m).toMatchObject({expectedMdr:1400,expectedNet:198600,
       recordedMdr:null,recordedNet:null,check:"SNAPSHOT_MISSING"});
+  });
+});
+
+describe("Compact CSV: recorded QRIS MDR and net Total Price", () => {
+  it("puts actual MDR and net price after Duration, with receipt-level rule", () => {
+    expect(csvQrisReportColumns([qris(30000, 0, 30000)], 30000)).toEqual([
+      "0%", 0, 30000, 1, 30000, "settled",
+    ]);
+    expect(csvQrisReportColumns([qris(200000, 1400, 198600)], 200000)).toEqual([
+      "0.7%", 1400, 198600, 1, 200000, "settled",
+    ]);
+  });
+  it("keeps recorded zero on an MDR mismatch instead of silently changing historic payments", () => {
+    expect(csvQrisReportColumns([qris(200000, 0, 200000)], 200000)).toEqual([
+      "0.7%", 0, 200000, 1, 200000, "settled",
+    ]);
+    expect(csvQrisMetrics([qris(200000, 0, 200000)])?.check).toBe("MISMATCH");
+  });
+  it("computes each QRIS receipt independently and keeps partial or mixed payment totals intact", () => {
+    const receipts = [qris(100000, 0, 100000), qris(200000, 1400, 198600)];
+    expect(csvQrisReportColumns(receipts, 400000)).toEqual([
+      "0% / 0.7%", 1400, 398600, 2, 300000, "settled",
+    ]);
+    expect(csvQrisReportColumns([qris(100000, 0, 100000), qris(100000, 0, 100000)], 200000)[2]).toBe(200000);
+  });
+  it("leaves missing recorded MDR and net Total Price blank, never fabricates settlement", () => {
+    expect(csvQrisReportColumns([{amount: 200000, paymentMethod: "QRIS", mdrAmount: null}], 200000)).toEqual([
+      "0.7%", "", "", 1, 200000, "not_all_settled",
+    ]);
+  });
+  it("preserves non-QRIS original price and empty QRIS audit fields", () => {
+    expect(csvQrisReportColumns([{amount: 200000, paymentMethod: "Transfer Bank"}], 200000))
+      .toEqual(["", "", 200000, "", "", ""]);
   });
 });
