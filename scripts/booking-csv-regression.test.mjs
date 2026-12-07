@@ -18,14 +18,14 @@ test("booking-date export excludes zero-price member usage", () => {
 });
 test("payment-date export records confirmed payments individually at actual amount", () => {
   assert.match(route, /if \(p\.status !== "confirmed"\) continue/);
-  assert.match(route, /p\.amount, b\.status/);
+  assert.ok(route.includes("csvQrisReportColumns([p], p.amount)"));
   assert.match(route, /p\.paymentType \?\? "full_payment"/);
   assert.match(route, /p\.id, b\.groupRef/);
   assert.match(route, /for \(const p of payments\)/);
 });
 test("group booking total is metadata, never booked as paid receipt", () => {
   assert.match(route, /everyBooking\.filter\(\(item\) => item\.groupRef === b\.groupRef\)/);
-  assert.match(route, /p\.amount, b\.status/);
+  assert.ok(route.includes("csvQrisReportColumns([p], p.amount)"));
 });
 test("corporate invoice emits one paid invoice receipt, not one receipt per item", () => {
   assert.match(route, /invoice\.status !== "paid"/);
