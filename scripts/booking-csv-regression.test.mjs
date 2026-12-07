@@ -36,11 +36,15 @@ test("CSV distinguishes payment type, payment ID and full booking amount", () =>
   assert.match(route, /Payment Date,Payment Type,Payment ID,Group Ref,Booking Total/);
   assert.match(route, /formatCreatedAtWib/);
 });
-test("CSV preserves existing Total Price and adds independently audited QRIS amounts", () => {
-  assert.match(route, /QRIS Gross,QRIS MDR Rule,QRIS MDR Expected,QRIS Net Expected,QRIS MDR Recorded,QRIS Net Recorded/);
-  assert.match(route, /p\.amount, b\.status/);
-  assert.match(route, /b\.totalPrice, b\.status/);
+test("CSV places rule, recorded MDR and net Total Price immediately after Duration", () => {
+  assert.match(route, /Duration \\(hours\\),QRIS MDR Rule,QRIS MDR,Total Price,Status/);
+  assert.doesNotMatch(route, /QRIS MDR Expected|QRIS Net Expected|QRIS Net Recorded|QRIS MDR Check/);
+  assert.match(route, /csvQrisReportColumns\\(\\[p\\], p\\.amount\\)/);
+  assert.match(route, /csvQrisReportColumns\\(confirmedPaymentsByBooking\\.get\\(b\\.id\\) \\?\\? \\[\\], b\\.totalPrice\\)/);
+  assert.match(route, /csvQrisReportColumns\\(\\[\\], invoice\\.grandTotal \\?\\? invoice\\.totalAmount\\)/);
+  assert.match(route, /\\.\\.\\.qrisCsv\\.slice\\(0, 3\\), b\\.status/);
+  assert.match(route, /\\.\\.\\.bookingQrisCsv\\.slice\\(0, 3\\), b\\.status/);
+  assert.match(route, /p\\.paymentMethod \\?\\? "", \\.\\.\\.qrisCsv\\.slice\\(3\\)/);
+  assert.match(route, /b\\.totalPrice/);
   assert.match(route, /confirmedPaymentsByBooking/);
-  assert.match(route, /csvQrisColumns\(\[p\]\)/);
-  assert.match(route, /csvQrisColumns\(confirmedPaymentsByBooking\.get\(b\.id\) \?\? \[\]\)/);
 });
