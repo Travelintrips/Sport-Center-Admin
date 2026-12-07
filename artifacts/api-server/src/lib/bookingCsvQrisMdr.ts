@@ -79,3 +79,31 @@ export function csvQrisColumns(payments: readonly CsvQrisPayment[]): Array<strin
     m.settlement, m.check,
   ];
 }
+
+
+/**
+ * Compact booking CSV presentation. "QRIS MDR" is the amount RECORDED on
+ * each confirmed payment, never the theoretical fee. The original receipt
+ * / booking price is preserved in the ledger; CSV Total Price alone is net
+ * of recorded QRIS MDR. Missing MDR stays unknown rather than becoming zero.
+ */
+export function csvQrisReportColumns(
+  payments: readonly CsvQrisPayment[],
+  originalTotal: string | number,
+): [string, number | string, number | string, number | string, number | string, string] {
+  const total = toMoney(originalTotal);
+  const m = csvQrisMetrics(payments);
+  if (!m) return ["", "", total ?? "", "", "", ""];
+  const qris = payments.filter(p => isQrisPayment(p.paymentMethod));
+  const applicable = new Set<string>();
+  for (const p of qris) {
+    const amount = toMoney(p.amount);
+    if (amount === null) continue;
+    applicable.add(amount <= 100000 ? "0%" : "0.7%");
+  }
+  const rule = ["0%", "0.7%"].filter(rate => applicable.has(rate)).join(" / ");
+  const netPrice = total === null || m.recordedMdr === null
+    ? ""
+    : Math.round((total - m.recordedMdr) * 100) / 100;
+  return [rule, m.recordedMdr ?? "", netPrice, m.count, m.gross, m.settlement];
+}
