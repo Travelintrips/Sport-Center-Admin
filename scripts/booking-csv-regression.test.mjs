@@ -36,3 +36,11 @@ test("CSV distinguishes payment type, payment ID and full booking amount", () =>
   assert.match(route, /Payment Date,Payment Type,Payment ID,Group Ref,Booking Total/);
   assert.match(route, /formatCreatedAtWib/);
 });
+test("CSV preserves existing Total Price and adds independently audited QRIS amounts", () => {
+  assert.match(route, /QRIS Gross,QRIS MDR Rule,QRIS MDR Expected,QRIS Net Expected,QRIS MDR Recorded,QRIS Net Recorded/);
+  assert.match(route, /p\.amount, b\.status/);
+  assert.match(route, /b\.totalPrice, b\.status/);
+  assert.match(route, /confirmedPaymentsByBooking/);
+  assert.match(route, /csvQrisColumns\(\[p\]\)/);
+  assert.match(route, /csvQrisColumns\(confirmedPaymentsByBooking\.get\(b\.id\) \?\? \[\]\)/);
+});
