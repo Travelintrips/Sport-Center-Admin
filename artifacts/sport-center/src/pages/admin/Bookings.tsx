@@ -6309,14 +6309,16 @@ export default function AdminBookings() {
                            {qrisMdrSummary && (
                              <div className="mt-1 space-y-0.5 border-t border-slate-100 pt-1 dark:border-slate-700" data-testid="booking-qris-mdr-breakdown">
                                <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                                 MDR QRIS ({qrisMdrSummary.rule}): -{formatCurrency(qrisMdrSummary.fee)}
+                                 MDR QRIS ({qrisMdrSummary.rule}){qrisMdrSummary.estimated ? " seharusnya" : ""}: -{formatCurrency(qrisMdrSummary.fee)}
                                </div>
                                <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
                                  {qrisMdrSummary.estimated ? "Estimasi setelah MDR" : "Total setelah MDR"}: {formatCurrency(qrisMdrSummary.net)}
                                </div>
                                {(qrisMdrSummary.mismatch || qrisMdrSummary.estimated) && (
                                  <div className="text-[10px] font-semibold text-amber-700 dark:text-amber-400">
-                                   {qrisMdrSummary.estimated ? "MDR belum tercatat — estimasi, bukan settlement bank" : "Perlu rekonsiliasi MDR"}
+                                   {qrisMdrSummary.mismatch
+                                     ? `Perlu rekonsiliasi MDR: tercatat ${formatCurrency(qrisMdrSummary.recordedMdr ?? 0)}; bank belum terverifikasi`
+                                     : "MDR belum tercatat — estimasi, bukan settlement bank"}
                                  </div>
                                )}
                              </div>
