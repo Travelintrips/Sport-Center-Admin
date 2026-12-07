@@ -37,14 +37,15 @@ test("CSV distinguishes payment type, payment ID and full booking amount", () =>
   assert.match(route, /formatCreatedAtWib/);
 });
 test("CSV places rule, recorded MDR and net Total Price immediately after Duration", () => {
-  assert.match(route, /Duration \\(hours\\),QRIS MDR Rule,QRIS MDR,Total Price,Status/);
-  assert.doesNotMatch(route, /QRIS MDR Expected|QRIS Net Expected|QRIS Net Recorded|QRIS MDR Check/);
-  assert.match(route, /csvQrisReportColumns\\(\\[p\\], p\\.amount\\)/);
-  assert.match(route, /csvQrisReportColumns\\(confirmedPaymentsByBooking\\.get\\(b\\.id\\) \\?\\? \\[\\], b\\.totalPrice\\)/);
-  assert.match(route, /csvQrisReportColumns\\(\\[\\], invoice\\.grandTotal \\?\\? invoice\\.totalAmount\\)/);
-  assert.match(route, /\\.\\.\\.qrisCsv\\.slice\\(0, 3\\), b\\.status/);
-  assert.match(route, /\\.\\.\\.bookingQrisCsv\\.slice\\(0, 3\\), b\\.status/);
-  assert.match(route, /p\\.paymentMethod \\?\\? "", \\.\\.\\.qrisCsv\\.slice\\(3\\)/);
-  assert.match(route, /b\\.totalPrice/);
-  assert.match(route, /confirmedPaymentsByBooking/);
+  assert.ok(route.includes("Duration (hours),QRIS MDR Rule,QRIS MDR,Total Price,Status"));
+  for (const legacy of ["QRIS MDR Expected", "QRIS Net Expected", "QRIS Net Recorded", "QRIS MDR Check"]) {
+    assert.ok(!route.includes(legacy), legacy);
+  }
+  assert.ok(route.includes("csvQrisReportColumns([p], p.amount)"));
+  assert.ok(route.includes("csvQrisReportColumns(confirmedPaymentsByBooking.get(b.id) ?? [], b.totalPrice)"));
+  assert.ok(route.includes("csvQrisReportColumns([], invoice.grandTotal ?? invoice.totalAmount)"));
+  assert.ok(route.includes("...qrisCsv.slice(0, 3), b.status"));
+  assert.ok(route.includes("...bookingQrisCsv.slice(0, 3), b.status"));
+  assert.ok(route.includes('p.paymentMethod ?? "", ...qrisCsv.slice(3)'));
+  assert.ok(route.includes("confirmedPaymentsByBooking"));
 });
