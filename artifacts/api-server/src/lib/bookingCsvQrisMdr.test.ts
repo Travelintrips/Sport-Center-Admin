@@ -20,11 +20,16 @@ describe("Sport Center booking CSV: QRIS MDR, expected vs recorded", () => {
   });
   it("exactly 100,000 is free; 100,001 is charged", () => {
     expect(csvQrisMetrics([qris(100000,0,100000)])?.expectedMdr).toBe(0);
-    expect(csvQrisMetrics([qris(100001,700,99301)])?.expectedMdr).toBe(700);
+    expect(csvQrisMetrics([qris(100001,700.01,99300.99)])?.expectedMdr).toBe(700.01);
   });
   it("two 100k QRIS receipts must not be treated as one 200k charge", () => {
     const m = csvQrisMetrics([qris(100000,0,100000),qris(100000,0,100000)]);
     expect(m).toMatchObject({count:2,gross:200000,expectedMdr:0,expectedNet:200000,check:"MATCH"});
+  });
+  it("does not allow opposing per-receipt errors to hide in booking totals", () => {
+    const m = csvQrisMetrics([qris(200000,0,200000),qris(200000,2800,197200)]);
+    expect(m).toMatchObject({count:2,gross:400000,expectedMdr:2800,
+      recordedMdr:2800,expectedNet:397200,recordedNet:397200,check:"MISMATCH"});
   });
   it("exposes recorded payment discrepancies, never overwrites them", () => {
     expect(csvQrisMetrics([qris(200000,0,200000)])).toMatchObject({
