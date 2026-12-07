@@ -47,9 +47,13 @@ export function bookingTableQrisMdr(
 
   expectedMdr = rounded(expectedMdr);
   recordedMdr = rounded(recordedMdr);
-  const estimated = hasMissingSnapshot;
-  // Use recorded fees when complete. Otherwise show a clearly labelled
-  // estimate, without implying bank reconciliation or modifying the ledger.
+  // Hide redundant net-total details when every QRIS receipt is MDR-exempt,
+  // including multiple separate receipts of <= Rp100,000 each.
+  if (expectedMdr === 0) return null;
+  const estimated = hasMissingSnapshot || hasMismatch;
+  // For historical mismatches (e.g. SC-1809), show the expected MDR as a
+  // clearly labelled estimate alongside the actual recorded MDR. Never imply
+  // that the bank settled this estimate or change the original payment.
   const fee = estimated ? expectedMdr : recordedMdr;
   return {
     rule: ["0%", "0,7%"].filter(rule => rules.has(rule)).join(" / "),
@@ -57,5 +61,6 @@ export function bookingTableQrisMdr(
     net: rounded(originalPrice - fee),
     estimated,
     mismatch: hasMismatch,
+    recordedMdr: hasMissingSnapshot ? null : recordedMdr,
   };
 }
