@@ -139,10 +139,9 @@ router.get("/admin/bookings/export", adminMiddleware, async (req, res) => {
     // Both export modes may show QRIS payments confirmed for each booking.
     // Booking-date export keeps its original Total Price: extra columns use
     // actual confirmed payment records, not the facility price as a proxy.
-    const [payments, invoices] = await Promise.all([
-      db.select().from(paymentsTable),
-      paymentBasis ? db.select().from(companyInvoicesTable) : Promise.resolve([]),
-    ]);
+    const payments = await db.select().from(paymentsTable);
+    const invoices: Array<typeof companyInvoicesTable.$inferSelect> = paymentBasis
+      ? await db.select().from(companyInvoicesTable) : [];
     const confirmedPaymentsByBooking = new Map<number, typeof payments>();
     for (const p of payments) {
       if (p.status !== "confirmed") continue;
