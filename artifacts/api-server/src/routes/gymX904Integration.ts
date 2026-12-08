@@ -386,12 +386,23 @@ router.post("/admin/gym-x904/user-command", adminMiddleware, async (req, res) =>
         WHERE device_serial=${expectedSerial} AND user_pin=${userPin}
           AND state IN ('queued','claimed') LIMIT 1`);
       if(active.rows.length) return res.status(409).json({error:"USER_COMMAND_IN_PROGRESS"});
-      // All manual commands are serialized against their most recent ACK and a
-      // newer verified SDK snapshot, even after another admin logs in.
-      const previous=await db.execute(sql`SELECT command_id,command_type,state,completed_at,result
+      // A PIN can be deleted and reassigned to a different physical user.
+      // Keep the active-command lock by PIN above (protects the device), but
+      // scope completed-command ACK/snapshot serialization to the CURRENT
+      // attested UID and name. A former person's Group 2 ACK must not block
+      // the new user's first Group 2 suspension indefinitely.
+      // Missing UID/name provenance fails closed; only a positively different
+      // verified enrollment may bypass the former identity's ACK.
+      const previous=await db.execute(sql`SELECT command_id,command_type,state,completed_at,result,payload
         FROM sport_center.x904_user_commands
         WHERE device_serial=${expectedSerial} AND user_pin=${userPin}
           AND command_type IN ('SUSPEND_USER','ACTIVATE_USER')
+          AND (
+            payload->>'expectedUid' IS NULL OR
+            payload->>'expectedName' IS NULL OR
+            (payload->>'expectedUid'=${String(expectedUid)}
+              AND payload->>'expectedName'=${expectedName})
+          )
         ORDER BY created_at DESC LIMIT 1`);
       if(previous.rows.length){
         const last=previous.rows[0];
