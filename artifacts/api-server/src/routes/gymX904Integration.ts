@@ -294,15 +294,8 @@ router.post("/admin/gym-x904/nonmember-registry-review/reassign",adminMiddleware
         ${newUid}::integer,${newName}::text) AS verified`);
       if(updated.rows.length!==1||updated.rows[0].verified!==true)
         return "PREVIOUS_REGISTRY_CHANGED";
-      await tx.execute(sql`INSERT INTO sport_center.audit_logs
-        (user_id,user_name,user_role,action,entity,entity_id,"before","after")
-        VALUES (${Number(actor.userId)},'X904 Owner Reenrollment',${String(actor.role)},
-          'x904_registry_reenrollment_verified','x904_verified_nonmember_identities',
-          ${newUid},${JSON.stringify({pin,uid:oldUid,name:String(previous.display_name),
-            oldVerifiedBy:String(previous.verified_by??''),oldVerifiedAt:previous.verified_at})}::jsonb,
-          ${JSON.stringify({pin,uid:newUid,name:newName,ownerAttested:true,
-            hasBooking:false,hasPayment:false,machineCommandIssued:false,
-            requiredDeviceGroup:2})}::jsonb)`);
+      // Audit is created inside the privileged function, in the same
+      // transaction as the registry update. Never duplicate it here.
       return "REASSIGNMENT_VERIFIED";
     });
     if(outcome!=="REASSIGNMENT_VERIFIED")return res.status(409).json({error:outcome});

@@ -26,7 +26,12 @@ Required transition properties:
 - Role-0 ordinary identity, reserved PIN exclusions
 - No membership, named-member ambiguity, duplicate identities
 - No pending/active/review-required access grants and no queued commands
-- Atomic audit of old and new identity; no booking/payment inheritance
+- Atomic audit of old and new identity INSIDE the private database function;
+  a failed audit must roll back the registry update
+- A caller-provided `p_owner_id` alone is NOT proof of Owner authorization;
+  the DB function must be bound to a verified, unforgeable Owner approval
+  receipt before granting EXECUTE or enabling the default-OFF endpoint
+- No booking/payment inheritance
 - No direct broad UPDATE privilege on the registry
 - PostgreSQL 17 isolated integration PASS and independent review
 - Roll out to DEV and verify before PROD, then physical booking canary

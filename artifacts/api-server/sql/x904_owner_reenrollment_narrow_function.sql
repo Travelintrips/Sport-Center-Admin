@@ -22,6 +22,9 @@ AS $body$
 DECLARE
   v_old_uid integer;
   v_old_name text;
+  v_old_verified_by text;
+  v_old_verified_at timestamptz;
+  v_owner_role text;
   v_new_uid integer;
   v_new_name text;
   v_role integer;
@@ -35,13 +38,12 @@ BEGIN
     RAISE EXCEPTION 'X904_REASSIGN_CALLER_DENIED';
   END IF;
   IF p_owner_id IS NULL OR p_owner_id<=0
-     OR NOT EXISTS (
-       SELECT 1 FROM sport_center.users a
-       WHERE a.id=p_owner_id
-         AND a.role::text IN ('owner','super_admin')
-         AND a.account_status::text='active'
-     )
   THEN RAISE EXCEPTION 'X904_REASSIGN_OWNER_NOT_ACTIVE'; END IF;
+  SELECT a.role::text INTO v_owner_role
+  FROM sport_center.users a
+  WHERE a.id=p_owner_id AND a.role::text IN ('owner','super_admin')
+    AND a.account_status::text='active';
+  IF NOT FOUND THEN RAISE EXCEPTION 'X904_REASSIGN_OWNER_NOT_ACTIVE'; END IF;
 
   IF p_pin IS NULL OR p_pin !~ '^[0-9]{1,8}$'
      OR p_pin=ANY(ARRAY['237','79','12','200','10','78','90','13','17','11','15'])
@@ -52,8 +54,8 @@ BEGIN
 
   PERFORM pg_advisory_xact_lock(904212);
 
-  SELECT r.device_uid,r.display_name
-    INTO v_old_uid,v_old_name
+  SELECT r.device_uid,r.display_name,r.verified_by,r.verified_at
+    INTO v_old_uid,v_old_name,v_old_verified_by,v_old_verified_at
   FROM sport_center.x904_verified_nonmember_identities r
   WHERE r.device_serial='TDBD234200545' AND r.user_pin=p_pin
     AND r.verification_state='verified' AND r.revoked_at IS NULL
@@ -117,12 +119,28 @@ BEGIN
      AND revoked_at IS NULL;
   GET DIAGNOSTICS v_affected = ROW_COUNT;
   IF v_affected<>1 THEN RAISE EXCEPTION 'X904_REASSIGN_ATOMIC_UPDATE_FAILED'; END IF;
+
+  -- The audit is inseparable from the privileged registry mutation. An audit
+  -- failure aborts the whole PostgreSQL transaction; no unaudited transfer.
+  INSERT INTO sport_center.audit_logs
+    (user_id,user_name,user_role,action,entity,entity_id,"before","after")
+  VALUES (p_owner_id,'X904 Owner Reenrollment',v_owner_role,
+    'x904_registry_reenrollment_verified','x904_verified_nonmember_identities',
+    p_new_uid,
+    jsonb_build_object('pin',p_pin,'uid',p_old_uid,'name',v_old_name,
+      'oldVerifiedBy',v_old_verified_by,'oldVerifiedAt',v_old_verified_at),
+    jsonb_build_object('pin',p_pin,'uid',p_new_uid,'name',p_new_name,
+      'ownerAttested',true,'hasBooking',false,'hasPayment',false,
+      'machineCommandIssued',false,'requiredDeviceGroup',2));
   RETURN true;
 END;
 $body$;
 
 REVOKE ALL ON FUNCTION sport_center_internal.x904_reassign_verified_nonmember(
   bigint,text,integer,integer,text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION sport_center_internal.x904_reassign_verified_nonmember(
-  bigint,text,integer,integer,text) TO sport_center_app;
+-- DO NOT GRANT EXECUTE to sport_center_app yet. The p_owner_id argument
+-- can be forged by any database caller with EXECUTE; authenticated Owner
+-- approval must be cryptographically bound and checked INSIDE this function
+-- before a separate audited DBA provisioning step grants permission.
+-- GRANT deliberately omitted: this migration is NOT release-ready.
 COMMIT;

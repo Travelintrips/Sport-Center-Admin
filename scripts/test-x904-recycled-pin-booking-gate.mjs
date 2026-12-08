@@ -29,10 +29,12 @@ test('no old entitlement inherited, physical Group 2 and fresh device snapshot m
  assert.doesNotMatch(route,/INSERT INTO sport_center\.x904_nonmember_daily_access/);
 });
 test('old identity is preserved in audit and new verification is re-attested',()=>{
- assert.match(route,/x904_registry_reenrollment_verified/);
- assert.match(route,/oldVerifiedBy/);
- assert.match(route,/oldVerifiedAt/);
  const fn=readFileSync(new URL('../artifacts/api-server/sql/x904_owner_reenrollment_narrow_function.sql',import.meta.url),'utf8');
+ assert.match(fn,/x904_registry_reenrollment_verified/);
+ assert.match(fn,/INSERT INTO sport_center\.audit_logs/);
+ assert.doesNotMatch(route,/INSERT INTO sport_center\.audit_logs/);
+ assert.match(fn,/oldVerifiedBy/);
+ assert.match(fn,/oldVerifiedAt/);
  assert.match(fn,/verified_at=clock_timestamp\(\)/);
  assert.doesNotMatch(route,/UPDATE sport_center\.x904_verified_nonmember_identities/);
  assert.match(route,/x904_reassign_verified_nonmember/);
@@ -55,7 +57,8 @@ test('no broad RLS change; registry mutation occurs only in private function',()
  assert.match(fs,/CREATE SCHEMA IF NOT EXISTS sport_center_internal/);
  assert.match(fs,/SECURITY DEFINER/);
  assert.match(fs,/session_user <> 'sport_center_app'/);
- assert.match(fs,/GRANT EXECUTE ON FUNCTION/);
+ assert.match(fs,/DO NOT GRANT EXECUTE/);
+ assert.doesNotMatch(fs,/^GRANT EXECUTE ON FUNCTION/m);
  assert.match(fs,/X904_REASSIGN_FRESH_GROUP2_REQUIRED/);
  assert.match(fs,/X904_REASSIGN_CONFLICT/);
  assert.match(fs,/jsonb_array_elements\(v_users\) AS x\(item\)/);
