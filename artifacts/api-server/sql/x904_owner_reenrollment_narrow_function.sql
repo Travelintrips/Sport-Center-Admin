@@ -82,8 +82,8 @@ BEGIN
      OR jsonb_array_length(v_users)<>v_user_count
      OR NOT v_users @> jsonb_build_array(jsonb_build_object(
        'pin',p_pin,'name',p_new_name,'role',0,'group',2,'enabled',true))
-     OR (SELECT count(*) FROM jsonb_array_elements(v_users) x
-         WHERE x->>'pin'=p_pin)<>1
+     OR (SELECT count(*) FROM jsonb_array_elements(v_users) AS x(item)
+         WHERE x.item->>'pin'=p_pin)<>1
   THEN RAISE EXCEPTION 'X904_REASSIGN_FRESH_GROUP2_REQUIRED'; END IF;
 
   -- No inherited entitlement, name ambiguity, live grants or queued writes.

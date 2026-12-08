@@ -58,6 +58,8 @@ test('no broad RLS change; registry mutation occurs only in private function',()
  assert.match(fs,/GRANT EXECUTE ON FUNCTION/);
  assert.match(fs,/X904_REASSIGN_FRESH_GROUP2_REQUIRED/);
  assert.match(fs,/X904_REASSIGN_CONFLICT/);
+ assert.match(fs,/jsonb_array_elements\(v_users\) AS x\(item\)/);
+ assert.match(fs,/x\.item->>'pin'=p_pin/);
  assert.doesNotMatch(fs,/CREATE POLICY/);
  assert.doesNotMatch(fs,/GRANT UPDATE ON sport_center\.x904_verified_nonmember_identities/);
 });
