@@ -44,8 +44,8 @@ describe("new ordinary X904 device user stays suspended until verified paid enti
 describe("historical PIN reused after removal",()=>{
  const toms={pin:"10",name:"TOMS",oldName:"KARTU 07",oldRole:0,absentSnapshots:2,gapMinutes:5500};
  test("PIN 10 TOMS follows safe re-enrollment",()=>expect(isSafeReenrollment(toms)).toBe(true));
- test("same identity or incomplete absence is held",()=>{
-  expect(isSafeReenrollment({...toms,name:"KARTU 07"})).toBe(false);
+ test("same name is not an exemption after proven deletion; incomplete absence is held",()=>{
+  expect(isSafeReenrollment({...toms,name:"KARTU 07"})).toBe(true);
   expect(isSafeReenrollment({...toms,absentSnapshots:1})).toBe(false);
   expect(isSafeReenrollment({...toms,gapMinutes:3})).toBe(false);
  });
