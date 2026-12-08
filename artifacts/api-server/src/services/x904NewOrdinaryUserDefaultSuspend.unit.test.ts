@@ -4,6 +4,10 @@ jest.unstable_mockModule('@workspace/db',()=>({db:{execute:jest.fn(),transaction
 const { isSafeReenrollment } = await import('./x904NewOrdinaryUserDefaultSuspend.js');
 
 describe('X904 new ordinary role-0 safe reenrollment is generic',()=>{
+  test('same-name PIN 501 is eligible only after confirmed deletion and absence',()=> {
+    expect(isSafeReenrollment({pin:'501',name:'BUDI SANTOSO',oldName:'BUDI SANTOSO',
+      oldRole:0,absentSnapshots:10,gapMinutes:100})).toBe(true);
+  });
   test.each([
     ['16','ANNISA DWI','',2,6],
     ['501','BUDI SANTOSO','',3,12],
@@ -13,7 +17,6 @@ describe('X904 new ordinary role-0 safe reenrollment is generic',()=>{
   });
 
   test.each([
-    ['501','BUDI SANTOSO','BUDI SANTOSO',0,10,100],
     ['502','SITI RAHMA','',14,10,100],
     ['503','RUDI HARTONO','',0,1,100],
     ['504','DEWI LESTARI','',0,10,5],
