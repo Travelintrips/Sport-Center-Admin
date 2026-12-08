@@ -26,8 +26,8 @@ test("only newly appearing role 0 in Group 1 is considered", () => {
   assert.match(worker, /unexpected-bulk-enrollment/);
   assert.match(worker, /segmentStart = i/);
   assert.match(worker, /const history = allHistory\.slice\(segmentStart\)/);
-  assert.match(worker, /const previouslyHandled = new Set/);
-  assert.match(worker, /if \(previouslyHandled\.has\(pin\)\) continue/);
+  assert.match(worker, /const commandHistory = existing.rows.map/);
+  assert.match(worker, /hasX904CommandForEnrollment\(commandHistory, pin, enrollmentTime\)/);
   assert.match(worker, /if \(queuedThisCycle >= 5\) break/);
 
   assert.match(worker, /Number\(user\.role\) === 0/);
@@ -41,7 +41,8 @@ test("no broad or duplicate commands; identity ownership and grants are protecte
   assert.match(worker, /GYM_X904_NEW_USER_ONLY_PIN/);
   assert.match(worker, /gym_x904_member_mapping/);
   assert.match(worker, /x904_nonmember_daily_access/);
-  assert.match(worker, /x904_verified_nonmember_identities/);
+  assert.match(worker, /A registry entry may belong to the DELETED enrollment generation/);
+  assert.doesNotMatch(worker, /if \(registry.rows.length\) return/);
   assert.match(worker, /x904_user_commands/);
   assert.match(worker, /expectedUid: uid, expectedName: name, expectedRole: 0/);
   assert.match(worker, /ON CONFLICT \(idempotency_key\) DO NOTHING/);

@@ -1065,7 +1065,7 @@ test("new on-device role-0 PIN alone queues one initial suspend; role 4/14 and h
 });
 
 
-test("unrestricted role-0 rollout handles two fresh PINs and protects special, mapped, registered and reused PINs", async () => {
+test("unrestricted role-0 rollout suspends unentitled registered PIN, preserves member and special identities", async () => {
   process.env.GYM_X904_NEW_USER_DEFAULT_SUSPEND_ENABLED="true";
   process.env.GYM_X904_NEW_USER_BASELINE_AT="2026-11-08T23:59:00.000Z";
   delete process.env.GYM_X904_NEW_USER_ONLY_PIN;
@@ -1110,7 +1110,7 @@ test("unrestricted role-0 rollout handles two fresh PINs and protects special, m
     await processX904NewOrdinaryUserDefaultSuspend(db as any,at);
     const rows=(await run(`SELECT user_pin,command_type,state,payload FROM sport_center.x904_user_commands
       WHERE payload->>'source'='AUTO_NEW_ORDINARY_USER_DEFAULT_SUSPEND' ORDER BY user_pin`)).rows;
-    expect(rows.map((r:any)=>r.user_pin)).toEqual(["650","660","661"]);
+    expect(rows.map((r:any)=>r.user_pin)).toEqual(["650","660","661","665"]);
     expect(rows.every((r:any)=>r.command_type==="SUSPEND_USER" && r.state==="queued")).toBe(true);
     expect(rows.find((r:any)=>r.user_pin==="660").payload).toMatchObject({
       expectedUid:660,expectedName:"NEW MULTI SPACE",expectedRole:0,
@@ -1154,7 +1154,7 @@ test("collector outage does not freeze later enrollment; no duplicate on retry",
     const old=(await run(`SELECT user_pin FROM sport_center.x904_user_commands
       WHERE user_pin IN ('662','663','664','665','668') AND
         payload->>'source'='AUTO_NEW_ORDINARY_USER_DEFAULT_SUSPEND'`)).rows;
-    expect(old).toHaveLength(0);
+    expect(old.map((r:any)=>r.user_pin)).toEqual(["665"]);
   } finally {
     delete process.env.GYM_X904_NEW_USER_DEFAULT_SUSPEND_ENABLED;
     delete process.env.GYM_X904_NEW_USER_BASELINE_AT;
