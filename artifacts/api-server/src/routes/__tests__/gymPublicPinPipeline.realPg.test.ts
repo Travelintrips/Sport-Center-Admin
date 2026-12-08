@@ -172,6 +172,7 @@ suite(
         "20261102_x904_nonmember_verified_activation_clock.sql",
         "20261105_x904_nonmember_2300_wib_cutoff.sql",
         "20261116_x904_gym_day_admission_clock.sql",
+        "20261130_x904_court_slot_access_clock.sql",
         "20261107_x904_review_required_not_live.sql",
         "20261106_x904_guest_pin_payment_review_guard.sql",
         "20261116_x904_verified_self_pin_auto_payment.sql",
@@ -327,7 +328,9 @@ suite(
       await pool.query(
         "TRUNCATE sport_center.sport_bookings CASCADE; TRUNCATE sport_center.booking_history,sport_center.wa_action_tokens,sport_center.audit_logs,sport_center.x904_user_commands,sport_center.gym_x904_access_snapshots",
       );
-      await pool.query("TRUNCATE sport_center.gym_x904_connector_heartbeats");
+      // Each scenario owns its simulated scan evidence; do not inherit scans
+      // or attestations from a previous scenario with the same PIN/date.
+      await pool.query("TRUNCATE sport_center.gym_x904_connector_heartbeats, sport_center.gym_x904_lan_logs, sport_center.gym_x904_verification_evidence, sport_center.gym_x904_raw_events");
       await pool.query("UPDATE sport_center.gym_x904_lan_state SET last_complete_at=now(),stored_log_count=0,device_log_count=0,user_count=0");
     });
     async function submit(attach = true, bookingDate = today, customerName = "TEST AUTO SUSPEND", machinePin = "", snapshotReady = true) {

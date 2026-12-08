@@ -14,7 +14,7 @@ describe("manual X904 suspend closes an active paid nonmember entitlement",()=>{
     expect(route).toContain('db.transaction(async tx=>');
   });
   test("paid-access worker accepts manual close ACK as entitlement suspension evidence",()=>{
-    expect(worker).toContain("payload->>'source' IN ('AUTO_NONMEMBER_GYM_12H','MANUAL_NONMEMBER_ACCESS_CLOSE')");
+    expect(worker).toContain("payload->>'source' IN ('AUTO_NONMEMBER_GYM_12H','AUTO_NONMEMBER_COURT_SLOT','MANUAL_NONMEMBER_ACCESS_CLOSE')");
     expect(worker).toContain('lastSource === "MANUAL_NONMEMBER_ACCESS_CLOSE"');
     expect(worker).toContain("Number((last.result as any)?.deviceUid) === Number(a.device_uid)");
     expect(worker).toContain("Number((last.result as any)?.afterGroup) === 2");
