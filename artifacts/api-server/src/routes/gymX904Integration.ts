@@ -205,7 +205,9 @@ router.get("/admin/gym-x904/nonmember-registry-review", adminMiddleware, async (
             upper(regexp_replace(trim(r.display_name),'[[:space:]]+',' ','g')))))
         AND r.revoked_at IS NULL
       ORDER BY r.user_pin::integer LIMIT 150`);
-    return res.json({candidates:rows.rows,source:"verified-device-registry",requiresOperatorConfirmation:true});
+    return res.json({candidates:rows.rows,source:"verified-device-registry",
+      requiresOperatorConfirmation:true,
+      reassignmentEnabled:process.env.GYM_X904_REUSED_PIN_REASSIGN_ENABLED==="true"});
   } catch {
     return res.status(503).json({error:"REGISTRY_REVIEW_UNAVAILABLE"});
   }
@@ -220,6 +222,11 @@ router.post("/admin/gym-x904/nonmember-registry-review/reassign",adminMiddleware
   const actor=(req as any).user;
   if(!actor||!["owner","super_admin"].includes(actor.role))
     return res.status(403).json({error:"OWNER_OR_SUPER_ADMIN_REQUIRED"});
+  // Fail closed until a DBA-reviewed, narrowly scoped database transition
+  // is installed. Current sport_center_app UPDATE RLS is intentionally denied.
+  // Enabling the button must NOT relax RLS for direct app-role UPDATEs.
+  if(process.env.GYM_X904_REUSED_PIN_REASSIGN_ENABLED!=="true")
+    return res.status(503).json({error:"REUSED_PIN_REASSIGN_NOT_PROVISIONED"});
   const {pin,oldUid,newUid,newName,confirmPin,confirmedNewPerson,confirmedNonmember}=req.body??{};
   if(typeof pin!=="string"||!/^[0-9]{1,8}$/.test(pin)||confirmPin!==pin||
      !Number.isSafeInteger(oldUid)||oldUid<=0||!Number.isSafeInteger(newUid)||
@@ -235,7 +242,7 @@ router.post("/admin/gym-x904/nonmember-registry-review/reassign",adminMiddleware
       const prior=await tx.execute(sql`SELECT device_uid,display_name,verification_state,verified_by,verified_at
         FROM sport_center.x904_verified_nonmember_identities
         WHERE device_serial='TDBD234200545' AND user_pin=${pin}
-          AND revoked_at IS NULL AND verification_state='verified' FOR UPDATE`);
+          AND revoked_at IS NULL AND verification_state='verified'`);
       if(prior.rows.length!==1||Number(prior.rows[0].device_uid)!==oldUid)
         return "PREVIOUS_REGISTRY_CHANGED";
       const previous=prior.rows[0] as any;
@@ -279,14 +286,14 @@ router.post("/admin/gym-x904/nonmember-registry-review/reassign",adminMiddleware
         return "REASSIGNMENT_CONFLICT";
       // History is preserved in audit_logs; this UPDATE never copies old
       // booking IDs, payment IDs, verified_at, or prior approval provenance.
-      const updated=await tx.execute(sql`UPDATE sport_center.x904_verified_nonmember_identities
-        SET device_uid=${newUid},display_name=${newName},
-          verified_by=${'owner-reenrollment:'+String(actor.userId)},
-          verified_at=now(),updated_at=now()
-        WHERE device_serial='TDBD234200545' AND user_pin=${pin}
-          AND device_uid=${oldUid} AND verification_state='verified'
-          AND revoked_at IS NULL RETURNING user_pin`);
-      if(updated.rows.length!==1)return "PREVIOUS_REGISTRY_CHANGED";
+      // A private SECURITY DEFINER transition enforces equivalent checks
+      // inside PostgreSQL while preserving the app role's denied UPDATE RLS.
+      // If the vetted function is not installed, the transaction fails CLOSED.
+      const updated=await tx.execute(sql`SELECT sport_center_internal.x904_reassign_verified_nonmember(
+        ${Number(actor.userId)}::bigint,${pin}::text,${oldUid}::integer,
+        ${newUid}::integer,${newName}::text) AS verified`);
+      if(updated.rows.length!==1||updated.rows[0].verified!==true)
+        return "PREVIOUS_REGISTRY_CHANGED";
       await tx.execute(sql`INSERT INTO sport_center.audit_logs
         (user_id,user_name,user_role,action,entity,entity_id,"before","after")
         VALUES (${Number(actor.userId)},'X904 Owner Reenrollment',${String(actor.role)},

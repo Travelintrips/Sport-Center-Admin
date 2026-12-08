@@ -21,6 +21,7 @@ export default function X904NonmemberRegistryReview() {
   const [open,setOpen] = useState(false);
   const [rows,setRows] = useState<Candidate[]>([]);
   const [error,setError] = useState("");
+  const [reassignmentEnabled,setReassignmentEnabled] = useState(false);
   const [loading,setLoading] = useState(false);
   const [busyPin,setBusyPin] = useState("");
   const [notice,setNotice] = useState("");
@@ -35,6 +36,7 @@ export default function X904NonmemberRegistryReview() {
       });
       const data=await r.json();
       if(!r.ok)throw new Error(data.error??"Daftar verifikasi tidak tersedia.");
+      setReassignmentEnabled(data.reassignmentEnabled===true);
       setRows(Array.isArray(data.candidates)?data.candidates:[]);
     }catch(e){setError(e instanceof Error?e.message:"Gagal mengambil registry");}
     finally{setLoading(false);}
@@ -75,7 +77,9 @@ export default function X904NonmemberRegistryReview() {
              ...(row.name_drift ? {confirmName:row.machine_name} : {})})
       });
       const result=await response.json();
-      if(!response.ok)throw new Error(result.error??"Verifikasi tidak dapat dilakukan.");
+      if(!response.ok)throw new Error(result.error==="REUSED_PIN_REASSIGN_NOT_PROVISIONED"
+        ? "Rekonsiliasi PIN daur ulang masih dinonaktifkan sampai kebijakan database aman tersedia."
+        : result.error??"Verifikasi tidak dapat dilakukan.");
       setNotice(reused
         ? "Identitas PIN "+row.user_pin+" telah diperbarui setelah konfirmasi Owner. Booking/pembayaran lama tidak diwariskan; PIN tetap Grup 2 sampai ada booking baru sah."
         : row.name_drift
@@ -104,6 +108,8 @@ export default function X904NonmemberRegistryReview() {
       </div>
       {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
       {notice && <p role="status" className="text-sm text-green-700">{notice}</p>}
+      {!reassignmentEnabled && rows.some(row=>row.uid_reassigned) &&
+        <p role="status" className="text-xs text-amber-700">Verifikasi pemilik baru PIN daur ulang masih dinonaktifkan sampai kebijakan database khusus teruji. PIN lama tidak otomatis mewariskan akses booking.</p>}
       {loading && <p className="text-xs">Memuat identitas...</p>}
       <div className="max-h-80 overflow-auto">
         <table className="w-full text-left text-xs"><thead><tr className="border-b"><th className="p-2">PIN</th><th className="p-2">Nama</th><th className="p-2">UID</th><th className="p-2">Pemeriksaan</th><th className="p-2">Tindakan</th></tr></thead>
@@ -117,7 +123,7 @@ export default function X904NonmemberRegistryReview() {
             <td className="p-2">{blocked?
               <span className="text-amber-700">Perlu rekonsiliasi{Number(row.duplicate_name_count)>0?" · nama ganda":""}{Number(row.mapping_count)>0?" · mapping member":""}{Number(row.membership_name_count)>0?" · nama member":""}{Number(row.live_grants)>0?" · akses aktif":""}{Number(row.pending_commands)>0?" · perintah berjalan":""}</span>:
               <span className="text-muted-foreground">{row.uid_reassigned ? "PIN dipakai ulang: identitas baru wajib verifikasi Owner" : row.name_drift ? "Nama berubah; verifikasi identitas sebelum sinkronisasi" : "Data cocok; status nonmember perlu konfirmasi"}</span>}</td>
-            <td className="p-2"><button type="button" disabled={blocked || Boolean(busyPin)}
+            <td className="p-2"><button type="button" disabled={blocked || Boolean(busyPin) || (Boolean(row.uid_reassigned) && !reassignmentEnabled)}
               className="rounded border px-2 py-1 disabled:opacity-40" onClick={()=>void verify(row)}>
               {busyPin===row.user_pin?"Memeriksa...":row.uid_reassigned?"Verifikasi UID baru":row.name_drift?"Selaraskan nama":"Verifikasi"}</button></td>
           </tr>;

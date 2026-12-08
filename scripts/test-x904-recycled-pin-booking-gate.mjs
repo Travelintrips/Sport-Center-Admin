@@ -12,6 +12,10 @@ test('UID mismatch is listed in Owner review with device UID and name',()=>{
  assert.match(api,/u\.device_uid<>r\.device_uid/);
  assert.match(api,/uid_reassigned/);
 });
+test('reassignment is default OFF until narrow database function is provisioned',()=>{
+ assert.match(route,/GYM_X904_REUSED_PIN_REASSIGN_ENABLED!=="true"/);
+ assert.match(route,/REUSED_PIN_REASSIGN_NOT_PROVISIONED/);
+});
 test('explicit Owner confirmation required for changed UID, name, PIN, distinct person',()=>{
  assert.match(route,/owner","super_admin/);
  for(const x of ['oldUid','newUid','newName','confirmPin','confirmedNewPerson','confirmedNonmember','EXPLICIT_REENROLLMENT_IDENTITY_CONFIRMATION_REQUIRED']) assert.ok(route.includes(x),x);
@@ -28,8 +32,15 @@ test('old identity is preserved in audit and new verification is re-attested',()
  assert.match(route,/x904_registry_reenrollment_verified/);
  assert.match(route,/oldVerifiedBy/);
  assert.match(route,/oldVerifiedAt/);
- assert.match(route,/verified_at=now\(\)/);
- assert.match(route,/device_uid=\$\{oldUid\}/);
+ const fn=readFileSync(new URL('../artifacts/api-server/sql/x904_owner_reenrollment_narrow_function.sql',import.meta.url),'utf8');
+ assert.match(fn,/verified_at=clock_timestamp\(\)/);
+ assert.doesNotMatch(route,/UPDATE sport_center\.x904_verified_nonmember_identities/);
+ assert.match(route,/x904_reassign_verified_nonmember/);
+});
+test('Owner list disables new-UID review until provisioned and UI blocks the action',()=>{
+ assert.match(api,/reassignmentEnabled:process\.env\.GYM_X904_REUSED_PIN_REASSIGN_ENABLED==="true"/);
+ assert.match(ui,/setReassignmentEnabled\(data\.reassignmentEnabled===true\)/);
+ assert.match(ui,/row\.uid_reassigned\) && !reassignmentEnabled/);
 });
 test('frontend sends new UID and requires owner PIN reconfirmation',()=>{
  assert.match(ui,/row\.uid_reassigned/);
@@ -38,6 +49,17 @@ test('frontend sends new UID and requires owner PIN reconfirmation',()=>{
  assert.match(ui,/confirmedNewPerson:true/);
  assert.match(ui,/Booking dan pembayaran lama TIDAK diwariskan/);
  assert.match(ui,/Verifikasi UID baru/);
+});
+test('no broad RLS change; registry mutation occurs only in private function',()=>{
+ const fs=readFileSync(new URL('../artifacts/api-server/sql/x904_owner_reenrollment_narrow_function.sql',import.meta.url),'utf8');
+ assert.match(fs,/CREATE SCHEMA IF NOT EXISTS sport_center_internal/);
+ assert.match(fs,/SECURITY DEFINER/);
+ assert.match(fs,/session_user <> 'sport_center_app'/);
+ assert.match(fs,/GRANT EXECUTE ON FUNCTION/);
+ assert.match(fs,/X904_REASSIGN_FRESH_GROUP2_REQUIRED/);
+ assert.match(fs,/X904_REASSIGN_CONFLICT/);
+ assert.doesNotMatch(fs,/CREATE POLICY/);
+ assert.doesNotMatch(fs,/GRANT UPDATE ON sport_center\.x904_verified_nonmember_identities/);
 });
 test('original booking still enforces matching current verified UID',()=>{
  assert.match(booking,/r\.device_uid=u\.device_uid/);
