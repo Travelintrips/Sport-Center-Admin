@@ -307,6 +307,10 @@ suite(
       app.use("/api", bookings);
       const { default: waBookingsAdmin } = await import("../waBookingsAdmin.js");
       app.use("/api", waBookingsAdmin);
+      // Exercise the actual HTTP password-login endpoint in isolated Admin
+      // Lapangan cases; the DEV read-only smoke uses signed test tokens only.
+      const { default: authRoutes } = await import("../auth.js");
+      app.use("/api", authRoutes);
       const { createToken } = await import("../../lib/auth.js");
       token = createToken(302, "staff");
       adminToken = createToken(303, "finance");
@@ -1279,6 +1283,13 @@ suite(
           await pool.query(`DROP POLICY ${ident(name)} ON sport_center.x904_nonmember_daily_access`);
         }
         await pool.query(readFileSync("migrations/20261107_gym_vis_app_role_rls.sql", "utf8"));
+        // Only the disposable localhost fixture receives this test password.
+        // This exercises production auth/login code without impersonating any
+        // real DEV or PROD administrator.
+        const { hashPassword } = await import("../../lib/auth.js");
+        await pool.query("UPDATE sport_center.users SET email=$1,password_hash=$2 WHERE id=307", [
+          "field-admin@isolated.invalid", await hashPassword("IsolatedFieldAdmin-905-Only"),
+        ]);
         for (const file of ["20261109_x904_public_pin_review_insert_rls.sql", "20261116_x904_paid_guest_pin_recovery_rls.sql", "20261116_x904_self_pin_insert_rls.sql", "20261110_admin_booking_vis_initial_pending_rls.sql"]) {
           await pool.query(readFileSync("migrations/" + file, "utf8"));
         }
@@ -1536,8 +1547,17 @@ suite(
         expect(await matrixReadAccess(id)).toMatchObject({ paymentConfirmed: true, gymAccess: { state: "expired", action: "none" } });
       }
       test.each([variants[0], variants[1]])("field booking admin: $identity booking, one paid confirmation and complete guarded X904 lifecycle", async s => {
-        const { createToken } = await import("../../lib/auth.js");
-        const fieldAdminToken = createToken(307, "admin_booking");
+        const badLogin = await request.post("/api/auth/login").send({
+          email: "field-admin@isolated.invalid", password: "NotTheIsolatedTestPassword",
+        });
+        expect(badLogin.status).toBe(401);
+        const loggedIn = await request.post("/api/auth/login").send({
+          email: "field-admin@isolated.invalid", password: "IsolatedFieldAdmin-905-Only",
+        });
+        expect(loggedIn.status).toBe(200);
+        expect(loggedIn.body.user).toMatchObject({ id: 307, role: "admin_booking" });
+        const fieldAdminToken = String(loggedIn.body.token);
+        expect(fieldAdminToken.length).toBeGreaterThan(20);
         matrixAdminToken = fieldAdminToken;
         const id = await matrixCheckout(s, false, true);
         const p = await payment(id);
