@@ -193,6 +193,9 @@ jobs:
       - name: Verify reused PIN Owner approval never inherits former booking access
         run: node --test scripts/test-x904-recycled-pin-booking-gate.mjs
 
+      - name: Verify reused PIN deleted-registration evidence before booking
+        run: node --test scripts/test-x904-recycled-pin-registry-evidence.mjs
+
       - name: Verify Gym name match and visitor-card routing without public X904 grants
         run: node --test scripts/test-gym-guest-name-x904-route.mjs
 
