@@ -690,7 +690,7 @@ router.get("/admin/gym-x904/user-command/capabilities",adminMiddleware,async(req
   const baselineAt=Date.parse(baselineText);
   const baselineValid=/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(baselineText) &&
     Number.isFinite(baselineAt) && baselineAt<=Date.now();
-  const newUserReasons=newUserGates.filter(([,on])=>!on).map(([code])=>code);
+  const newUserReasons:string[]=newUserGates.filter(([,on])=>!on).map(([code])=>code);
   if(!baselineValid)newUserReasons.push("ENROLLMENT_BASELINE_INVALID_OR_FUTURE");
   const newUserSuspendConfiguration=allowed?{
     configured:newUserReasons.length===0,
