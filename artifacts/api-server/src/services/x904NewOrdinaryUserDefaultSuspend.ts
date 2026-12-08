@@ -45,11 +45,23 @@ export function isSafeReenrollment(input: {pin:string;name:string;oldName:string
   // Older X904 snapshots may contain an empty display name. A long, proven
   // absence followed by one stable named role-0 identity is a safe re-enrollment
   // candidate; a previously named identity still has to change names.
-  const previousIdentityAllowsReenrollment = previous.length===0 ||
-    (previous.length>=2 && current!==previous);
+  // Complete consecutive snapshots proving a real absence are required.
+  // Reusing the same display name does not reinstate a prior entitlement:
+  // the PIN may have been deleted and enrolled again with the same name.
+  // Member/payment/role checks still run before an automatic command.
   return !isX904AutoSuspendExempt(input.pin,input.oldRole) && input.oldRole===0 &&
-    current.length>=2 && previousIdentityAllowsReenrollment &&
+    current.length>=2 && (previous.length===0 || previous.length>=2) &&
     input.absentSnapshots>=2 && input.gapMinutes>=6;
+}
+
+export function hasX904CommandForEnrollment(
+  history: ReadonlyArray<{pin: string; at: number}>,
+  pin: string,
+  firstSeenMs: number,
+): boolean {
+  // An unreadable command timestamp cannot be safely assigned to an old generation.
+  return history.some(c => c.pin === pin &&
+    (!Number.isFinite(c.at) || c.at >= firstSeenMs));
 }
 
 export async function processX904NewOrdinaryUserDefaultSuspend(
@@ -192,14 +204,23 @@ export async function processX904NewOrdinaryUserDefaultSuspend(
   // transaction. This prevents repeated advisory locks and history scans
   // every minute for the same registration during the 75-minute lookback.
   const pins = allowedCandidates.map(u => String(u.pin));
-  const existing = await store.execute(sql`SELECT DISTINCT user_pin
+  const existing = await store.execute(sql`SELECT user_pin,created_at
     FROM sport_center.x904_user_commands
     WHERE device_serial=${DEVICE} AND user_pin IN (${sql.join(pins.map(pin => sql`${pin}`), sql`,`)})`);
-  const previouslyHandled = new Set(existing.rows.map(row => String(row.user_pin)));
+  const commandHistory = existing.rows.map(row => ({
+    pin: String(row.user_pin),
+    at: new Date(String(row.created_at)).getTime(),
+  }));
   let queuedThisCycle = 0;
   for (const candidate of allowedCandidates) {
     const pin = String(candidate.pin);
-    if (previouslyHandled.has(pin)) continue;
+    const index = firstIndexOf(pin);
+    if (index <= 0) continue;
+    const enrollmentTime = new Date(String(history[index].observed_at)).getTime();
+    if (!Number.isFinite(enrollmentTime)) continue;
+    // Old suspend/delete commands belong to a previous enrollment generation.
+    // A command issued for THIS generation still prevents duplicates.
+    if (hasX904CommandForEnrollment(commandHistory, pin, enrollmentTime)) continue;
     // Small bounded batches prevent device command floods and keep
     // PostgreSQL/VMSC capacity available for bookings and paid access.
     if (queuedThisCycle >= 5) break;
@@ -268,11 +289,13 @@ export async function processX904NewOrdinaryUserDefaultSuspend(
         LIMIT 1`);
       if (grants.rows.length) return;
       const commands = await tx.execute(sql`SELECT 1 FROM sport_center.x904_user_commands
-        WHERE device_serial=${DEVICE} AND user_pin=${pin} LIMIT 1`);
+        WHERE device_serial=${DEVICE} AND user_pin=${pin}
+          AND created_at >= ${firstSeen} LIMIT 1`);
       if (commands.rows.length) return;
-      const registry = await tx.execute(sql`SELECT 1 FROM sport_center.x904_verified_nonmember_identities
-        WHERE device_serial=${DEVICE} AND user_pin=${pin} LIMIT 1`);
-      if (registry.rows.length) return;
+      // A registry entry may belong to the DELETED enrollment generation.
+      // It must not exempt an otherwise unentitled newly enrolled role-0 PIN
+      // from the physical suspend. Post-suspend staging independently checks
+      // the new UID/name and does not silently grant paid or member access.
 
       const key = x904AutomaticCommandKey(
         `new-ordinary-user:${observedFirst.snapshot_id}:${pin}:${uid}`, "SUSPEND_USER", pin);
