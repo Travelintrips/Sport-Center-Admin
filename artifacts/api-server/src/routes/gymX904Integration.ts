@@ -205,9 +205,16 @@ router.get("/admin/gym-x904/nonmember-registry-review", adminMiddleware, async (
             upper(regexp_replace(trim(r.display_name),'[[:space:]]+',' ','g')))))
         AND r.revoked_at IS NULL
       ORDER BY r.user_pin::integer LIMIT 150`);
+    // A feature flag is NOT enough: the private function must actually exist
+    // and be callable by the backend role. Missing provisioning => disabled.
+    const provisioned=await db.execute(sql`SELECT
+      COALESCE(has_function_privilege('sport_center_app',
+        to_regprocedure('sport_center_internal.x904_reassign_verified_nonmember(bigint,text,integer,integer,text)'),
+        'EXECUTE'),false) AS executable`);
+    const reassignmentEnabled=process.env.GYM_X904_REUSED_PIN_REASSIGN_ENABLED==="true"
+      && provisioned.rows[0]?.executable===true;
     return res.json({candidates:rows.rows,source:"verified-device-registry",
-      requiresOperatorConfirmation:true,
-      reassignmentEnabled:process.env.GYM_X904_REUSED_PIN_REASSIGN_ENABLED==="true"});
+      requiresOperatorConfirmation:true,reassignmentEnabled});
   } catch {
     return res.status(503).json({error:"REGISTRY_REVIEW_UNAVAILABLE"});
   }
@@ -227,6 +234,16 @@ router.post("/admin/gym-x904/nonmember-registry-review/reassign",adminMiddleware
   // Enabling the button must NOT relax RLS for direct app-role UPDATEs.
   if(process.env.GYM_X904_REUSED_PIN_REASSIGN_ENABLED!=="true")
     return res.status(503).json({error:"REUSED_PIN_REASSIGN_NOT_PROVISIONED"});
+  try {
+    const privilege=await db.execute(sql`SELECT
+      COALESCE(has_function_privilege('sport_center_app',
+        to_regprocedure('sport_center_internal.x904_reassign_verified_nonmember(bigint,text,integer,integer,text)'),
+        'EXECUTE'),false) AS executable`);
+    if(privilege.rows[0]?.executable!==true)
+      return res.status(503).json({error:"REUSED_PIN_REASSIGN_NOT_PROVISIONED"});
+  } catch {
+    return res.status(503).json({error:"REUSED_PIN_REASSIGN_NOT_PROVISIONED"});
+  }
   const {pin,oldUid,newUid,newName,confirmPin,confirmedNewPerson,confirmedNonmember}=req.body??{};
   if(typeof pin!=="string"||!/^[0-9]{1,8}$/.test(pin)||confirmPin!==pin||
      !Number.isSafeInteger(oldUid)||oldUid<=0||!Number.isSafeInteger(newUid)||

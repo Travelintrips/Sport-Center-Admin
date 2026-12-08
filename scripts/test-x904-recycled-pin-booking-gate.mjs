@@ -39,8 +39,15 @@ test('old identity is preserved in audit and new verification is re-attested',()
  assert.doesNotMatch(route,/UPDATE sport_center\.x904_verified_nonmember_identities/);
  assert.match(route,/x904_reassign_verified_nonmember/);
 });
+test('flag alone cannot enable action when private DB function is absent',()=>{
+ assert.match(api,/has_function_privilege\('sport_center_app'/);
+ assert.match(api,/to_regprocedure\('sport_center_internal\.x904_reassign_verified_nonmember/);
+ assert.match(api,/reassignmentEnabled=process\.env\.GYM_X904_REUSED_PIN_REASSIGN_ENABLED==="true"/);
+ assert.match(route,/privilege\.rows\[0\]\?\.executable!==true/);
+ assert.match(route,/REUSED_PIN_REASSIGN_NOT_PROVISIONED/);
+});
 test('Owner list disables new-UID review until provisioned and UI blocks the action',()=>{
- assert.match(api,/reassignmentEnabled:process\.env\.GYM_X904_REUSED_PIN_REASSIGN_ENABLED==="true"/);
+ assert.match(api,/requiresOperatorConfirmation:true,reassignmentEnabled/);
  assert.match(ui,/setReassignmentEnabled\(data\.reassignmentEnabled===true\)/);
  assert.match(ui,/row\.uid_reassigned\) && !reassignmentEnabled/);
 });
