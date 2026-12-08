@@ -64,7 +64,7 @@ export default function GymX904() {
   },[selectedMachineUser]);
 
   const queryClient = useQueryClient();
-  const {data:userCommandCapabilities}=useQuery<{allowed:boolean;enabled:boolean;manualAccessAllEnabled?:boolean;nonmemberWorkerReadiness?:{configured:boolean;scope:string;vis002Included:boolean;workerStarted:boolean;lastCycleAt:string|null;lastSuccessfulCycleAt:string|null;reasons:string[];readyForVis002Processing:boolean}|null;operations:Array<"CREATE_USER"|"UPDATE_USER"|"DELETE_USER"|"SUSPEND_USER"|"ACTIVATE_USER">}>({
+  const {data:userCommandCapabilities}=useQuery<{allowed:boolean;enabled:boolean;manualAccessAllEnabled?:boolean;nonmemberWorkerReadiness?:{configured:boolean;scope:string;vis002Included:boolean;workerStarted:boolean;lastCycleAt:string|null;lastSuccessfulCycleAt:string|null;reasons:string[];readyForVis002Processing:boolean}|null;newUserSuspendConfiguration?:{configured:boolean;reasons:string[];verifiedDeviceReadback:boolean;note:string}|null;operations:Array<"CREATE_USER"|"UPDATE_USER"|"DELETE_USER"|"SUSPEND_USER"|"ACTIVATE_USER">}>({
     queryKey:["gym-x904-user-capabilities"],
     queryFn:async()=>{
       const token=getToken();if(!token)throw new Error("Sesi admin tidak tersedia");
@@ -736,6 +736,16 @@ export default function GymX904() {
               <p>Lingkup: {userCommandCapabilities.nonmemberWorkerReadiness.scope}; tick terakhir: {userCommandCapabilities.nonmemberWorkerReadiness.lastCycleAt || "belum tercatat"}.</p>
             </div>
           ) : <p className="mt-1">Status konfigurasi worker memerlukan sesi Owner/Super Admin yang aktif.</p>}
+          <p className="mt-2 font-semibold">Suspend otomatis PIN baru / PIN daur ulang — batas 30 menit</p>
+          {userCommandCapabilities?.newUserSuspendConfiguration ? (
+            <div className="mt-1 space-y-1" role="status">
+              <p>{userCommandCapabilities.newUserSuspendConfiguration.configured
+                ? "Konfigurasi worker lengkap. Belum menjadi bukti bahwa suspend berjalan pada mesin."
+                : "Belum siap: konfigurasi worker suspend otomatis belum lengkap."}</p>
+              <p>Alasan: {userCommandCapabilities.newUserSuspendConfiguration.reasons.join(", ") || "Tidak ada gerbang konfigurasi yang OFF"}</p>
+              <p>PASS hanya setelah ada perintah suspend, ACK, dan snapshot X904 Grup 2 terbaru.</p>
+            </div>
+          ) : <p className="mt-1">Status konfigurasi otomatis hanya tersedia bagi Owner/Super Admin.</p>}
           <p className="mt-1">Status mesin hanya sah setelah perintah di-ACK dan grup dibaca ulang dari X904; Grup 2 berarti akses tetap ditahan.</p>
         </div>
         <p className="text-xs text-muted-foreground">Hanya snapshot terautentikasi yang selesai disimpan. Status aktivasi akun dan template biometrik tidak dibaca. PIN mesin belum otomatis dipetakan ke member Gym.</p>
