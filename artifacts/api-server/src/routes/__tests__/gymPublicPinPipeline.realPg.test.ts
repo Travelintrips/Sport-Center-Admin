@@ -328,7 +328,9 @@ suite(
       await pool.query(
         "TRUNCATE sport_center.sport_bookings CASCADE; TRUNCATE sport_center.booking_history,sport_center.wa_action_tokens,sport_center.audit_logs,sport_center.x904_user_commands,sport_center.gym_x904_access_snapshots",
       );
-      await pool.query("TRUNCATE sport_center.gym_x904_connector_heartbeats");
+      // Each scenario owns its simulated scan evidence; do not inherit scans
+      // or attestations from a previous scenario with the same PIN/date.
+      await pool.query("TRUNCATE sport_center.gym_x904_connector_heartbeats, sport_center.gym_x904_lan_logs, sport_center.gym_x904_verification_evidence, sport_center.gym_x904_raw_events");
       await pool.query("UPDATE sport_center.gym_x904_lan_state SET last_complete_at=now(),stored_log_count=0,device_log_count=0,user_count=0");
     });
     async function submit(attach = true, bookingDate = today, customerName = "TEST AUTO SUSPEND", machinePin = "", snapshotReady = true) {
