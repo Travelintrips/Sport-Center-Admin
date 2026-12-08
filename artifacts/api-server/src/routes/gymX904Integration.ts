@@ -677,6 +677,27 @@ router.get("/admin/gym-x904/user-command/capabilities",adminMiddleware,async(req
   const role=(req as any).user?.role;
   const allowed=role==="owner" || role==="super_admin";
   const nonmemberWorkerReadiness=allowed?getX904NonmemberWorkerReadiness():null;
+  // Read-only Owner diagnostic. This reports CONFIGURATION ONLY, never
+  // represents a running scheduler or a physical Group 2 read-back.
+  const newUserGates=[
+    ["NEW_USER_AUTOMATION_OFF",process.env.GYM_X904_NEW_USER_DEFAULT_SUSPEND_ENABLED==="true"],
+    ["NONMEMBER_WORKER_OFF",process.env.GYM_X904_NONMEMBER_ACCESS_ENABLED==="true"],
+    ["GROUP_WORKER_OFF",process.env.GYM_X904_MANUAL_ACCESS_ENABLED==="true"],
+    ["DEVICE_WRITE_GATE_OFF",process.env.GYM_X904_USER_WRITE_ENABLED==="true"],
+    ["AUTOMATION_ACTOR_MISSING",/^[1-9][0-9]*$/.test(process.env.GYM_X904_AUTOMATIC_REQUESTED_BY??"")],
+  ] as const;
+  const baselineText=process.env.GYM_X904_NEW_USER_BASELINE_AT??"";
+  const baselineAt=Date.parse(baselineText);
+  const baselineValid=/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(baselineText) &&
+    Number.isFinite(baselineAt) && baselineAt<=Date.now();
+  const newUserReasons:string[]=newUserGates.filter(([,on])=>!on).map(([code])=>code);
+  if(!baselineValid)newUserReasons.push("ENROLLMENT_BASELINE_INVALID_OR_FUTURE");
+  const newUserSuspendConfiguration=allowed?{
+    configured:newUserReasons.length===0,
+    reasons:newUserReasons,
+    verifiedDeviceReadback:false,
+    note:"Configuration only; device ACK and fresh Group 2 snapshot required for PASS",
+  }:null;
   if(nonmemberWorkerReadiness){
     // Catch the real recurring failure: physically collected, paid VIS has no
     // activation command after the normal 60s worker cadence plus margin.
@@ -747,7 +768,7 @@ router.get("/admin/gym-x904/user-command/capabilities",adminMiddleware,async(req
       nonmemberWorkerReadiness.readyForVis002Processing=false;
     }
   }
-  return res.json({allowed,nonmemberWorkerReadiness,enabled:allowed && process.env.GYM_X904_USER_WRITE_ENABLED==="true",
+  return res.json({allowed,nonmemberWorkerReadiness,newUserSuspendConfiguration,enabled:allowed && process.env.GYM_X904_USER_WRITE_ENABLED==="true",
     deviceSerial:"TDBD234200545",manualAccessEnabled:allowed && process.env.GYM_X904_MANUAL_ACCESS_ENABLED==="true" && process.env.GYM_X904_USER_WRITE_ENABLED==="true",manualAccessReason:process.env.GYM_X904_MANUAL_ACCESS_ENABLED==="true" ? null : "VMSC_GROUP_EXECUTOR_NOT_READY",manualAccessAllEnabled:allowed && process.env.GYM_X904_MANUAL_ACCESS_ALL_ENABLED==="true" && process.env.GYM_X904_MANUAL_ACCESS_ENABLED==="true" && process.env.GYM_X904_USER_WRITE_ENABLED==="true",durableBulkEnabled:allowed && process.env.GYM_X904_DURABLE_BULK_ENABLED==="true" && process.env.GYM_X904_USER_WRITE_ENABLED==="true" && process.env.GYM_X904_USER_DELETE_ENABLED==="true",operations:(allowed && process.env.GYM_X904_MANUAL_ACCESS_ENABLED==="true" && process.env.GYM_X904_USER_WRITE_ENABLED==="true" ? ["SUSPEND_USER","ACTIVATE_USER"] : []).concat(process.env.GYM_X904_NAME_EDIT_ALL_ENABLED==="true" ? (process.env.GYM_X904_USER_DELETE_ENABLED==="true" ? ["UPDATE_USER","DELETE_USER"] : ["UPDATE_USER"]) : process.env.GYM_X904_USER_WRITE_TEST_PIN ? ["UPDATE_USER","DELETE_USER"] : ["CREATE_USER","UPDATE_USER","DELETE_USER"]),testPin:process.env.GYM_X904_USER_WRITE_TEST_PIN||null});
 });
 
