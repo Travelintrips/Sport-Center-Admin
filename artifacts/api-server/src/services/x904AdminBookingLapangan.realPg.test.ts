@@ -265,6 +265,14 @@ test("ADMIN LAPANGAN HTTP: actual VIS handover rejects invalid requests and rele
   expect((await run("SELECT verification_state FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].verification_state).toBe("pending");
   await addSnapshot(new Date(),"78","VIS 001",2);
   if (hour>=6 && hour<23) {
+    // A newer Group 1 snapshot must invalidate the older (still fresh) Group 2.
+    // Testing only "some fresh Group 2" would incorrectly release the card.
+    await addSnapshot(new Date(),"78","VIS 001",1);
+    const noLongerSuspended=await request.post(url).set("Authorization",`Bearer ${token}`)
+      .send({identityChecked:true,physicalCardHandedOver:true});
+    expect(noLongerSuspended.status).toBe(409);
+    expect((await run("SELECT verification_state FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].verification_state).toBe("pending");
+    await addSnapshot(new Date(),"78","VIS 001",2);
     const approved=await request.post(url).set("Authorization",`Bearer ${token}`)
       .send({identityChecked:true,physicalCardHandedOver:true});
     expect(approved.status).toBe(200);

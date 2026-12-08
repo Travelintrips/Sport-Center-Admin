@@ -1969,15 +1969,20 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
       if (inventory.rows.length !== 1 ||
           !/^VIS00[1-6]$/.test(String(row.identity_label)) ||
           !Number.isSafeInteger(Number(row.device_uid))) return { reason: "identity_changed" };
-      const snapshot = await tx.execute(sql`SELECT 1 FROM sport_center.gym_x904_access_snapshots s
-        WHERE s.device_serial='TDBD234200545' AND s.observed_at>=now()-interval '5 minutes'
+      // Validate only the newest complete machine snapshot. Filtering by Group 2
+      // before ORDER BY could otherwise accept an older Group 2 observation even
+      // when a newer snapshot places the same card in Group 1.
+      const snapshot = await tx.execute(sql`SELECT 1 FROM (
+          SELECT observed_at,user_count,users FROM sport_center.gym_x904_access_snapshots
+          WHERE device_serial='TDBD234200545' ORDER BY snapshot_id DESC LIMIT 1
+        ) s
+        WHERE s.observed_at>=now()-interval '5 minutes' AND s.observed_at<=now()
           AND jsonb_typeof(s.users)='array' AND jsonb_array_length(s.users)=s.user_count
           AND (SELECT count(*) FROM jsonb_array_elements(s.users) u
             WHERE u->>'pin'=${String(row.user_pin)} AND u->>'group'='2'
               AND u->>'role'='0' AND u->>'enabled'='true'
               AND regexp_replace(upper(coalesce(u->>'name','')),'[[:space:]]+','','g') =
-                  regexp_replace(upper(${String(row.identity_label)}::text),'[[:space:]]+','','g'))=1
-        ORDER BY s.snapshot_id DESC LIMIT 1`);
+                  regexp_replace(upper(${String(row.identity_label)}::text),'[[:space:]]+','','g'))=1`);
       if (snapshot.rows.length !== 1) return { reason: "machine_not_ready" };
       const overlap = await tx.execute(sql`SELECT 1 FROM sport_center.x904_nonmember_daily_access
         WHERE device_serial='TDBD234200545' AND user_pin=${String(row.user_pin)}
