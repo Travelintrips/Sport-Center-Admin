@@ -84,6 +84,7 @@ import gymX904AttestedRouter from "./gymX904Attested";
 import qrisEmailDevRouter from "./qrisEmailDev";
 import qrisAdminDetectionRouter from "./qrisAdminDetection";
 import postedSettlementCorrectionOwnerOtpRouter from "./postedSettlementCorrectionOwnerOtp";
+import qrisMdrCorrection894DevRouter from "./qrisMdrCorrection894Dev";
 
 const router: IRouter = Router();
 
@@ -172,5 +173,6 @@ router.use(gymX904AttestedRouter);
 router.use(qrisEmailDevRouter);
 router.use(qrisAdminDetectionRouter);
 router.use(postedSettlementCorrectionOwnerOtpRouter);
+router.use(qrisMdrCorrection894DevRouter);
 
 export default router;
