@@ -273,6 +273,16 @@ test("ADMIN LAPANGAN HTTP: actual VIS handover rejects invalid requests and rele
     expect(noLongerSuspended.status).toBe(409);
     expect((await run("SELECT verification_state FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].verification_state).toBe("pending");
     await addSnapshot(new Date(),"78","VIS 001",2);
+    // A pending X904 command from a prior grant must block new physical handover.
+    await run(`INSERT INTO sport_center.x904_user_commands
+      (device_serial,command_type,user_pin,payload,requested_by,idempotency_key,state)
+      VALUES ('TDBD234200545','SUSPEND_USER','78','{"source":"CI_INFLIGHT"}'::jsonb,
+        301,'CI-ADMIN-9811-INFLIGHT','queued')`);
+    const blockedInFlight=await request.post(url).set("Authorization",`Bearer ${token}`)
+      .send({identityChecked:true,physicalCardHandedOver:true});
+    expect(blockedInFlight.status).toBe(409);
+    expect((await run("SELECT verification_state FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].verification_state).toBe("pending");
+    await run("UPDATE sport_center.x904_user_commands SET state='failed' WHERE idempotency_key='CI-ADMIN-9811-INFLIGHT'");
     const approved=await request.post(url).set("Authorization",`Bearer ${token}`)
       .send({identityChecked:true,physicalCardHandedOver:true});
     expect(approved.status).toBe(200);

@@ -1935,6 +1935,8 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
   try {
     const outcome = await db.transaction(async tx => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(90400661)`);
+      // Coordinate with the X904 paid-grant worker and card return path.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(904212)`);
       const found = await tx.execute(sql`SELECT a.access_id,a.identity_label,a.user_pin,a.device_uid,a.verified_name,
           a.payment_id,a.confirmed_at,a.expires_at,a.verification_state,a.access_state,a.activated_at,
           b.booking_date,b.source,b.status::text AS booking_status,
@@ -1988,6 +1990,12 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
         WHERE device_serial='TDBD234200545' AND user_pin=${String(row.user_pin)}
           AND access_id<>${Number(row.access_id)} AND access_state IN ('pending','active') LIMIT 1`);
       if (overlap.rows.length) return { reason: "identity_busy" };
+      // Do not hand out a card while a previous activation/suspension command
+      // for its physical PIN is still pending at the device executor.
+      const inFlight = await tx.execute(sql`SELECT 1 FROM sport_center.x904_user_commands
+        WHERE device_serial='TDBD234200545' AND user_pin=${String(row.user_pin)}
+          AND state IN ('queued','claimed') LIMIT 1`);
+      if (inFlight.rows.length) return { reason: "machine_command_in_flight" };
       // Claim the actual physical card in the same transaction as handover.
       // ADMINVIS-HANDOVER is an internal audit key, not a bank receipt.
       const existingCard = await tx.execute(sql`SELECT 1
