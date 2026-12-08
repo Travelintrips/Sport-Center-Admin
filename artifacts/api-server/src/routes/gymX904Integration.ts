@@ -176,7 +176,8 @@ router.get("/admin/gym-x904/nonmember-registry-review", adminMiddleware, async (
   try {
     const rows = await db.execute(sql`
       SELECT r.user_pin,r.device_uid,r.display_name,r.verification_state,
-        u.display_name AS machine_name,
+        u.display_name AS machine_name,u.device_uid AS machine_uid,
+        (u.device_uid IS NOT NULL AND u.device_uid<>r.device_uid) AS uid_reassigned,
         (r.verification_state='verified' AND u.device_uid=r.device_uid AND u.device_role=0 AND
          upper(regexp_replace(trim(u.display_name),'[[:space:]]+',' ','g'))<>
          upper(regexp_replace(trim(r.display_name),'[[:space:]]+',' ','g'))) AS name_drift,
@@ -184,9 +185,9 @@ router.get("/admin/gym-x904/nonmember-registry-review", adminMiddleware, async (
          WHERE m.device_serial=r.device_serial AND m.user_pin=r.user_pin) AS mapping_count,
         (SELECT count(*)::int FROM sport_center.gym_x904_lan_users u
          WHERE u.device_serial=r.device_serial AND u.user_pin<>r.user_pin
-           AND lower(trim(u.display_name))=lower(trim(r.display_name))) AS duplicate_name_count,
+           AND lower(trim(u.display_name))=lower(trim(CASE WHEN u.device_uid IS DISTINCT FROM r.device_uid THEN u.display_name ELSE r.display_name END))) AS duplicate_name_count,
         (SELECT count(*)::int FROM sport_center.sport_memberships m
-         WHERE lower(trim(m.name))=lower(trim(r.display_name))) AS membership_name_count,
+         WHERE lower(trim(m.name))=lower(trim(CASE WHEN u.device_uid IS DISTINCT FROM r.device_uid THEN u.display_name ELSE r.display_name END))) AS membership_name_count,
         (SELECT count(*)::int FROM sport_center.x904_nonmember_daily_access a
          WHERE a.device_serial=r.device_serial AND a.user_pin=r.user_pin
            AND a.access_state IN ('pending','active')) AS live_grants,
@@ -198,14 +199,110 @@ router.get("/admin/gym-x904/nonmember-registry-review", adminMiddleware, async (
         ON u.device_serial=r.device_serial AND u.user_pin=r.user_pin
       WHERE r.device_serial='TDBD234200545'
         AND (r.verification_state='review_required' OR
-          (r.verification_state='verified' AND u.device_uid=r.device_uid AND u.device_role=0 AND
-           upper(regexp_replace(trim(u.display_name),'[[:space:]]+',' ','g'))<>
-           upper(regexp_replace(trim(r.display_name),'[[:space:]]+',' ','g'))))
+          (r.verification_state='verified' AND u.device_role=0 AND
+           (u.device_uid<>r.device_uid OR
+            upper(regexp_replace(trim(u.display_name),'[[:space:]]+',' ','g'))<>
+            upper(regexp_replace(trim(r.display_name),'[[:space:]]+',' ','g')))))
         AND r.revoked_at IS NULL
       ORDER BY r.user_pin::integer LIMIT 150`);
     return res.json({candidates:rows.rows,source:"verified-device-registry",requiresOperatorConfirmation:true});
   } catch {
     return res.status(503).json({error:"REGISTRY_REVIEW_UNAVAILABLE"});
+  }
+});
+
+// Reused PIN: a previous person's verified registry MUST NOT be inherited.
+// Owner explicitly attests that a newly enrolled UID/name belongs to an
+// independently checked ordinary nonmember, already held in Group 2.
+// This is registry-only; all booking/payment/activation guards stay unchanged.
+router.post("/admin/gym-x904/nonmember-registry-review/reassign",adminMiddleware,async(req,res)=>{
+  res.setHeader("Cache-Control","no-store");
+  const actor=(req as any).user;
+  if(!actor||!["owner","super_admin"].includes(actor.role))
+    return res.status(403).json({error:"OWNER_OR_SUPER_ADMIN_REQUIRED"});
+  const {pin,oldUid,newUid,newName,confirmPin,confirmedNewPerson,confirmedNonmember}=req.body??{};
+  if(typeof pin!=="string"||!/^[0-9]{1,8}$/.test(pin)||confirmPin!==pin||
+     !Number.isSafeInteger(oldUid)||oldUid<=0||!Number.isSafeInteger(newUid)||
+     newUid<=0||oldUid===newUid||typeof newName!=="string"||
+     !/^[A-Za-z0-9 ._-]{2,24}$/.test(newName)||
+     confirmedNewPerson!==true||confirmedNonmember!==true)
+    return res.status(400).json({error:"EXPLICIT_REENROLLMENT_IDENTITY_CONFIRMATION_REQUIRED"});
+  if(["237","79","12","200","10","78","90","13","17","11","15"].includes(pin))
+    return res.status(409).json({error:"PROTECTED_PIN"});
+  try{
+    const outcome=await db.transaction(async tx=>{
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(904212)`);
+      const prior=await tx.execute(sql`SELECT device_uid,display_name,verification_state,verified_by,verified_at
+        FROM sport_center.x904_verified_nonmember_identities
+        WHERE device_serial='TDBD234200545' AND user_pin=${pin}
+          AND revoked_at IS NULL AND verification_state='verified' FOR UPDATE`);
+      if(prior.rows.length!==1||Number(prior.rows[0].device_uid)!==oldUid)
+        return "PREVIOUS_REGISTRY_CHANGED";
+      const previous=prior.rows[0] as any;
+      const inventory=await tx.execute(sql`SELECT device_uid,display_name,device_role
+        FROM sport_center.gym_x904_lan_users
+        WHERE device_serial='TDBD234200545' AND user_pin=${pin}`);
+      if(inventory.rows.length!==1||Number(inventory.rows[0].device_uid)!==newUid||
+         Number(inventory.rows[0].device_role)!==0||
+         String(inventory.rows[0].display_name).trim()!==newName)
+        return "NEW_DEVICE_IDENTITY_MISMATCH";
+      const snapshot=await tx.execute(sql`SELECT observed_at,user_count,users
+        FROM sport_center.gym_x904_access_snapshots
+        WHERE device_serial='TDBD234200545' ORDER BY snapshot_id DESC LIMIT 1`);
+      if(snapshot.rows.length!==1)return "SNAPSHOT_UNAVAILABLE";
+      const row=snapshot.rows[0] as any;
+      const observedAt=new Date(String(row.observed_at)).getTime();
+      if(!Number.isFinite(observedAt)||observedAt>Date.now()||
+         Date.now()-observedAt>300000||!Array.isArray(row.users)||
+         row.users.length!==Number(row.user_count))return "SNAPSHOT_STALE";
+      const match=row.users.filter((u:any)=>String(u.pin)===pin);
+      if(match.length!==1||String(match[0].name).trim()!==newName||
+         Number(match[0].role)!==0||Number(match[0].group)!==2||
+         match[0].enabled!==true)return "NEW_IDENTITY_NOT_SUSPENDED_IN_DEVICE";
+      const conflict=await tx.execute(sql`SELECT
+        (SELECT count(*)::int FROM sport_center.gym_x904_member_mapping m
+          WHERE m.device_serial='TDBD234200545' AND m.user_pin=${pin}) AS members,
+        (SELECT count(*)::int FROM sport_center.sport_memberships m
+          WHERE lower(trim(m.name))=lower(trim(${newName}))) AS same_name_members,
+        (SELECT count(*)::int FROM sport_center.gym_x904_lan_users u
+          WHERE u.device_serial='TDBD234200545' AND u.user_pin<>${pin}
+            AND lower(trim(u.display_name))=lower(trim(${newName}))) AS duplicate_names,
+        (SELECT count(*)::int FROM sport_center.x904_nonmember_daily_access a
+          WHERE a.device_serial='TDBD234200545' AND a.user_pin=${pin}
+            AND a.access_state IN ('pending','active','review_required')) AS grants,
+        (SELECT count(*)::int FROM sport_center.x904_user_commands c
+          WHERE c.device_serial='TDBD234200545' AND c.user_pin=${pin}
+            AND c.state IN ('queued','claimed')) AS commands`);
+      if(!conflict.rows.length||
+         ["members","same_name_members","duplicate_names","grants","commands"]
+         .some(k=>Number((conflict.rows[0] as any)[k])!==0))
+        return "REASSIGNMENT_CONFLICT";
+      // History is preserved in audit_logs; this UPDATE never copies old
+      // booking IDs, payment IDs, verified_at, or prior approval provenance.
+      const updated=await tx.execute(sql`UPDATE sport_center.x904_verified_nonmember_identities
+        SET device_uid=${newUid},display_name=${newName},
+          verified_by=${'owner-reenrollment:'+String(actor.userId)},
+          verified_at=now(),updated_at=now()
+        WHERE device_serial='TDBD234200545' AND user_pin=${pin}
+          AND device_uid=${oldUid} AND verification_state='verified'
+          AND revoked_at IS NULL RETURNING user_pin`);
+      if(updated.rows.length!==1)return "PREVIOUS_REGISTRY_CHANGED";
+      await tx.execute(sql`INSERT INTO sport_center.audit_logs
+        (user_id,user_name,user_role,action,entity,entity_id,"before","after")
+        VALUES (${Number(actor.userId)},'X904 Owner Reenrollment',${String(actor.role)},
+          'x904_registry_reenrollment_verified','x904_verified_nonmember_identities',
+          ${newUid},${JSON.stringify({pin,uid:oldUid,name:String(previous.display_name),
+            oldVerifiedBy:String(previous.verified_by??''),oldVerifiedAt:previous.verified_at})}::jsonb,
+          ${JSON.stringify({pin,uid:newUid,name:newName,ownerAttested:true,
+            hasBooking:false,hasPayment:false,machineCommandIssued:false,
+            requiredDeviceGroup:2})}::jsonb)`);
+      return "REASSIGNMENT_VERIFIED";
+    });
+    if(outcome!=="REASSIGNMENT_VERIFIED")return res.status(409).json({error:outcome});
+    return res.json({ok:true,pin,newUid,state:"verified",machineCommandIssued:false,
+      inheritedBooking:false,inheritedPayment:false});
+  }catch{
+    return res.status(503).json({error:"REGISTRY_REASSIGNMENT_UNAVAILABLE"});
   }
 });
 

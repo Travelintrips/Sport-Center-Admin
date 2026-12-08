@@ -8,6 +8,8 @@ interface Candidate {
   device_uid: number;
   verification_state: string;
   machine_name?: string | null;
+  machine_uid?: number | null;
+  uid_reassigned?: boolean;
   name_drift?: boolean;
   mapping_count: number;
   duplicate_name_count: number;
@@ -38,8 +40,18 @@ export default function X904NonmemberRegistryReview() {
     finally{setLoading(false);}
   }
   async function verify(row:Candidate) {
+    const reused=Boolean(row.uid_reassigned);
+    if(reused && (!Number.isSafeInteger(Number(row.machine_uid))||!row.machine_name)) {
+      setError("Identitas UID baru belum tersedia; verifikasi mesin diperlukan.");return;
+    }
     if (busyPin) return;
-    if (!window.confirm(row.name_drift
+    if (!window.confirm(reused
+      ? "PIN "+row.user_pin+" telah dipakai ulang oleh identitas yang berbeda.\n\nRegistry LAMA: "+
+        row.display_name+" / UID "+row.device_uid+"\nMesin BARU: "+row.machine_name+
+        " / UID "+row.machine_uid+"\n\nHanya setujui setelah memverifikasi "+
+        "bahwa pengguna BARU adalah nonmember biasa, berbeda dari pemilik lama. "+
+        "Booking dan pembayaran lama TIDAK diwariskan. PIN harus tetap Grup 2."
+      : row.name_drift
       ? "Nama registry X904 berbeda dari mesin. Pastikan secara independen PIN "+row.user_pin+" UID "+row.device_uid+" milik orang yang sama.\n\nRegistry: "+row.display_name+"\nMesin: "+row.machine_name+"\n\nSetelah disetujui nama registry diselaraskan, tanpa perintah membuka pintu."
       : "Konfirmasi secara independen bahwa PIN "+row.user_pin+
       " ("+row.display_name+", UID "+row.device_uid+
@@ -51,14 +63,22 @@ export default function X904NonmemberRegistryReview() {
     try {
       const token=getToken();
       if (!token)throw new Error("Sesi admin tidak tersedia.");
-      const response=await fetch(API+"/admin/gym-x904/nonmember-registry-review/verify",{
+      const response=await fetch(API+(reused
+        ? "/admin/gym-x904/nonmember-registry-review/reassign"
+        : "/admin/gym-x904/nonmember-registry-review/verify"),{
         method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},
-        body:JSON.stringify({pin:row.user_pin,uid:Number(row.device_uid),confirmPin:typed,confirmedNonmember:true,
-          ...(row.name_drift ? {confirmName:row.machine_name} : {})})
+        body:JSON.stringify(reused
+          ? {pin:row.user_pin,oldUid:Number(row.device_uid),newUid:Number(row.machine_uid),
+             newName:row.machine_name,confirmPin:typed,
+             confirmedNewPerson:true,confirmedNonmember:true}
+          : {pin:row.user_pin,uid:Number(row.device_uid),confirmPin:typed,confirmedNonmember:true,
+             ...(row.name_drift ? {confirmName:row.machine_name} : {})})
       });
       const result=await response.json();
       if(!response.ok)throw new Error(result.error??"Verifikasi tidak dapat dilakukan.");
-      setNotice(row.name_drift
+      setNotice(reused
+        ? "Identitas PIN "+row.user_pin+" telah diperbarui setelah konfirmasi Owner. Booking/pembayaran lama tidak diwariskan; PIN tetap Grup 2 sampai ada booking baru sah."
+        : row.name_drift
         ? "Nama registry PIN "+row.user_pin+" diselaraskan dengan snapshot X904. Tidak ada perintah pintu dibuat."
         : "PIN "+row.user_pin+" verified. Tidak ada perintah manual dibuat. Worker akan memeriksa hak akses dan snapshot.");
       await reload();
@@ -92,14 +112,14 @@ export default function X904NonmemberRegistryReview() {
             Number(row.membership_name_count)+Number(row.live_grants)+Number(row.pending_commands);
           const blocked=issues>0;
           return <tr key={row.user_pin} className="border-b">
-            <td className="p-2">{row.user_pin}</td><td className="p-2">{row.display_name}{row.name_drift && <span className="block text-amber-700">Nama mesin: {row.machine_name}</span>}</td>
+            <td className="p-2">{row.user_pin}</td><td className="p-2">{row.display_name}{(row.name_drift||row.uid_reassigned) && <span className="block text-amber-700">Mesin: {row.machine_name} / UID {row.machine_uid}</span>}</td>
             <td className="p-2">{row.device_uid}</td>
             <td className="p-2">{blocked?
               <span className="text-amber-700">Perlu rekonsiliasi{Number(row.duplicate_name_count)>0?" · nama ganda":""}{Number(row.mapping_count)>0?" · mapping member":""}{Number(row.membership_name_count)>0?" · nama member":""}{Number(row.live_grants)>0?" · akses aktif":""}{Number(row.pending_commands)>0?" · perintah berjalan":""}</span>:
-              <span className="text-muted-foreground">{row.name_drift ? "Nama berubah; verifikasi identitas sebelum sinkronisasi" : "Data cocok; status nonmember perlu konfirmasi"}</span>}</td>
+              <span className="text-muted-foreground">{row.uid_reassigned ? "PIN dipakai ulang: identitas baru wajib verifikasi Owner" : row.name_drift ? "Nama berubah; verifikasi identitas sebelum sinkronisasi" : "Data cocok; status nonmember perlu konfirmasi"}</span>}</td>
             <td className="p-2"><button type="button" disabled={blocked || Boolean(busyPin)}
               className="rounded border px-2 py-1 disabled:opacity-40" onClick={()=>void verify(row)}>
-              {busyPin===row.user_pin?"Memeriksa...":row.name_drift?"Selaraskan nama":"Verifikasi"}</button></td>
+              {busyPin===row.user_pin?"Memeriksa...":row.uid_reassigned?"Verifikasi UID baru":row.name_drift?"Selaraskan nama":"Verifikasi"}</button></td>
           </tr>;
         })}</tbody></table>
       </div>
