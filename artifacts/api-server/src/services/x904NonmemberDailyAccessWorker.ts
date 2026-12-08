@@ -594,7 +594,7 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       // A daily Gym booking may be marked completed when its displayed slot
       // ends; that does not revoke separately verified same-day paid access.
       // Cancelled/refunded/rejected bookings remain ineligible for activation.
-      const bookingEligible = ["confirmed", "completed"].includes(String(a.booking_status));
+      const bookingEligible = ["confirmed","completed"].includes(String(a.booking_status));
       // Field operator does not self-confirm payment; require one full,
       // independently confirmed payment. Public/Admin paths unchanged.
       const adminPaymentEligible = a.booking_source !== "admin" ||
