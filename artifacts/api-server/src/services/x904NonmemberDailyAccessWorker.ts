@@ -550,6 +550,10 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         a.identity_type === "card" && ["confirmed","completed"].includes(String(a.booking_status)) &&
         a.payment_status === "confirmed" && a.verification_state === "verified" &&
         a.access_state === "pending";
+      // Advance-paid court reservations must remain pending until their slot.
+      if (courtWindow && a.activated_at == null && a.access_state === "pending" &&
+          now.getTime() < courtWindow.from.getTime() && a.payment_status === "confirmed" &&
+          a.booking_status === "confirmed") return;
       if (a.activated_at == null && now.getTime() < scheduledStart &&
           !immediatePaidGymPin && !immediatePaidGymVis && !immediatePaidGymAdmin && !immediatePaidGymWebCard) return;
       // A pending booking belongs to its scheduled WIB date. If activation
@@ -597,7 +601,7 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       // it does not revoke an independently verified paid same-day grant.
       const bookingEligible = ["confirmed","completed"].includes(String(a.booking_status));
       const shouldBeActive = nonGymBooking
-        ? Boolean(courtWindow && bookingEligible && a.payment_status === "confirmed" &&
+        ? Boolean(courtWindow && a.booking_status === "confirmed" && a.payment_status === "confirmed" &&
             now.getTime() >= new Date(String(a.confirmed_at)).getTime() &&
             now.getTime() >= courtWindow.from.getTime() && now.getTime() < courtWindow.until.getTime() &&
             (activeStart === null || now.getTime() < courtWindow.until.getTime()))
