@@ -171,7 +171,10 @@ export async function processX904NewOrdinaryUserDefaultSuspend(
   }
   const currentUsers: SnapshotUser[] = latest.users;
   const firstUsers: SnapshotUser[] = history[0].users;
-  if (currentUsers.length < firstUsers.length) return;
+  // A net decrease is not proof that no new PIN was enrolled. Existing users
+  // can be deleted in the same window as a new registration. The per-snapshot
+  // completeness, uniqueness, stable-identity and payment/role guards below
+  // remain mandatory; do not silently ignore all new candidates on net loss.
   const baselinePins = new Set(firstUsers.map(u => String(u.pin ?? "")));
   const newCandidates = currentUsers.filter(u => isNewOrdinaryX904Candidate(u, baselinePins));
   if (!newCandidates.length) return;

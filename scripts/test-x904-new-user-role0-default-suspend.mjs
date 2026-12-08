@@ -34,7 +34,8 @@ test("only newly appearing role 0 in Group 1 is considered", () => {
   assert.match(worker, /Number\(user\.group\) === 1/);
   assert.match(worker, /user\.enabled === true/);
   assert.match(worker, /user_count/);
-  assert.match(worker, /currentUsers\.length < firstUsers\.length/);
+  assert.doesNotMatch(worker, /if \(currentUsers\.length < firstUsers\.length\) return/);
+  assert.match(worker, /A net decrease is not proof that no new PIN was enrolled/);
   assert.match(policy, /deviceRole === 14 \|\| deviceRole === 4/);
 });
 test("no broad or duplicate commands; identity ownership and grants are protected", () => {
