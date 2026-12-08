@@ -11,6 +11,21 @@ describe("new ordinary X904 device user stays suspended until verified paid enti
     expect(isNewOrdinaryX904Candidate({ ...user, pin: "200" }, oldPins)).toBe(false);
     expect(isNewOrdinaryX904Candidate({ ...user, name: "" }, oldPins)).toBe(false);
   });
+  test("new ordinary PIN remains eligible when unrelated users are deleted and total census falls", () => {
+    const before = [
+      {pin:"501",name:"OLDER A",role:0,group:2,enabled:true},
+      {pin:"502",name:"OLDER B",role:0,group:2,enabled:true},
+      {pin:"503",name:"OLDER C",role:0,group:2,enabled:true},
+    ];
+    const after = [
+      {pin:"501",name:"OLDER A",role:0,group:2,enabled:true},
+      {pin:"610",name:"NEW USER",role:0,group:1,enabled:true},
+    ];
+    expect(after.length).toBeLessThan(before.length);
+    const oldPins = new Set(before.map(x=>x.pin));
+    expect(after.filter(x=>isNewOrdinaryX904Candidate(x,oldPins)).map(x=>x.pin))
+      .toEqual(["610"]);
+  });
   test.each([4, 14, 1, 2, 3])("role %s is excluded", role => {
     expect(isNewOrdinaryX904Candidate({ ...user, role }, oldPins)).toBe(false);
   });
