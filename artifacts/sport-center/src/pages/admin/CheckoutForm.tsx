@@ -10,6 +10,8 @@ import { useListFacilities, useListCustomers } from "@workspace/api-client-react
 import { useToast } from "@/hooks/use-toast";
 import { useLocation } from "wouter";
 import { Card, CardContent, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
+import { BookingFormSection } from "@/components/admin/BookingFormSection";
+import "./CheckoutForm.css";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -1509,26 +1511,26 @@ export default function AdminCheckoutForm() {
   }
 
   return (
-    <div className="max-w-7xl mx-auto py-6 px-4 lg:px-6">
-      <div className="mb-8">
+    <div className="admin-booking-page mx-auto min-w-0 max-w-7xl px-3 py-4 sm:px-4 sm:py-6 lg:px-6">
+      <div className="mb-5 sm:mb-8">
         <div className="flex items-start gap-3">
           <Button
             type="button"
             variant="ghost"
             size="icon"
-            className="mt-0.5 shrink-0"
+            className="mt-0.5 h-11 w-11 shrink-0"
             onClick={() => setLocation("/admin/bookings")}
             aria-label="Kembali ke halaman Pemesanan"
             title="Kembali ke Pemesanan"
           >
             <ArrowLeft className="w-5 h-5" />
           </Button>
-          <div>
-            <h1 className="text-3xl font-black tracking-tight flex items-center gap-3">
-              <ShoppingCart className="text-primary w-8 h-8" />
+          <div className="min-w-0">
+            <h1 className="flex items-center gap-2 text-2xl font-black leading-tight tracking-tight sm:gap-3 sm:text-3xl">
+              <ShoppingCart className="h-6 w-6 shrink-0 text-primary sm:h-8 sm:w-8" />
               Buat Booking (Admin)
             </h1>
-            <p className="text-muted-foreground mt-1">Booking melalui validasi jadwal, harga, pajak dan status pembayaran pada layanan utama.</p>
+            <p className="mt-2 text-sm leading-5 text-muted-foreground sm:text-base">Lengkapi data pemesan, pilih jadwal, lalu periksa pembayaran dan ringkasan booking.</p>
           </div>
         </div>
       </div>
@@ -1583,18 +1585,15 @@ export default function AdminCheckoutForm() {
           </CardContent>
         </Card>
       ) : (
-      <form onSubmit={handleSubmit} className={isMembership ? "" : "grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.8fr)_minmax(310px,1fr)] xl:items-start"}>
-        <Card className="min-w-0 shadow-sm">
-          <CardHeader>
-            <CardTitle>{bookingKind === "membership_combined" ? "Booking Membership Gym — Pembayaran Gabungan" : isMembership && memberAction === "new" ? "Pendaftaran Member Gym Baru" : "Buat Booking Baru"}</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-5">
+      <form onSubmit={handleSubmit} className={isMembership ? "space-y-4" : "grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.8fr)_minmax(310px,1fr)] xl:items-start xl:gap-5"}>
+        <div className="min-w-0 space-y-4">
+          <BookingFormSection id="booking-customer" step={1} title="Data pemesan" description="Pilih jenis pemesanan dan lengkapi identitas pemesan.">
 
             <div className="space-y-2">
-              <Label>Jenis pemesanan</Label>
+              <Label htmlFor="booking-kind">Jenis pemesanan</Label>
               <Select value={bookingKind} onValueChange={(value) => { setBookingKind(value); if(value === "membership_combined") setCombinedOpen(true); setMultiPatterns([]); setRepeatEnabled(false); setSuppressCustomerWhatsApp(false); }}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
+                <SelectTrigger id="booking-kind"><SelectValue /></SelectTrigger>
+                <SelectContent className="admin-booking-select">
                   <SelectItem value="personal">Personal / Umum</SelectItem>
                   <SelectItem value="corporate">Perusahaan / Corporate</SelectItem>
                   <SelectItem value="membership">Membership Gym</SelectItem>
@@ -1605,7 +1604,7 @@ export default function AdminCheckoutForm() {
               </Select>
               {bookingKind === "event" && <Select value={eventPayer} onValueChange={setEventPayer}>
                 <SelectTrigger><SelectValue placeholder="Pihak pembayar" /></SelectTrigger>
-                <SelectContent>
+                <SelectContent className="admin-booking-select">
                   <SelectItem value="personal">Dibayar personal</SelectItem>
                   <SelectItem value="corporate">Dibayar perusahaan</SelectItem>
                 </SelectContent>
@@ -1664,7 +1663,7 @@ export default function AdminCheckoutForm() {
                   side="bottom"
                   sideOffset={4}
                   avoidCollisions={false}
-                  className="w-[var(--radix-popover-trigger-width)] max-w-[calc(100vw-24px)] overflow-hidden p-0"
+                  className="admin-booking-picker w-[var(--radix-popover-trigger-width)] max-w-[calc(100vw-24px)] overflow-hidden p-0"
                 >
                   <Command shouldFilter={false}>
                     <CommandInput
@@ -1693,7 +1692,7 @@ export default function AdminCheckoutForm() {
                           setCustomerSearch("");
                         }} className="min-w-0 gap-2 py-2">
                           <Check className={`h-4 w-4 shrink-0 ${selectedCustomerId === String(c.id) ? "opacity-100" : "opacity-0"}`} />
-                          <span className="min-w-0 truncate">{c.name}{c.phone ? ` (${c.phone})` : ""}</span>
+                          <span className="min-w-0 whitespace-normal break-words">{c.name}{c.phone ? ` (${c.phone})` : ""}</span>
                         </CommandItem>
                       ))}
                       {filteredCustomers.length === 0 && (
@@ -1752,6 +1751,18 @@ export default function AdminCheckoutForm() {
                 </div>
               )}
             </div>}
+            </>}
+            </>}
+          </BookingFormSection>
+
+          {bookingKind !== "membership_combined" && <>
+          <BookingFormSection
+            id="booking-schedule"
+            step={2}
+            title={isMembership ? "Detail membership" : "Fasilitas & jadwal"}
+            description={isMembership ? "Lengkapi detail dan catatan membership." : "Pilih fasilitas, tanggal, dan waktu yang tersedia."}
+          >
+            {!hideRegularBookingFields && <>
             {/* Facility */}
             {!isMembership && <div className="space-y-2">
               <Label htmlFor="facility">Fasilitas <span className="text-destructive">*</span></Label>
@@ -1759,7 +1770,7 @@ export default function AdminCheckoutForm() {
                 <SelectTrigger id="facility">
                   <SelectValue placeholder="Pilih fasilitas..." />
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent className="admin-booking-select">
                   {activeFacilities.map((f: any) => (
                     <SelectItem key={f.id} value={String(f.id)}>
                       {f.name} — Rp {Number(f.pricePerHour).toLocaleString("id-ID")}{/gym|fitness/i.test(String(f.name ?? "") + " " + String(f.category ?? "")) || f.bookingMode === "walk_in" ? "/kunjungan" : "/jam"}
@@ -1776,7 +1787,7 @@ export default function AdminCheckoutForm() {
                   <SelectTrigger id="admin-multiguna-activity">
                     <SelectValue placeholder="Pilih olahraga untuk Lapangan Multiguna" />
                   </SelectTrigger>
-                  <SelectContent>
+                  <SelectContent className="admin-booking-select">
                     {multigunaActivities.map(activity => (
                       <SelectItem key={activity.value} value={activity.value}>{activity.label}</SelectItem>
                     ))}
@@ -1792,11 +1803,11 @@ export default function AdminCheckoutForm() {
                 : "Identitas akses X904 (nonmember) *"}</Label>
               <Select value={x904IdentityType} onValueChange={(value) => { setX904IdentityType(value as "pin" | "card"); setX904IdentityValue(""); setX904VisitorName(""); }}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent><SelectItem value="card">Kartu pengunjung</SelectItem><SelectItem value="pin">PIN mesin X904</SelectItem></SelectContent>
+                <SelectContent className="admin-booking-select"><SelectItem value="card">Kartu pengunjung</SelectItem><SelectItem value="pin">PIN mesin X904</SelectItem></SelectContent>
               </Select>
               {x904IdentityType === "card" ? <Select value={x904IdentityValue} onValueChange={setX904IdentityValue}>
                 <SelectTrigger><SelectValue placeholder="Pilih kartu VIS001–VIS006" /></SelectTrigger>
-                <SelectContent>{Array.from({length: 6}, (_, i) => `VIS${String(i + 1).padStart(3, "0")}`).map((card) => <SelectItem key={card} value={card}>{card}</SelectItem>)}</SelectContent>
+                <SelectContent className="admin-booking-select">{Array.from({length: 6}, (_, i) => `VIS${String(i + 1).padStart(3, "0")}`).map((card) => <SelectItem key={card} value={card}>{card}</SelectItem>)}</SelectContent>
               </Select> : <div className="space-y-2">
                 <Label htmlFor="admin-x904-name-search" className="text-xs">Cari nama atau PIN pada mesin</Label>
                 <Input id="admin-x904-name-search" aria-label="Cari nama atau PIN pada mesin" autoComplete="off"
@@ -1837,7 +1848,7 @@ export default function AdminCheckoutForm() {
                 <p className="text-xs text-muted-foreground">Akses baru aktif setelah pembayaran dikonfirmasi dan mesin memberikan ACK.</p>
               )}
             </div>}
-            {!isMembership && <div className="border-t pt-5"><h3 className="flex items-center gap-2 font-semibold"><CalendarDays size={18} className="text-orange-600" /> Jadwal Booking</h3><p className="mt-1 text-xs text-muted-foreground">Pilih tanggal, durasi, dan jam tersedia. Untuk sesi tambahan, aktifkan Booking Berulang.</p></div>}
+            {!isMembership && <p className="text-sm text-muted-foreground">Untuk sesi tambahan, aktifkan Booking Berulang setelah memilih jam mulai.</p>}
             {/* Booking date and duration: Gym is per visit, not hourly. */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-2">
@@ -1849,7 +1860,7 @@ export default function AdminCheckoutForm() {
                 <Label htmlFor="duration">Durasi (jam) *</Label>
                 <Select value={duration} onValueChange={(v) => { setDuration(v); setStartTime(""); }}>
                   <SelectTrigger id="duration"><SelectValue /></SelectTrigger>
-                  <SelectContent>{Array.from({length: 12}, (_, i) => i + 1).map((n) =>
+                  <SelectContent className="admin-booking-select">{Array.from({length: 12}, (_, i) => i + 1).map((n) =>
                     <SelectItem key={n} value={String(n)}>{n} jam</SelectItem>)}</SelectContent>
                 </Select>
               </div>}
@@ -1876,9 +1887,10 @@ export default function AdminCheckoutForm() {
                   { label: "Sore & Malam", rows: slotOptions.filter((x) => Number(x.time.slice(0,2)) >= 17) },
                 ].filter((section) => section.rows.length > 0).map((section) => <div key={section.label}>
                   <p className="text-xs font-medium text-muted-foreground mb-2">{section.label}</p>
-                  <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
+                  <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
                     {section.rows.map((slot) => <Button key={slot.time} type="button" size="sm"
                       disabled={!slot.available} title={slot.reason ?? (slot.available ? "Tersedia" : "Tidak tersedia")}
+                      aria-pressed={startTime.slice(11,16) === slot.time.slice(0,5)}
                       className={startTime.slice(11,16) === slot.time.slice(0,5) ? "bg-orange-500 hover:bg-orange-600 text-white" : ""}
                       variant={startTime.slice(11,16) === slot.time.slice(0,5) ? "default" : "outline"}
                       onClick={() => setStartTime(selectedDate + "T" + slot.time.slice(0,5))}>
@@ -1906,7 +1918,7 @@ export default function AdminCheckoutForm() {
                         <Label>Tipe Pengulangan</Label>
                         <Select value={repeatType} onValueChange={(value: "weekly" | "monthly") => setRepeatType(value)}>
                           <SelectTrigger><SelectValue /></SelectTrigger>
-                          <SelectContent>
+                          <SelectContent className="admin-booking-select">
                             <SelectItem value="weekly">Mingguan (setiap hari yang sama)</SelectItem>
                             <SelectItem value="monthly">Bulanan (tanggal yang sama)</SelectItem>
                           </SelectContent>
@@ -2054,9 +2066,11 @@ export default function AdminCheckoutForm() {
               />
             </div>
 
+          </BookingFormSection>
+
             {!isMembership && (
-              <div className="rounded-lg border p-4 space-y-3">
-                <p className="font-semibold">Status pembayaran</p>
+              <BookingFormSection id="booking-payment" step={3} title="Pembayaran" description="Pilih status pembayaran dan lengkapi bukti jika sudah dibayar.">
+                <p className="text-sm font-medium">Status pembayaran</p>
                 <div className="grid grid-cols-2 gap-2">
                   <Button type="button" disabled={isCompanyPayer} variant={paymentChoice === "paid" ? "default" : "outline"} aria-pressed={paymentChoice === "paid"} onClick={() => setPaymentChoice("paid")}>Sudah Bayar</Button>
                   <Button type="button" variant={paymentChoice === "unpaid" ? "default" : "outline"} aria-pressed={paymentChoice === "unpaid"} onClick={() => setPaymentChoice("unpaid")}>Belum Bayar</Button>
@@ -2068,7 +2082,7 @@ export default function AdminCheckoutForm() {
                       <Label>Metode Pembayaran *</Label>
                       <Select value={paidMethod} onValueChange={setPaidMethod}>
                         <SelectTrigger><SelectValue /></SelectTrigger>
-                        <SelectContent>
+                        <SelectContent className="admin-booking-select">
                           <SelectItem value="Transfer Bank">Transfer Bank</SelectItem>
                           <SelectItem value="QRIS">QRIS Mandiri Direct</SelectItem>
                         </SelectContent>
@@ -2096,15 +2110,14 @@ export default function AdminCheckoutForm() {
                 ) : (
                   <p className="text-sm text-muted-foreground">Pilih Sudah Bayar atau Belum Bayar untuk melanjutkan.</p>
                 )}
-              </div>
+              </BookingFormSection>
             )}
 
-            {isMembership && <div className="rounded-lg border p-4 space-y-3">
-              <p className="font-semibold">Pengelolaan Member Gym</p>
+            {isMembership && <BookingFormSection id="booking-membership" step={3} title="Pengelolaan Member Gym">
               <Label>Tindakan Membership</Label>
               <Select value={memberAction} onValueChange={(v) => {setMemberAction(v);setNewX904CommandId("");setNewX904ReservedPin("");setNewX904Notice("");setMemberId("");setRenewalStartOverride("");setMembershipResult("");setMembershipPaymentTarget(null);setMembershipPaymentDone(false);setMembershipPaymentFile(null);}}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
+                <SelectContent className="admin-booking-select">
                   <SelectItem value="new">Daftar Member Baru</SelectItem>
                   <SelectItem value="renew">Perpanjang Membership</SelectItem>
                   <SelectItem value="checkin">Catat Kunjungan Member Aktif (Rp0)</SelectItem>
@@ -2211,7 +2224,7 @@ export default function AdminCheckoutForm() {
                 <Label>Paket membership</Label>
                 <Select value={memberMonths} onValueChange={setMemberMonths}>
                   <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>{[1,2,3,6,12].map(n => <SelectItem key={n} value={String(n)}>{n} bulan</SelectItem>)}</SelectContent>
+                  <SelectContent className="admin-booking-select">{[1,2,3,6,12].map(n => <SelectItem key={n} value={String(n)}>{n} bulan</SelectItem>)}</SelectContent>
                 </Select>
                 <p className="text-sm">Total membership: <strong>{formatRupiah(Number(memberMonths) * 300000)}</strong>.</p>
                 {getCurrentRole() !== "staff" && !membershipPaymentDone && <div className="space-y-3 rounded-lg border bg-muted/20 p-3">
@@ -2219,7 +2232,7 @@ export default function AdminCheckoutForm() {
                   <Label>Metode pembayaran *</Label>
                   <Select value={membershipPaymentMethod} onValueChange={setMembershipPaymentMethod}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
+                    <SelectContent className="admin-booking-select">
                       <SelectItem value="qris">QRIS Mandiri</SelectItem>
                       <SelectItem value="transfer">Transfer Bank</SelectItem>
                     </SelectContent>
@@ -2237,7 +2250,7 @@ export default function AdminCheckoutForm() {
                 <Label>Cari Member Gym</Label>
                 <Select value={memberId} onValueChange={(id)=>{setMemberId(id);setRenewalStartOverride("");}}>
                   <SelectTrigger><SelectValue placeholder="Pilih member berdasarkan nama / telepon" /></SelectTrigger>
-                  <SelectContent position="popper" side="bottom" sideOffset={4} className="max-h-[min(360px,60vh)] overflow-y-auto">
+                  <SelectContent position="popper" side="bottom" sideOffset={4} className="admin-booking-select max-h-[min(360px,60vh)] overflow-y-auto">
                     <div className="sticky top-0 z-20 bg-popover px-2 py-2" onKeyDown={e => e.stopPropagation()}>
                       <Input aria-label="Cari nama atau nomor telepon member Gym" placeholder="Cari nama / telepon member..." value={memberSearch} onChange={e => setMemberSearch(e.target.value)} onKeyDown={e => e.stopPropagation()} />
                     </div>
@@ -2300,7 +2313,7 @@ export default function AdminCheckoutForm() {
                   <Label>Perpanjangan</Label>
                   <Select value={memberMonths} onValueChange={setMemberMonths}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>{[1,2,3,6,12].map(n => <SelectItem key={n} value={String(n)}>{n} bulan</SelectItem>)}</SelectContent>
+                    <SelectContent className="admin-booking-select">{[1,2,3,6,12].map(n => <SelectItem key={n} value={String(n)}>{n} bulan</SelectItem>)}</SelectContent>
                   </Select>
                 </>}
                 {memberAction === "checkin" && <p className="text-sm">Kunjungan member aktif tidak memerlukan durasi dan tidak menimbulkan tagihan baru.</p>}
@@ -2353,7 +2366,7 @@ export default function AdminCheckoutForm() {
                       <Label>Metode pembayaran</Label>
                       <Select value={membershipPaymentMethod} onValueChange={setMembershipPaymentMethod}>
                         <SelectTrigger><SelectValue /></SelectTrigger>
-                        <SelectContent>
+                        <SelectContent className="admin-booking-select">
                           <SelectItem value="qris">QRIS</SelectItem>
                           <SelectItem value="transfer">Transfer Bank</SelectItem>
                         </SelectContent>
@@ -2413,57 +2426,14 @@ export default function AdminCheckoutForm() {
                 {isSubmitting ? "Memproses..." : memberAction === "new" && getCurrentRole() !== "staff" ? "Daftarkan Member & Konfirmasi Pembayaran" : memberAction === "new" ? "Lanjutkan Pendaftaran" : memberAction === "renew" ? "Lanjutkan Perpanjangan" : "Catat Kunjungan (Rp0)"}
               </Button>}
               {(!membershipPaymentTarget || membershipPaymentDone) && <Button type="button" variant="outline" className="w-full" onClick={() => setLocation("/admin/memberships")}>Lihat Riwayat Membership & Pembayaran</Button>}
-            </div>}
+            </BookingFormSection>}
             </>}
-          </CardContent>
 
-          {bookingKind !== "membership_combined" && <CardFooter className="border-t pt-5">
-            {!isMembership && <div className="w-full space-y-2">
-              {isCompanyPayer && multiPatterns.length === 0 && corporateSubmitBlockers.length > 0 && (
-                <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-                  <p className="font-semibold">Periksa persyaratan Booking Perusahaan:</p>
-                  <ul className="ml-4 list-disc space-y-1">
-                    {corporateSubmitBlockers.map((reason) => <li key={reason}>{reason}</li>)}
-                  </ul>
-                </div>
-              )}
-              {isGymNonmember && !canSubmitBooking && !isSubmitting && (
-                <div role="status" className="rounded-lg border px-3 py-2 text-sm">
-                  <p className="font-semibold">Lengkapi untuk melanjutkan booking Gym:</p>
-                  <ul className="ml-4 list-disc space-y-1">
-                    {(!selectedCustomerId || !customerFormValid) && <li>Isi nama pemesan dan nomor WhatsApp yang valid.</li>}
-                    {!selectedDate && <li>Pilih tanggal booking.</li>}
-                    {(!x904VerifiedName || x904VerificationError || x904Verifying) && <li>Verifikasi PIN mesin atau pilih nama dari daftar X904.</li>}
-                    {!paymentChoice && <li>Pilih status pembayaran (Sudah Bayar / Belum Bayar).</li>}
-                    {paymentChoice === "paid" && !formPaymentValid && <li>Lengkapi bukti, metode, dan tanggal pembayaran.</li>}
-                  </ul>
-                </div>
-              )}
-              {multiPatterns.length > 0 && multiScheduleBlockers.length > 0 && (
-                <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-                  <p className="font-semibold">Periksa sebelum membuat booking:</p>
-                  <ul className="ml-4 list-disc space-y-1">
-                    {multiScheduleBlockers.map((message) => <li key={message}>{message}</li>)}
-                  </ul>
-                </div>
-              )}
-              <Button type="submit" className="w-full h-11 text-base font-bold"
-                disabled={!canSubmitBooking}>
-              {isSubmitting
-                ? <><Loader2 size={16} className="mr-2 animate-spin" /> Memproses...</>
-                : isMembership ? "Buka Modul Membership" : isCompanyPayer ? "Buat Booking Perusahaan" : "Buat Booking"
-              }
-              </Button>
-            </div>}
-          </CardFooter>}
-        </Card>
+
+        </div>
         {!isMembership && bookingKind !== "membership_combined" && (
-          <aside className="min-w-0 xl:sticky xl:top-6" aria-label="Ringkasan booking">
-            <Card className="shadow-sm">
-              <CardHeader className="pb-3">
-                <CardTitle className="flex items-center gap-2 text-lg"><ShoppingCart className="h-5 w-5 text-orange-600" /> Ringkasan Booking</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-4">
+          <aside className="booking-summary min-w-0 xl:sticky xl:top-6 xl:col-start-2 xl:row-start-1 xl:row-span-2" aria-label="Ringkasan booking">
+            <BookingFormSection id="booking-summary" step={4} title="Ringkasan booking" description="Periksa rincian sebelum membuat booking.">
                 <div className="grid grid-cols-2 gap-2 text-center">
                   <div className="rounded-lg bg-muted/40 px-2 py-3"><p className="text-lg font-bold">{multiPatterns.length > 0 ? multiPatterns.reduce((n,p) => n + p.dates.length, 0) : repeatEnabled ? (repeatPreviewCurrent ? repeatCount : "—") : (selectedDate && (isWalkIn || slotValid) ? 1 : "—")}</p><p className="text-xs text-muted-foreground">Jumlah sesi</p></div>
                   <div className="rounded-lg bg-muted/40 px-2 py-3"><p className="text-lg font-bold">{multiPatterns.length > 0 ? multiPatterns.reduce((n,p) => n + p.dates.length * p.durationHours, 0) : repeatEnabled ? (repeatPreviewCurrent ? repeatCount * Number(duration) : "—") : (selectedDate && (isWalkIn || slotValid) ? (isWalkIn ? "—" : duration) : "—")}</p><p className="text-xs text-muted-foreground">Total jam</p></div>
@@ -2540,7 +2510,7 @@ export default function AdminCheckoutForm() {
                       <div className="flex justify-between gap-3 text-green-700"><span>{apDiscountLabel}</span><span>− {formatRupiah(estimatedApDiscount)}</span></div>
                     )}
                     {!isActiveApMember && bookingKind === "event" && <div className="flex justify-between gap-3"><span>Estimasi diskon event (21,4%)</span><span>− {formatRupiah(estimatedEventDiscount)}</span></div>}
-                    <div className="flex justify-between gap-3"><span>{isCompanyPayer ? "Harga sebelum perincian pajak" : "Total Pembayaran"}</span><strong>{formatRupiah(estimatedBeforeTax)}</strong></div>
+                    <div className="flex justify-between gap-3 border-t pt-3 text-base font-semibold"><span>{isCompanyPayer ? "Harga sebelum perincian pajak" : "Total Pembayaran"}</span><strong className="text-orange-700 dark:text-orange-300">{formatRupiah(estimatedBeforeTax)}</strong></div>
                     {isCompanyPayer ? <>
                       <p className="text-muted-foreground">DPP, PPN, dan PPh mengikuti konfigurasi perusahaan serta kalkulasi backend; jumlah ini bukan angka invoice final.</p>
                       <p className="text-muted-foreground">Status setelah dibuat: menunggu approval perusahaan atau belum ditagihkan, sesuai akun.</p>
@@ -2550,10 +2520,48 @@ export default function AdminCheckoutForm() {
               </div>
             )}
                 <p className="text-xs text-muted-foreground">{isCompanyPayer ? "Pembayaran perusahaan mengikuti approval dan invoice. Tidak ada pembayaran langsung." : "Pilih status pembayaran dan unggah bukti pada form. Harga serta ketersediaan diperiksa ulang oleh server."}</p>
-              </CardContent>
-            </Card>
+            </BookingFormSection>
           </aside>
         )}
+          {!isMembership && bookingKind !== "membership_combined" && <div className="booking-actions min-w-0 rounded-2xl border bg-card p-4 shadow-sm sm:p-6 xl:col-start-1">
+            {!isMembership && <div className="w-full space-y-2">
+              {isCompanyPayer && multiPatterns.length === 0 && corporateSubmitBlockers.length > 0 && (
+                <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                  <p className="font-semibold">Periksa persyaratan Booking Perusahaan:</p>
+                  <ul className="ml-4 list-disc space-y-1">
+                    {corporateSubmitBlockers.map((reason) => <li key={reason}>{reason}</li>)}
+                  </ul>
+                </div>
+              )}
+              {isGymNonmember && !canSubmitBooking && !isSubmitting && (
+                <div role="status" className="rounded-lg border px-3 py-2 text-sm">
+                  <p className="font-semibold">Lengkapi untuk melanjutkan booking Gym:</p>
+                  <ul className="ml-4 list-disc space-y-1">
+                    {(!selectedCustomerId || !customerFormValid) && <li>Isi nama pemesan dan nomor WhatsApp yang valid.</li>}
+                    {!selectedDate && <li>Pilih tanggal booking.</li>}
+                    {(!x904VerifiedName || x904VerificationError || x904Verifying) && <li>Verifikasi PIN mesin atau pilih nama dari daftar X904.</li>}
+                    {!paymentChoice && <li>Pilih status pembayaran (Sudah Bayar / Belum Bayar).</li>}
+                    {paymentChoice === "paid" && !formPaymentValid && <li>Lengkapi bukti, metode, dan tanggal pembayaran.</li>}
+                  </ul>
+                </div>
+              )}
+              {multiPatterns.length > 0 && multiScheduleBlockers.length > 0 && (
+                <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                  <p className="font-semibold">Periksa sebelum membuat booking:</p>
+                  <ul className="ml-4 list-disc space-y-1">
+                    {multiScheduleBlockers.map((message) => <li key={message}>{message}</li>)}
+                  </ul>
+                </div>
+              )}
+              <Button type="submit" className="w-full h-11 text-base font-bold"
+                disabled={!canSubmitBooking}>
+              {isSubmitting
+                ? <><Loader2 size={16} className="mr-2 animate-spin" /> Memproses...</>
+                : isMembership ? "Buka Modul Membership" : isCompanyPayer ? "Buat Booking Perusahaan" : "Buat Booking"
+              }
+              </Button>
+            </div>}
+          </div>}
       </form>
       )}
 
@@ -2620,7 +2628,7 @@ export default function AdminCheckoutForm() {
                 <div className="space-y-1"><Label>Metode</Label>
                   <Select value={combinedMethod} onValueChange={setCombinedMethod}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent><SelectItem value="qris">QRIS Mandiri</SelectItem><SelectItem value="transfer">Transfer Bank</SelectItem></SelectContent>
+                    <SelectContent className="admin-booking-select"><SelectItem value="qris">QRIS Mandiri</SelectItem><SelectItem value="transfer">Transfer Bank</SelectItem></SelectContent>
                   </Select></div>
               </div>
               <div className="space-y-3">
@@ -2632,7 +2640,7 @@ export default function AdminCheckoutForm() {
                         placeholder="PIN mesin" required /></div>
                     <div className="space-y-1"><Label>Jenis</Label>
                       <Select value={row.kind} onValueChange={value=>setCombinedRows(current=>current.map((x,i)=>i===index?{...x,kind:value as "new"|"renew",membershipId:""}:x))}>
-                        <SelectTrigger><SelectValue /></SelectTrigger><SelectContent>
+                        <SelectTrigger><SelectValue /></SelectTrigger><SelectContent className="admin-booking-select">
                           <SelectItem value="new">Member baru</SelectItem><SelectItem value="renew">Perpanjangan</SelectItem>
                         </SelectContent></Select></div>
                     <div className="space-y-1"><Label>{row.kind==="renew"?"Membership ID":"Alokasi"}</Label>
