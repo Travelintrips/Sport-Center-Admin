@@ -513,7 +513,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:17-alpine
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: pipeline_ci_only
@@ -542,6 +542,7 @@ jobs:
           SESSION_SECRET: isolated-pin-pipeline-ci-not-production
           SUPABASE_DATABASE_URL_DEV: postgresql://sport_center_app:pipeline_local_only@127.0.0.1:55444/pin700_pipeline_isolated
           GYM_PIN_PIPELINE_PG_URL: postgresql://postgres:pipeline_ci_only@127.0.0.1:55444/pin700_pipeline_isolated
+          GYM_PIN_PIPELINE_DOCKER_SERVICE: 'true'
         run: >-
           pnpm --filter @workspace/api-server exec node --experimental-vm-modules
           ./node_modules/jest/bin/jest.js --runInBand

@@ -4092,6 +4092,12 @@ export async function handleBookingCancellation(
   const cancelledAt = new Date();
   const today = todayWIB();
   const cancellation = await db.transaction(async (tx) => {
+    // VIS allocation takes these identity locks before locking its booking.
+    // Match that order, including groups that may contain a Gym sibling.
+    if (Number(beforeUpdate.facilityId) === 6 || beforeUpdate.groupRef) {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(90400661)`);
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(904212)`);
+    }
     const lockedRows = await tx
       .select()
       .from(bookingsTable)
@@ -4186,6 +4192,34 @@ export async function handleBookingCancellation(
           updatedAt: cancelledAt,
         })
         .where(eq(bookingsTable.id, row.id));
+    }
+    // An unpaid Admin Gym checkout reserves its identity before any payment.
+    // Release only that untouched reservation with the booking cancellation.
+    // Paid, activated, commanded, member-owned or physically held identities
+    // remain unchanged; this path never creates a device command or a return.
+    const unpaidGymBookingIds = activeRows
+      .filter(row => Number(row.facilityId) === 6 && row.source === "admin" &&
+        row.membershipId == null && row.membershipPaymentId == null)
+      .map(row => row.id);
+    if (unpaidGymBookingIds.length) {
+      await tx.execute(sql`UPDATE sport_center.x904_nonmember_daily_access a
+        SET access_state='expired'
+        WHERE a.booking_id IN (${sql.join(unpaidGymBookingIds.map(value => sql`${value}`), sql`, `)})
+          AND a.device_serial='TDBD234200545' AND a.access_state='pending'
+          AND ((a.identity_type='pin' AND a.verification_state='verified')
+            OR (a.identity_type='card' AND a.verification_state='pending'))
+          AND a.payment_id IS NULL AND a.confirmed_at IS NULL
+          AND a.expires_at IS NULL AND a.activated_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM sport_center.x904_user_commands c
+            WHERE c.device_serial=a.device_serial AND
+              (c.payload->>'accessId'=a.access_id::text OR
+                (c.user_pin=a.user_pin AND c.state IN ('queued','claimed'))))
+          AND NOT EXISTS (SELECT 1 FROM sport_center.gym_vis_card_reservations r
+            WHERE r.state IN ('reserved','collected') AND
+              (r.booking_id=a.booking_id OR
+                (r.device_serial=a.device_serial AND r.user_pin=a.user_pin)))
+          AND NOT EXISTS (SELECT 1 FROM sport_center.gym_x904_member_mapping m
+            WHERE m.device_serial=a.device_serial AND m.user_pin=a.user_pin)`);
     }
     await tx.insert(bookingHistoryTable).values(historyRows);
     // The cancellation receipt and actor must commit with every booking/history row.

@@ -11,7 +11,8 @@ import {
 import { getTableConfig, PgDialect } from "drizzle-orm/pg-core";
 import { SQL } from "drizzle-orm";
 import pg from "pg";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { installIsolatedPostgresClock } from "../../test/isolatedPostgresClock.js";
 import { processX904NonmemberDailyAccess } from "../../services/x904NonmemberDailyAccessWorker";
 import {
   pool as appPool,
@@ -23,6 +24,7 @@ import {
   facilitiesTable,
   bookingsTable,
   paymentsTable,
+  paymentAllocationsTable,
   bookingHistoryTable,
   bookingCancellationsTable,
   companyInvoiceItemsTable,
@@ -45,10 +47,10 @@ const url = process.env.GYM_PIN_PIPELINE_PG_URL;
 const suite = url ? describe : describe.skip;
 if (
   url &&
-  (!/^postgresql:\/\/postgres:[^@]+@127\.0\.0\.1:55444\/pin700_pipeline_isolated$/.test(
+  (!/^postgresql:\/\/postgres:[^@]+@127\.0\.0\.1:5544[45]\/pin700_pipeline_isolated$/.test(
     url,
   ) ||
-    !/^postgresql:\/\/sport_center_app:[^@]+@127\.0\.0\.1:55444\/pin700_pipeline_isolated$/.test(
+    !/^postgresql:\/\/sport_center_app:[^@]+@127\.0\.0\.1:5544[45]\/pin700_pipeline_isolated$/.test(
       process.env.SUPABASE_DATABASE_URL_DEV || "",
     ) ||
     process.env.NODE_ENV !== "test")
@@ -64,6 +66,11 @@ suite(
     let storageCalls = 0;
     const today = "2026-11-10";
     const clock = new Date("2026-11-10T01:00:00Z");
+    let isolatedClock: Awaited<ReturnType<typeof installIsolatedPostgresClock>> | undefined;
+    async function setTestTime(at: Date) {
+      jest.setSystemTime(at);
+      if (isolatedClock) await isolatedClock.set(at);
+    }
     let token = "";
     let adminToken = "";
     let disabledToken = "";
@@ -124,6 +131,7 @@ suite(
       );
       if (exists.rows[0].existing)
         throw new Error("ISOLATED_CHECKOUT_DATABASE_MUST_BE_EMPTY");
+      isolatedClock = await installIsolatedPostgresClock(pool, clock);
       await pool.query("CREATE SCHEMA sport_center");
       for (const t of [
         usersTable,
@@ -133,6 +141,7 @@ suite(
         facilitiesTable,
         bookingsTable,
         paymentsTable,
+        paymentAllocationsTable,
         bookingHistoryTable,
         bookingCancellationsTable,
         companyInvoiceItemsTable,
@@ -185,8 +194,9 @@ suite(
         "20261107_x904_review_required_not_live.sql",
         "20261106_x904_guest_pin_payment_review_guard.sql",
         "20261116_x904_verified_self_pin_auto_payment.sql",
+        "20261209122440_x904_admin_vis_gate_after_verified_pin.sql",
       ]) {
-        await pool.query(readFileSync("migrations/" + file, "utf8"));
+        await pool.query(readFileSync("migrations/" + file, "utf8").replace(/\r\n/g, "\n"));
       }
       await pool.query(
         readFileSync(
@@ -217,7 +227,7 @@ suite(
         "20261116_x904_paid_guest_pin_recovery_rls.sql",
         "20261116_x904_self_pin_insert_rls.sql",
       ])
-        await pool.query(readFileSync("migrations/" + file, "utf8"));
+        await pool.query(readFileSync("migrations/" + file, "utf8").replace(/\r\n/g, "\n"));
       for (const table of [
         "sport_bookings",
         "sport_payments",
@@ -236,7 +246,7 @@ suite(
         );
       }
       jest.useFakeTimers(clockOptions);
-      jest.setSystemTime(clock);
+      await setTestTime(clock);
       process.env.GYM_X904_NONMEMBER_ACCESS_ENABLED = "true";
       process.env.GYM_X904_MANUAL_ACCESS_ENABLED = "true";
       process.env.GYM_X904_USER_WRITE_ENABLED = "true";
@@ -344,25 +354,32 @@ suite(
     }, 30000);
     afterAll(async () => {
       jest.useRealTimers();
-      await appPool.end();
-      await pool.end();
+      try { await appPool.end(); } finally {
+        try {
+          if (isolatedClock) {
+            const proof = await isolatedClock.restore();
+            console.info("ISOLATED_CLOCK_RESTORED", JSON.stringify(proof));
+            if (process.env.GYM_PIN_PIPELINE_CLOCK_REPORT) writeFileSync(process.env.GYM_PIN_PIPELINE_CLOCK_REPORT,JSON.stringify(proof,null,2));
+          }
+        } finally { await pool.end(); }
+      }
     });
     beforeEach(async () => {
-      jest.setSystemTime(clock);
+      await setTestTime(clock);
       storageFailure = false;
       scanAmount = 30000;
       storageCalls = 0;
       await pool.query(
         "TRUNCATE sport_center.sport_bookings CASCADE; TRUNCATE sport_center.booking_history,sport_center.wa_action_tokens,sport_center.audit_logs,sport_center.x904_user_commands,sport_center.gym_x904_access_snapshots",
       );
-      await pool.query("TRUNCATE sport_center.gym_x904_connector_heartbeats");
+      await pool.query("TRUNCATE sport_center.gym_x904_connector_heartbeats,sport_center.booking_groups,sport_center.sport_payment_allocations");
       for (const table of [bookingCancellationsTable, companyInvoiceItemsTable, companyInvoicesTable, membershipPaymentsTable, bookingGroupsTable]) {
         const cfg = getTableConfig(table);
         await pool.query(`TRUNCATE ${ident(cfg.schema!)}.${ident(cfg.name)} CASCADE`);
       }
       await pool.query("UPDATE sport_center.gym_x904_lan_state SET last_complete_at=now(),stored_log_count=0,device_log_count=0,user_count=0");
     });
-    async function submit(attach = true, bookingDate = today, customerName = "TEST AUTO SUSPEND", machinePin = "", snapshotReady = true) {
+    async function submit(attach = true, bookingDate = today, customerName = "TEST AUTO SUSPEND", machinePin = "", snapshotReady = true, customerPhone = "628111222333") {
       // The frontend only accepts booking when the inventory is freshly read.
       // Clear fixture afterward to exercise separate payment-time and worker
       // liveness gates independently (including collector interruption).
@@ -370,7 +387,7 @@ suite(
       let r = request
         .post("/api/wa/booking")
         .field("customerName", customerName)
-        .field("customerPhone", "628111222333")
+        .field("customerPhone", customerPhone)
         .field("facilityId", "6")
         .field("bookingDate", bookingDate)
         .field("startTime", "08:00")
@@ -435,7 +452,7 @@ suite(
         )
       ).rows[0];
     }
-    async function snapshot(at: Date, group: number) {
+    async function snapshot(at: Date, group: number, name = "TEST AUTO SUSPEND") {
       await pool.query(
         `INSERT INTO sport_center.gym_x904_access_snapshots(device_serial,observed_at,user_count,users) VALUES('TDBD234200545',$1,1,$2)`,
         [
@@ -443,7 +460,7 @@ suite(
           JSON.stringify([
             {
               pin: "700",
-              name: "TEST AUTO SUSPEND",
+              name,
               role: 0,
               group,
               enabled: true,
@@ -459,7 +476,7 @@ suite(
         )
       ).rows;
     }
-    const tick = (at: Date) => processX904NonmemberDailyAccess(db as any, at);
+    const tick = async (at: Date) => { await setTestTime(at); return processX904NonmemberDailyAccess(db as any, at); };
     test("application role is not owner/superuser and registry UPDATE remains denied", async () => {
       const r = await appPool.query(
         "SELECT current_user,rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user",
@@ -631,7 +648,7 @@ suite(
       "complete pipeline from %s respects verified activation, expiry and wrong-UID rejection",
       async (start) => {
         const at = new Date(start);
-        jest.setSystemTime(at);
+        await setTestTime(at);
         const id = await checkout();
         expect(await grant(id)).toMatchObject({
           access_state: "review_required",
@@ -1109,9 +1126,8 @@ suite(
 
     test("read-only watchdog detects name drift that leaves a paid grant pending without commands", async () => {
       const { id } = await paidPendingForAudit();
-      await snapshot(clock, 2);
-      await pool.query(`UPDATE sport_center.gym_x904_access_snapshots
-        SET users=jsonb_set(users,'{0,name}','"TEST RENAMED IDENTITY"'::jsonb)`);
+      // Insert negative evidence atomically: fast-wake must never observe a valid intermediate snapshot.
+      await snapshot(clock, 2, "TEST RENAMED IDENTITY");
       await tick(new Date(clock.getTime() + 60_000));
       expect(await grant(id)).toMatchObject({ verification_state: "verified", access_state: "pending", activated_at: null });
       expect(await commands()).toHaveLength(0);
@@ -1318,14 +1334,12 @@ suite(
         await pool.query("UPDATE sport_center.users SET email=$1,password_hash=$2 WHERE id=307", [
           "field-admin@isolated.invalid", await hashPassword("IsolatedFieldAdmin-905-Only"),
         ]);
-        for (const file of ["20261109_x904_public_pin_review_insert_rls.sql", "20261116_x904_paid_guest_pin_recovery_rls.sql", "20261116_x904_self_pin_insert_rls.sql", "20261110_admin_booking_vis_initial_pending_rls.sql"]) {
-          await pool.query(readFileSync("migrations/" + file, "utf8"));
+        for (const file of ["20261109_x904_public_pin_review_insert_rls.sql", "20261116_x904_paid_guest_pin_recovery_rls.sql", "20261116_x904_self_pin_insert_rls.sql", "20261110_admin_booking_vis_initial_pending_rls.sql", "20261110_admin_vis_physical_handover_return_rls.sql", "20261110_admin_vis_rls_match_outer_booking.sql"]) {
+          await pool.query(readFileSync("migrations/" + file, "utf8").replace(/\r\n/g, "\n"));
         }
-        const { rows } = await pool.query("SELECT ((now() AT TIME ZONE 'Asia/Jakarta')::date + 1)::text AS day");
-        matrixDay = String(rows[0].day) < "2026-11-18" ? "2026-11-18" : String(rows[0].day);
-        // Fake application time stays on a future disposable booking day; real
-        // PostgreSQL now() defaults precede simulated device/scan evidence.
-        // This does not change a production clock or rewrite business rows.
+        // Use a deterministic day after the signed reserved-card rollout.
+        // Application time and the isolated SQL clock advance together.
+        matrixDay = "2026-11-20";
         matrixStart = new Date(matrixDay + "T08:00:00+07:00");
         oldOnlyPin = process.env.GYM_X904_NONMEMBER_ONLY_PIN;
         oldFastWake = process.env.GYM_X904_PAID_GYM_FAST_WAKE_ENABLED;
@@ -1333,7 +1347,8 @@ suite(
         previousTokens = { staff: token, finance: adminToken };
       });
       beforeEach(async () => {
-        jest.setSystemTime(matrixStart);
+        matrixStart = new Date(matrixDay + "T08:00:00+07:00");
+        await setTestTime(matrixStart);
         const { createToken } = await import("../../lib/auth.js");
         token = createToken(302, "staff");
         adminToken = createToken(303, "finance");
@@ -1429,7 +1444,22 @@ suite(
         if (confirmPayment) await matrixConfirm(id);
         return id;
       }
+      async function matrixHandover(id: number) {
+        expect(await grant(id)).toMatchObject({verification_state:"pending",access_state:"pending",activated_at:null});
+        await tick(matrixStart);
+        expect(await commands()).toHaveLength(0);
+        const url="/api/bookings/"+id+"/x904-admin-card-handover";
+        expect((await request.post(url).send({identityChecked:true,physicalCardHandedOver:true})).status).toBe(401);
+        expect((await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true})).status).toBe(400);
+        const result=await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+        expect({status:result.status,error:result.body.error,code:result.body.code}).toEqual({status:200,error:undefined,code:undefined});
+        expect(await commands()).toHaveLength(0);
+        expect((await pool.query("SELECT state,collected_at FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1",[id])).rows[0]).toMatchObject({state:"collected",collected_at:expect.any(Date)});
+        expect((await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true})).status).toBe(409);
+        expect(await counts()).toEqual({bookings:1,payments:1,grants:1});
+      }
       async function matrixLifecycle(id: number, s: MatrixIdentity, replayConfirmation = false, signedReservedCard = false) {
+        if(s.source === "admin" && s.identity === "card") await matrixHandover(id);
         const pay = await payment(id);
         const original = await grant(id);
         expect(original).toMatchObject({
@@ -1471,7 +1501,7 @@ suite(
             [activate.command_id, JSON.stringify({ readBackConfirmed: true, deviceUid: s.uid, afterGroup: 1 })]);
           await tick(new Date(ackAt.getTime() + 4000));
         }
-        jest.setSystemTime(new Date(ackAt.getTime() + 5000));
+        await setTestTime(new Date(ackAt.getTime() + 5000));
         expect(await grant(id)).toMatchObject({ access_state: "active", activated_at: ackAt });
         expect(await matrixReadAccess(id)).toMatchObject({ paymentConfirmed: true, gymAccess: { state: "active", action: "none" } });
         if (replayConfirmation) {
@@ -1492,12 +1522,17 @@ suite(
             expect(handover.body).toMatchObject({ state: "collected", cardCode: "VIS001" });
           }
         }
+        if(s.source === "admin" && s.identity === "card") {
+          const path="/api/bookings/"+id+"/x904-admin-card-return";
+          expect((await request.post(path).set("Authorization","Bearer "+matrixAdminToken).send({})).status).toBe(400);
+          expect((await request.post(path).set("Authorization","Bearer "+matrixAdminToken).send({physicalCardReturned:true})).status).toBe(409);
+        }
         const { completeBooking } = await import("../../lib/bookingLifecycle.js");
         let completedAt = new Date(matrixDay + "T09:01:00+07:00");
         // The existing Admin Gym route stores openTime plus one hour;
         // public checkout stores its requested 08:00–09:00 display slot.
         expect((await matrixBooking(id)).end_time).toBe(s.source === "admin" ? "07:00" : "09:00");
-        jest.setSystemTime(completedAt);
+        await setTestTime(completedAt);
         const earlyCompletion = await completeBooking(id, { userName: "isolated scheduler", userRole: "system" }, completedAt);
         if (s.source === "admin") {
           // The existing automatic close without attendance is public-Gym only.
@@ -1513,7 +1548,7 @@ suite(
         const { reconcileX904MissedNonmemberBookingCheckins } = await import("../../services/x904MissedCheckinReconcile.js");
         const scanAt = new Date(matrixDay + "T19:10:00+07:00");
         const evaluation = new Date(scanAt.getTime() + 60_000);
-        jest.setSystemTime(evaluation);
+        await setTestTime(evaluation);
         expect(await reconcileX904MissedNonmemberBookingCheckins(db, evaluation)).toBe(0);
         if (signedReservedCard) {
           // A real-shaped LAN observation alone is not proof of a reserved
@@ -1571,12 +1606,26 @@ suite(
         expect(await grant(id)).toMatchObject({ access_id: original.access_id, access_state: "expired", payment_id: pay.id, identity_type: s.identity, user_pin: s.pin, device_uid: s.uid });
         expect(await counts()).toEqual({ bookings: 1, payments: 1, grants: 1 });
         expect(await commands()).toHaveLength(2);
-        jest.setSystemTime(new Date(expiry.getTime() + 6000));
+        await setTestTime(new Date(expiry.getTime() + 6000));
         expect(await matrixReadAccess(id)).toMatchObject({ paymentConfirmed: true, gymAccess: { state: "expired", action: "none" } });
+        if(s.source === "admin" && s.identity === "card") {
+          const path="/api/bookings/"+id+"/x904-admin-card-return";
+          await pool.query("UPDATE sport_center.x904_user_commands SET result=$2 WHERE command_id=$1",[suspend.command_id,JSON.stringify({readBackConfirmed:true,deviceUid:999,afterGroup:2})]);
+          expect((await request.post(path).set("Authorization","Bearer "+matrixAdminToken).send({physicalCardReturned:true})).status).toBe(409);
+          expect((await pool.query("SELECT state FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1",[id])).rows[0].state).toBe("collected");
+          await pool.query("UPDATE sport_center.x904_user_commands SET result=$2 WHERE command_id=$1",[suspend.command_id,JSON.stringify({readBackConfirmed:true,deviceUid:s.uid,afterGroup:2})]);
+          const returned=await request.post(path).set("Authorization","Bearer "+matrixAdminToken).send({physicalCardReturned:true});
+          expect({status:returned.status,error:returned.body.error,code:returned.body.code}).toEqual({status:200,error:undefined,code:undefined});
+          expect((await pool.query("SELECT state,returned_at FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1",[id])).rows[0]).toMatchObject({state:"returned",returned_at:expect.any(Date)});
+          expect((await request.post(path).set("Authorization","Bearer "+matrixAdminToken).send({physicalCardReturned:true})).status).toBe(200);
+          expect(await counts()).toEqual({bookings:1,payments:1,grants:1});
+          expect(await commands()).toHaveLength(2);
+        }
       }
 
-      async function matrixCreateUnpaidBooking(s: MatrixIdentity, actorToken = matrixAdminToken) {
+      async function matrixCreateUnpaidBooking(s: MatrixIdentity, actorToken = matrixAdminToken, groupRef?: string) {
         const response = await request.post("/api/bookings").set("Authorization", "Bearer " + actorToken).send({
+          ...(groupRef ? {groupRef} : {}),
           customerName: s.identity === "pin" ? s.name : "HTTP CANCELLATION VIS GUEST",
           customerPhone: "628111222333", customerId: null, facilityId: 6,
           bookingDate: matrixDay, startTime: "08:00", durationHours: 1, numberOfPeople: 1,
@@ -1598,6 +1647,263 @@ suite(
             COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.created_at,c.command_id) FROM sport_center.x904_user_commands c),'[]') commands
         `, [id])).rows[0];
       }
+      describe("isolated clock and booking capacity boundaries", () => {
+        beforeAll(async () => {
+          await pool.query("INSERT INTO sport_center.sport_facilities(id,name,category,price_per_hour,open_time,close_time,min_duration,booking_mode,is_active) VALUES(5,'Badminton Court A','Badminton',100000,'06:00','23:00',1,'time_slot',true),(2,'Badminton Court B','Badminton',100000,'06:00','23:00',1,'time_slot',true)");
+        });
+        function plainBooking(facilityId: number,startTime: string,durationHours: number,name: string,extra: Record<string,unknown>={}) {
+          return request.post("/api/bookings").set("Authorization","Bearer "+matrixAdminToken).send({
+            customerName:name,customerPhone:"628111222333",customerId:null,facilityId,
+            bookingDate:matrixDay,startTime,durationHours,source:"admin",payerType:"personal",
+            adminPaymentChoice:"unpaid",...extra,
+          });
+        }
+        test("isolated SQL clock equals application time and cannot be changed by application role",async()=>{
+          const role=(await appPool.query("SELECT current_user AS name,r.rolsuper,r.rolbypassrls,(SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE oid='pg_catalog.now()'::regprocedure)=current_user AS owns_clock FROM pg_roles r WHERE r.rolname=current_user")).rows[0];
+          expect(role).toEqual({name:"sport_center_app",rolsuper:false,rolbypassrls:false,owns_clock:false});
+          expect((await appPool.query("SELECT now() AS at")).rows[0].at).toEqual(new Date());
+          await expect(appPool.query("UPDATE isolated_clock.value SET at='2026-01-01'")) .rejects.toMatchObject({code:"42501"});
+          await expect(appPool.query("ALTER FUNCTION pg_catalog.now() RENAME TO app_must_not_control_clock")) .rejects.toMatchObject({code:"42501"});
+          expect((await appPool.query("SELECT now() AS at")).rows[0].at).toEqual(matrixStart);
+          const configured=process.env.GYM_PIN_PIPELINE_PG_URL;
+          try {
+            for(const invalid of ["postgresql://postgres:fixture@example.invalid:55445/pin700_pipeline_isolated","postgresql://postgres:fixture@127.0.0.1:55445/not_the_disposable_database"]) {
+              process.env.GYM_PIN_PIPELINE_PG_URL=invalid;
+              await expect(installIsolatedPostgresClock(pool,matrixStart)).rejects.toThrow("ISOLATED_CLOCK_LOCAL_DATABASE_REQUIRED");
+              expect((await appPool.query("SELECT now() AS at")).rows[0].at).toEqual(matrixStart);
+            }
+          } finally { process.env.GYM_PIN_PIPELINE_PG_URL=configured; }
+        });
+        test.each([
+          {label:"before opening",time:"05:59:59",expected:409},
+          {label:"opening boundary",time:"06:00:00",expected:200},
+          {label:"last open minute",time:"22:59:00",expected:200},
+          {label:"closing boundary",time:"23:00:00",expected:409},
+        ])("Admin VIS handover $label preserves real opening-hours gate",async c=>{
+          matrixStart=new Date(matrixDay+"T"+c.time+"+07:00");
+          await setTestTime(matrixStart);
+          await matrixSnapshot(new Date(matrixStart.getTime()-1000));
+          const id=await matrixCheckout(variants[1]);
+          const before=await grant(id);
+          const r=await request.post("/api/bookings/"+id+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+          expect({status:r.status,code:r.body.code}).toEqual({status:c.expected,code:c.expected===200?undefined:"not_ready"});
+          if(c.expected===409) expect(await grant(id)).toEqual(before);
+          else expect(await grant(id)).toMatchObject({verification_state:"verified",access_state:"pending",activated_at:null});
+          expect(await commands()).toHaveLength(0);
+        });
+        test("Admin VIS handover rejects a cross-day booking with otherwise fresh machine evidence",async()=>{
+          const id=await matrixCheckout(variants[1]);
+          const before=await grant(id);
+          const nextDay=new Date(matrixStart.getTime()+24*3600000);
+          await setTestTime(nextDay);
+          await matrixSnapshot(new Date(nextDay.getTime()-1000));
+          const r=await request.post("/api/bookings/"+id+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+          expect({status:r.status,code:r.body.code}).toEqual({status:409,code:"not_ready"});
+          expect(await grant(id)).toEqual(before);
+          expect(await commands()).toHaveLength(0);
+        });
+        test.each([
+          {actor:"admin",mode:"walk_in"},{actor:"admin_booking",mode:"walk_in"},{actor:"gym_public_guest",mode:"walk_in"},
+          {actor:"admin",mode:"time_slot"},{actor:"admin_booking",mode:"time_slot"},
+        ])("Gym overlapping distinct visitors remain bookable through $actor with $mode metadata",async ({actor,mode})=>{
+          await pool.query("UPDATE sport_center.sport_facilities SET booking_mode=$1 WHERE id=6",[mode]);
+          try {
+            if(actor==="gym_public_guest") {
+              const a=await submit(true,matrixDay,variants[0].name,"700",false);
+              const b=await submit(true,matrixDay,"ISOLATED SECOND GYM VISITOR","",false,"628111222334");
+              expect({first:a.status,second:b.status,firstError:a.body.error,secondError:b.body.error}).toEqual({first:201,second:201,firstError:undefined,secondError:undefined});
+              expect(await counts()).toEqual({bookings:2,payments:2,grants:1});
+            } else {
+              const {createToken}=await import("../../lib/auth.js");
+              matrixAdminToken=createToken(actor==="admin"?306:307,actor);
+              await matrixCreateUnpaidBooking(variants[0]);
+              await matrixCreateUnpaidBooking(variants[1]);
+              expect(await counts()).toEqual({bookings:2,payments:0,grants:2});
+            }
+            const rows=(await pool.query("SELECT start_time,end_time,total_price,number_of_people FROM sport_center.sport_bookings ORDER BY id")).rows;
+            expect(new Set(rows.map(r=>r.start_time+"/"+r.end_time)).size).toBe(1);
+            // Mandiri is one named visitor per booking; its route leaves optional headcount null.
+            expect(rows.map(r=>({amount:Number(r.total_price),headcount:r.number_of_people}))).toEqual([
+              {amount:30000,headcount:actor==="gym_public_guest"?null:1},
+              {amount:30000,headcount:actor==="gym_public_guest"?null:1},
+            ]);
+            expect(await commands()).toHaveLength(0);
+          } finally { await pool.query("UPDATE sport_center.sport_facilities SET booking_mode='walk_in' WHERE id=6"); }
+        });
+        test("Mandiri rejects unsupported time_slot Gym metadata without booking or receipt writes",async()=>{
+          await pool.query("UPDATE sport_center.sport_facilities SET booking_mode='time_slot' WHERE id=6");
+          try {
+            for(const name of [variants[0].name,"ISOLATED SECOND GYM VISITOR"]) {
+              const r=await submit(true,matrixDay,name,"",false);
+              expect(r.status).toBe(400);
+              expect(await counts()).toEqual({bookings:0,payments:0,grants:0});
+            }
+            expect(await commands()).toHaveLength(0);
+          } finally { await pool.query("UPDATE sport_center.sport_facilities SET booking_mode='walk_in' WHERE id=6"); }
+        });
+        test("exclusive court rejects overlap, accepts adjacent time and allows another court",async()=>{
+          const a=await plainBooking(5,"10:00",2,"ISOLATED COURT A FIRST");
+          const conflict=await plainBooking(5,"11:00",2,"ISOLATED COURT A OVERLAP");
+          const adjacent=await plainBooking(5,"12:00",1,"ISOLATED COURT A ADJACENT");
+          const other=await plainBooking(2,"10:00",2,"ISOLATED COURT B SAME TIME");
+          expect({first:a.status,overlap:conflict.status,adjacent:adjacent.status,otherCourt:other.status}).toEqual({first:201,overlap:409,adjacent:201,otherCourt:201});
+          expect(await counts()).toEqual({bookings:3,payments:0,grants:0});
+          const rows=(await pool.query("SELECT facility_id,start_time,end_time,total_price FROM sport_center.sport_bookings ORDER BY id")).rows;
+          expect(rows.map(r=>[r.facility_id,r.start_time,r.end_time,Number(r.total_price)])).toEqual([[5,"10:00","12:00",200000],[5,"12:00","13:00",100000],[2,"10:00","12:00",200000]]);
+        });
+        test("exclusive court concurrency accepts exactly one request for a shared slot",async()=>{
+          const responses=await Promise.all([
+            plainBooking(5,"18:00",1,"ISOLATED COURT RACE A").timeout({response:5000,deadline:7000}),
+            plainBooking(5,"18:00",1,"ISOLATED COURT RACE B").timeout({response:5000,deadline:7000}),
+          ]);
+          expect(responses.map(r=>r.status).sort()).toEqual([201,409]);
+          expect(await counts()).toEqual({bookings:1,payments:0,grants:0});
+        },10000);
+        test.each(["canonical","legacy"].flatMap(method=>[variants[0],variants[1]].map(identity=>({method,identity}))))("$method unpaid cancelled $identity.identity releases its unactivated identity for real HTTP reuse",async ({method,identity})=>{
+          const id=await matrixCreateUnpaidBooking(identity);
+          const call=method==="canonical"?request.patch("/api/bookings/"+id):request.post("/api/bookings/"+id+"/cancel");
+          const cancelled=await call.set("Authorization","Bearer "+matrixAdminToken).send({status:"cancelled",adminNotes:"ISOLATED UNPAID CANCEL AND REBOOK",reason:"ISOLATED UNPAID CANCEL AND REBOOK"});
+          expect(cancelled.status).toBe(200);
+          await tick(new Date(matrixStart.getTime()+2000));
+          const held=await grant(id);
+          const rebook=await plainBooking(6,"08:00",1,identity.identity==="pin"?identity.name:"ISOLATED VIS REBOOK",{
+            numberOfPeople:1,x904IdentityType:identity.identity,x904IdentityValue:identity.identity==="pin"?identity.pin:"VIS001",
+            ...(identity.identity==="card"?{x904VisitorName:"ISOLATED VIS REBOOK"}:{}),
+          });
+          expect({oldBooking:(await matrixBooking(id)).status,oldAccess:held.access_state,commands:(await commands()).length,rebookStatus:rebook.status,error:rebook.body.error}).toEqual({oldBooking:"cancelled",oldAccess:"expired",commands:0,rebookStatus:201,error:undefined});
+          expect(await counts()).toEqual({bookings:2,payments:0,grants:2});
+          const receipt=(await pool.query("SELECT refund_amount,refund_status FROM sport_center.booking_cancellations WHERE booking_id=$1",[id])).rows;
+          expect(receipt).toHaveLength(1);
+          expect(receipt[0].refund_status).toBe("none");
+          expect(Number(receipt[0].refund_amount)).toBe(0);
+        });
+      });
+
+      describe("bounded unpaid Gym cancellation release",()=>{
+        const methods=["canonical","legacy"] as const;
+        function cancelUnpaid(id:number,method:typeof methods[number],reason="ISOLATED GROUP CANCELLATION") {
+          const call=method==="canonical"?request.patch("/api/bookings/"+id):request.post("/api/bookings/"+id+"/cancel");
+          return call.set("Authorization","Bearer "+matrixAdminToken).send({status:"cancelled",adminNotes:reason,reason});
+        }
+        test.each(methods)("%s atomically cancels a real two-booking unpaid Gym group and releases both identities",async method=>{
+          const ref="ISOLATED-GYM-CANCEL-"+method;
+          const first=await matrixCreateUnpaidBooking(variants[0],matrixAdminToken,ref);
+          const second=await matrixCreateUnpaidBooking(variants[1],matrixAdminToken,ref);
+          expect(await counts()).toEqual({bookings:2,payments:0,grants:2});
+          const cancelled=await cancelUnpaid(first,method);
+          expect({status:cancelled.status,error:cancelled.body.error}).toEqual({status:200,error:undefined});
+          const rows=(await pool.query("SELECT b.status,a.access_state,a.activated_at FROM sport_center.sport_bookings b JOIN sport_center.x904_nonmember_daily_access a ON a.booking_id=b.id WHERE b.group_ref=$1 ORDER BY b.id",[ref])).rows;
+          expect(rows).toEqual([{status:"cancelled",access_state:"expired",activated_at:null},{status:"cancelled",access_state:"expired",activated_at:null}]);
+          expect((await pool.query("SELECT status FROM sport_center.booking_groups WHERE group_ref=$1",[ref])).rows[0].status).toBe("cancelled");
+          expect((await pool.query("SELECT count(*)::int n FROM sport_center.booking_history WHERE booking_id=ANY($1::int[]) AND to_status='cancelled'",[[first,second]])).rows[0].n).toBe(2);
+          const receipts=(await pool.query("SELECT cancelled_by_user_id,refund_amount,refund_status FROM sport_center.booking_cancellations WHERE booking_id=ANY($1::int[])",[[first,second]])).rows;
+          expect(receipts).toHaveLength(2);
+          expect(receipts.every(r=>r.cancelled_by_user_id===306&&Number(r.refund_amount)===0&&r.refund_status==="none")).toBe(true);
+          expect(await commands()).toHaveLength(0);
+          expect((await pool.query("SELECT count(*)::int n FROM sport_center.gym_vis_card_reservations")).rows[0].n).toBe(0);
+          expect((await cancelUnpaid(second,method)).status).toBe(409);
+          await matrixCreateUnpaidBooking(variants[0]);
+          await matrixCreateUnpaidBooking(variants[1]);
+          expect(await counts()).toEqual({bookings:4,payments:0,grants:4});
+        });
+        test.each(methods)("%s rolls back every group booking and grant when cancellation history fails",async method=>{
+          const ref="ISOLATED-GYM-ROLLBACK-"+method;
+          const first=await matrixCreateUnpaidBooking(variants[0],matrixAdminToken,ref);
+          const second=await matrixCreateUnpaidBooking(variants[1],matrixAdminToken,ref);
+          const before=[await matrixCancellationState(first),await matrixCancellationState(second)];
+          await pool.query("ALTER TABLE sport_center.booking_history ADD CONSTRAINT isolated_group_cancel_failure CHECK(note <> 'ISOLATED GROUP HISTORY FAILURE') NOT VALID");
+          try {
+            expect((await cancelUnpaid(first,method,"ISOLATED GROUP HISTORY FAILURE")).status).toBe(500);
+            expect([await matrixCancellationState(first),await matrixCancellationState(second)]).toEqual(before);
+            expect((await pool.query("SELECT status FROM sport_center.booking_groups WHERE group_ref=$1",[ref])).rows[0].status).toBe("pending");
+          } finally { await pool.query("ALTER TABLE sport_center.booking_history DROP CONSTRAINT isolated_group_cancel_failure"); }
+        });
+        test.each(methods)("%s cannot release an unpaid group sibling when another group booking has confirmed funds",async method=>{
+          const ref="ISOLATED-GYM-PAID-GROUP-"+method;
+          const first=await matrixCreateUnpaidBooking(variants[0],matrixAdminToken,ref);
+          const second=await matrixCreateUnpaidBooking(variants[1],matrixAdminToken,ref);
+          const paid=await request.post("/api/payments").set("Authorization","Bearer "+adminToken).send({bookingId:first,amount:60000,proofUrl:"https://isolated.invalid/group-proof.jpeg",paymentMethod:"QRIS",paymentProvider:"mandiri_direct"});
+          expect({status:paid.status,error:paid.body.error}).toEqual({status:201,error:undefined});
+          await matrixConfirm(first);
+          const before=[await matrixCancellationState(first),await matrixCancellationState(second)];
+          const denied=await cancelUnpaid(second,method);
+          expect({status:denied.status,code:denied.body.code}).toEqual({status:409,code:"BOOKING_CANCELLATION_REQUIRES_REFUND"});
+          expect([await matrixCancellationState(first),await matrixCancellationState(second)]).toEqual(before);
+          expect(await commands()).toHaveLength(0);
+        });
+        test.each(methods.flatMap(method=>[variants[0],variants[1]].map(identity=>({method,identity}))))("$method preserves genuinely activated paid $identity.identity and any collected VIS",async ({method,identity})=>{
+          const id=await matrixCheckout(identity);
+          if(identity.identity==="card") await matrixHandover(id);
+          await matrixSnapshot(new Date(matrixStart.getTime()+1000));
+          await tick(new Date(matrixStart.getTime()+2000));
+          const issued=await commands();expect(issued).toHaveLength(1);
+          const ackAt=new Date(matrixStart.getTime()+3000);
+          await pool.query("UPDATE sport_center.x904_user_commands SET state='completed',completed_at=$2,result=$3 WHERE command_id=$1",[issued[0].command_id,ackAt,JSON.stringify({readBackConfirmed:true,deviceUid:identity.uid,afterGroup:1})]);
+          await matrixSnapshot(new Date(matrixStart.getTime()+4000),identity.pin,1);
+          await tick(new Date(matrixStart.getTime()+5000));
+          expect(await grant(id)).toMatchObject({access_state:"active",activated_at:ackAt});
+          const before=await matrixCancellationState(id);
+          const reservations=(await pool.query("SELECT * FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1",[id])).rows;
+          const denied=await cancelUnpaid(id,method);
+          expect({status:denied.status,code:denied.body.code}).toEqual({status:409,code:"BOOKING_CANCELLATION_REQUIRES_REFUND"});
+          expect(await matrixCancellationState(id)).toEqual(before);
+          expect((await pool.query("SELECT * FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1",[id])).rows).toEqual(reservations);
+          if(identity.identity==="card") expect(reservations[0].state).toBe("collected");
+        });
+        test.each(methods)("%s cancellation and VIS allocation use one lock order without deadlock",async method=>{
+          const id=await matrixCreateUnpaidBooking(variants[1]);
+          const booked=await matrixBooking(id);
+          const blocker=await pool.connect();
+          const pending:Promise<any>[]=[];
+          let allocatorWaiting=false,bothWaiting=false;
+          let responses:any[]=[];
+          async function waitForCount(expected:number) {
+            for(let attempt=0;attempt<100;attempt++) {
+              const q=await pool.query("SELECT count(*)::int n FROM pg_stat_activity WHERE datname=current_database() AND usename='sport_center_app' AND wait_event_type='Lock' AND wait_event='advisory' AND position('90400661' IN query)>0");
+              if(q.rows[0].n>=expected)return true;
+              await new Promise(resolve=>setTimeout(resolve,20));
+            }
+            return false;
+          }
+          try {
+            // Hold only a lock, with no booking/payment/grant fixture mutation.
+            // Queue allocation first so it receives the common VIS lock first.
+            await blocker.query("SELECT pg_advisory_lock(90400661)");
+            pending.push(request.post("/api/admin/wa-bookings/"+booked.order_number+"/auto-allocate-vis")
+              .set("Authorization","Bearer "+matrixAdminToken)
+              .send({officialFundsChecked:true,officialBankReference:"ISOLATED-CONCURRENT-ALLOCATION"})
+              .then((r:any)=>r));
+            allocatorWaiting=await waitForCount(1);
+            pending.push(cancelUnpaid(id,method).then((r:any)=>r));
+            bothWaiting=await waitForCount(2);
+          } finally {
+            await blocker.query("SELECT pg_advisory_unlock(90400661)");
+            blocker.release();
+            responses=await Promise.all(pending);
+          }
+          expect({allocatorWaiting,bothWaiting}).toEqual({allocatorWaiting:true,bothWaiting:true});
+          expect(responses.map(r=>({status:r.status,code:r.body.code}))).toEqual([
+            {status:409,code:"booking_not_confirmed"},{status:200,code:undefined},
+          ]);
+          expect((await matrixBooking(id)).status).toBe("cancelled");
+          expect(await grant(id)).toMatchObject({access_state:"expired",activated_at:null,payment_id:null});
+          expect(await counts()).toEqual({bookings:1,payments:0,grants:1});
+          expect(await commands()).toHaveLength(0);
+          expect((await pool.query("SELECT count(*)::int n FROM sport_center.gym_vis_card_reservations")).rows[0].n).toBe(0);
+        },15000);
+        test.each(["queued","completed"])("unpaid cancellation preserves a grant with %s external command history",async state=>{
+          const id=await matrixCreateUnpaidBooking(variants[0]);
+          const before=await grant(id);
+          // Adversarial external-boundary evidence, not a claim that unpaid
+          // checkout is allowed to create a device command.
+          await pool.query("INSERT INTO sport_center.x904_user_commands(device_serial,command_type,user_pin,payload,requested_by,idempotency_key,state) VALUES('TDBD234200545','ACTIVATE_USER','700',$1,301,$2,$3)",[JSON.stringify({source:"AUTO_NONMEMBER_GYM_12H",accessId:Number(before.access_id),expectedUid:343}),"ISOLATED-UNKNOWN-COMMAND-"+state,state]);
+          const existing=await commands();
+          expect((await cancelUnpaid(id,"canonical")).status).toBe(200);
+          expect(await grant(id)).toEqual(before);
+          expect(await commands()).toEqual(existing);
+        });
+      });
+
       describe("HTTP cancellation and refund boundaries", () => {
         const methods = ["canonical", "legacy"] as const;
         function cancel(id: number, method: typeof methods[number], actorToken: string | null = matrixAdminToken, reason: unknown = "ISOLATED HTTP CANCELLATION") {
@@ -2033,7 +2339,7 @@ suite(
           );
           await matrixSnapshot(new Date(ackAt.getTime() + 1000), "78", 1);
           await tick(new Date(ackAt.getTime() + 2000));
-          jest.setSystemTime(new Date(ackAt.getTime() + 3000));
+          await setTestTime(new Date(ackAt.getTime() + 3000));
           expect(await grant(id)).toMatchObject({ access_state: "active", activated_at: ackAt });
           const booked = await matrixBooking(id);
           const collected = await request.post(`/api/admin/wa-bookings/${booked.order_number}/collect-vis`)
@@ -2047,7 +2353,7 @@ suite(
           expect(await returnUnchangedState(id)).toEqual(openBefore);
 
           const completedAt = new Date(matrixDay + "T09:01:00+07:00");
-          jest.setSystemTime(completedAt);
+          await setTestTime(completedAt);
           const { completeBooking } = await import("../../lib/bookingLifecycle.js");
           expect(await completeBooking(id, { userName: "isolated scheduler", userRole: "system" }, completedAt))
             .toMatchObject({ ok: true, withoutCheckin: true });
@@ -2061,28 +2367,9 @@ suite(
 
         test("return VIS rejects stale Group 2 evidence even when handover and the last valid suspend ACK precede it", async () => {
           const id = await expiredVisForReturn();
-          // The service evaluates age with PostgreSQL now(), whereas the existing
-          // lifecycle deliberately uses future Jest time. Age only synthetic evidence
-          // timestamps coherently so freshness is the sole failing read-back guard.
-          // Grant expiry, payment, completion, reservation state and ACK payloads are
-          // all results of the actual paths above and are not manufactured here.
-          const staleAt = (await pool.query("SELECT now()-interval '11 minutes' AS at")).rows[0].at as Date;
-          await pool.query(
-            "UPDATE sport_center.gym_vis_card_reservations SET reserved_at=$2::timestamptz-interval '3 minutes',collected_at=$2::timestamptz-interval '2 minutes' WHERE booking_id=$1",
-            [id, staleAt],
-          );
-          await pool.query(
-            `UPDATE sport_center.x904_user_commands
-               SET created_at=$1::timestamptz-CASE WHEN command_type='ACTIVATE_USER' THEN interval '4 minutes' ELSE interval '1 minute' END,
-                   completed_at=$1::timestamptz-CASE WHEN command_type='ACTIVATE_USER' THEN interval '4 minutes' ELSE interval '1 minute' END+interval '1 second'
-             WHERE device_serial='TDBD234200545' AND user_pin='78'`, [staleAt],
-          );
-          await pool.query(
-            `UPDATE sport_center.gym_x904_access_snapshots
-               SET observed_at=CASE WHEN snapshot_id=(SELECT max(snapshot_id) FROM sport_center.gym_x904_access_snapshots WHERE device_serial='TDBD234200545')
-                 THEN $1::timestamptz ELSE $1::timestamptz-interval '5 minutes' END
-             WHERE device_serial='TDBD234200545'`, [staleAt],
-          );
+          // Advance both clocks; keep original handover, command and snapshot
+          // timestamps intact so freshness is the only failed read-back guard.
+          await setTestTime(new Date(Date.now()+11*60_000));
           const proof = (await pool.query(
             `SELECT s.observed_at, now()-s.observed_at > interval '10 minutes' AS stale,
                     s.observed_at > r.collected_at AS after_handover,
@@ -2179,7 +2466,7 @@ suite(
 
           const reuseAt = new Date(matrixStart.getTime() + 24 * 3600000);
           const reuseDay = reuseAt.toISOString().slice(0, 10); // matrixStart is 08:00 WIB.
-          jest.setSystemTime(reuseAt);
+          await setTestTime(reuseAt);
           const { createToken } = await import("../../lib/auth.js");
           matrixAdminToken = createToken(306, "admin");
           adminToken = createToken(303, "finance");
@@ -2230,7 +2517,7 @@ suite(
         await matrixConfirm(id);
         await matrixLifecycle(id, s);
       });
-      test("two adjacent admin PIN/VIS paid confirmations wake two distinct X904 activation commands without timer or duplicate grant", async () => {
+      test("adjacent Admin PIN payment and witnessed VIS handover create two distinct activation commands", async () => {
         delete process.env.GYM_X904_PAID_GYM_FAST_WAKE_ENABLED;
         const adminPin = variants[0];
         const adminCard = variants[1];
@@ -2240,6 +2527,11 @@ suite(
         await matrixSnapshot(new Date(matrixStart.getTime() - 1000));
         const started = performance.now();
         await Promise.all([matrixConfirm(pinBookingId), matrixConfirm(cardBookingId)]);
+        expect(await grant(cardBookingId)).toMatchObject({verification_state:"pending",access_state:"pending"});
+        expect((await commands()).filter((c:any)=>c.user_pin===adminCard.pin)).toHaveLength(0);
+        const handed=await request.post("/api/bookings/"+cardBookingId+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+        expect({status:handed.status,error:handed.body.error}).toEqual({status:200,error:undefined});
+        await tick(new Date(matrixStart.getTime()+2000));
         let queued: any[] = [];
         for (let i = 0; i < 120; i++) {
           queued = (await commands()).filter((c: any) => c.command_type === "ACTIVATE_USER");
@@ -2274,7 +2566,7 @@ suite(
         const id=await matrixCheckout(entry);
         const booking=await matrixBooking(id), paid=await payment(id);
         expect(await grant(id)).toMatchObject({identity_type:"card",access_state:"pending",verification_state:"verified"});
-        const realNow=new Date((await pool.query("SELECT clock_timestamp() AS time")).rows[0].time);
+        const realNow=new Date((await pool.query("SELECT now() AS time")).rows[0].time);
         const todayWib=new Intl.DateTimeFormat("en-CA",{
           timeZone:"Asia/Jakarta",year:"numeric",month:"2-digit",day:"2-digit",
         }).format(realNow);
