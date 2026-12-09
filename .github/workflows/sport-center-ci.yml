@@ -367,6 +367,7 @@ jobs:
           PGPASSWORD: vis_ci_only
           X904_TEST_PSQL: psql
           X904_TEST_PORT: "5432"
+          X904_TEST_CONTAINER_ID: ${{ job.services.postgres.id }}
         run: |
           command -v psql
           psql -X -w -h 127.0.0.1 -p 5432 -U postgres -d vis_ci -v ON_ERROR_STOP=1 <<'SQL'

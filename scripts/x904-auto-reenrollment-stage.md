@@ -78,6 +78,10 @@ The test runner only accepts its fixed disposable database on loopback,
 refuses an existing sport_center schema, and needs X904_TEST_PSQL,
 X904_TEST_PORT (default 55492), and PGPASSWORD supplied locally.
 The fixture roles sport_center_app and x904_stage_untrusted_test must exist.
+CI may also supply the exact GitHub PostgreSQL service-container ID. The
+runner inspects that running local Docker container, checks its image and
+published port, and accepts only its verified private server address while
+the client destination remains fixed at 127.0.0.1.
 No production connection string or production fixture data is used.
 
 ## Rollback

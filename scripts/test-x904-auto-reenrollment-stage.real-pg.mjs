@@ -1,10 +1,80 @@
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
+import { isIPv4 } from "node:net";
 
-// This runner only connects to a disposable, explicitly named loopback database.
+function privateIPv4(address) {
+  if (!isIPv4(address)) return false;
+  const [a,b] = address.split(".").map(Number);
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+function containerServerAddresses(document, { containerId, publishedPort, githubActions }) {
+  assert.equal(githubActions, "true", "Container mode requires GITHUB_ACTIONS=true");
+  assert.match(containerId, /^[a-f0-9]{64}$/, "Use the exact full GitHub Actions service container ID");
+  assert(Array.isArray(document) && document.length === 1, "Inspect exactly one service container");
+  const inspected = document[0];
+  assert.equal(inspected?.Id, containerId, "Docker returned a different container");
+  assert.equal(inspected?.State?.Running, true, "PostgreSQL service container must be running");
+  assert.equal(inspected?.Config?.Image, "postgres:16-alpine", "Unexpected CI PostgreSQL service image");
+  const bindings = inspected?.NetworkSettings?.Ports?.["5432/tcp"];
+  assert(Array.isArray(bindings) && bindings.length > 0, "PostgreSQL container port 5432 must be published");
+  const localBindings = new Set(["127.0.0.1", "0.0.0.0", "::1", "::"]);
+  for (const binding of bindings) {
+    assert.equal(binding?.HostPort, String(Number(publishedPort)), "Published service port differs from the forced client port");
+    assert(localBindings.has(binding?.HostIp), "Service port binding must be loopback or wildcard");
+  }
+  assert(bindings.some(b => b.HostIp === "127.0.0.1" || b.HostIp === "0.0.0.0"),
+    "The forced IPv4 loopback client needs an IPv4 service port binding");
+  const networks = inspected?.NetworkSettings?.Networks;
+  assert(networks && typeof networks === "object" && !Array.isArray(networks),
+    "Docker must supply the service container network metadata");
+  const addresses = Object.values(networks).map(network => network?.IPAddress);
+  assert(addresses.length > 0 && addresses.every(address => typeof address === "string" && privateIPv4(address)),
+    "Every service network must report a private IPv4 address; public and link-local addresses are rejected");
+  // A private address alone is insufficient: only addresses of this inspected
+  // service container may match the database server's reported address.
+  return new Set(addresses);
+}
+function testContainerMetadataGuard() {
+  const id = "a".repeat(64);
+  const input = {
+    containerId:id, publishedPort:"55492", githubActions:"true",
+  };
+  const valid = [{
+    Id:id, State:{Running:true}, Config:{Image:"postgres:16-alpine"},
+    NetworkSettings:{
+      Ports:{"5432/tcp":[{HostIp:"0.0.0.0",HostPort:"55492"},{HostIp:"::",HostPort:"55492"}]},
+      Networks:{isolated:{IPAddress:"172.18.0.2"}},
+    },
+  }];
+  assert.deepEqual([...containerServerAddresses(valid,input)],["172.18.0.2"]);
+  assert.equal(containerServerAddresses(valid,input).has("172.18.0.3"),false);
+  assert.throws(()=>containerServerAddresses(valid,{...input,githubActions:undefined}));
+  assert.throws(()=>containerServerAddresses(valid,{...input,containerId:id.slice(0,12)}));
+  function rejects(mutate) {
+    const changed=structuredClone(valid);
+    mutate(changed[0]);
+    assert.throws(()=>containerServerAddresses(changed,input));
+  }
+  rejects(v=>{v.Id="b".repeat(64)});
+  rejects(v=>{v.State.Running=false});
+  rejects(v=>{v.Config.Image="postgres:17-alpine"});
+  rejects(v=>{v.NetworkSettings.Ports["5432/tcp"][0].HostPort="5432"});
+  rejects(v=>{v.NetworkSettings.Ports["5432/tcp"][0].HostIp="192.168.1.20"});
+  rejects(v=>{v.NetworkSettings.Networks.isolated.IPAddress="8.8.8.8"});
+  rejects(v=>{v.NetworkSettings.Networks.isolated.IPAddress="169.254.169.254"});
+}
+testContainerMetadataGuard();
+if (process.argv.includes("--guard-self-test")) {
+  console.log("PASS exact-container isolation guard: valid metadata and rejection cases");
+  process.exit(0);
+}
+
+// This runner always connects through loopback to one disposable, named database.
+// CI can attest the exact local service container instead of assuming that its
+// internal PostgreSQL address equals the host-side loopback connection address.
 // It never creates roles, loads production data, or contacts a physical device.
 const psql = process.env.X904_TEST_PSQL;
 assert(psql, "Set X904_TEST_PSQL to the isolated PostgreSQL client");
@@ -26,8 +96,32 @@ function run(sql, ok = true) {
 }
 function scalar(sql) { return run(sql).stdout.trim(); }
 function literal(value) { return "'" + String(value).replaceAll("'", "''") + "'"; }
+let expectedAddresses = new Set(["127.0.0.1"]);
+let expectedServerPort = String(Number(port));
+const containerId = process.env.X904_TEST_CONTAINER_ID;
+if (containerId !== undefined) {
+  assert.equal(process.env.GITHUB_ACTIONS, "true", "Container mode requires GITHUB_ACTIONS=true");
+  assert.equal(process.platform, "linux", "CI service inspection requires the local Linux Docker socket");
+  assert.match(containerId, /^[a-f0-9]{64}$/, "Use the exact full GitHub Actions service container ID");
+  // Never let an inherited Docker context or remote DOCKER_HOST attest a
+  // different machine. GitHub's Linux service container is on this local socket.
+  const dockerEnv = {...process.env,DOCKER_HOST:"unix:///var/run/docker.sock"};
+  for (const key of ["DOCKER_CONTEXT","DOCKER_TLS_VERIFY","DOCKER_CERT_PATH"]) delete dockerEnv[key];
+  const inspected = JSON.parse(execFileSync("docker",["inspect",containerId],{
+    encoding:"utf8",timeout:5000,maxBuffer:1024*1024,env:dockerEnv,
+  }));
+  expectedAddresses = containerServerAddresses(inspected,{
+    containerId,publishedPort:port,githubActions:process.env.GITHUB_ACTIONS,
+  });
+  expectedServerPort = "5432";
+}
 const identity = scalar("SELECT current_database()||'|'||host(inet_server_addr())||'|'||inet_server_port()||'|'||current_setting('server_version_num')");
-assert.match(identity, new RegExp("^" + database + "\\|127\\.0\\.0\\.1\\|" + port + "\\|(16|17)\\d{4}$"));
+const identityParts = identity.split("|");
+assert.equal(identityParts.length,4,"Unexpected PostgreSQL server identity");
+assert.equal(identityParts[0],database,"Only the disposable test database is allowed");
+assert(expectedAddresses.has(identityParts[1]),"PostgreSQL server address must match loopback or the exact inspected CI container");
+assert.equal(identityParts[2],expectedServerPort,"Unexpected PostgreSQL server port");
+assert.match(identityParts[3],/^(16|17)\d{4}$/,"Only PostgreSQL 16/17 are supported for this isolated suite");
 assert.equal(scalar("SELECT count(*) FROM pg_namespace WHERE nspname='sport_center'"), "0",
   "Use a fresh isolated test database; this runner never replaces an existing schema");
 assert.equal(scalar("SELECT count(*) FROM pg_roles WHERE rolname IN ('sport_center_app','x904_stage_untrusted_test')"), "2",
