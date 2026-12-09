@@ -7,10 +7,10 @@ const ui = readFileSync(resolve(process.cwd(), "../sport-center/src/pages/admin/
 describe("admin booking status and notes safety contract", () => {
   test("notes-only PATCH does not trigger booking status or finance workflows", () => {
     const notesStart = route.indexOf("// Notes-only must never masquerade");
-    const cancellationStart = route.indexOf("// Universal cancellation path", notesStart);
+    const refundStart = route.indexOf("// Refund requires", notesStart);
     expect(notesStart).toBeGreaterThan(0);
-    expect(cancellationStart).toBeGreaterThan(notesStart);
-    const path = route.slice(notesStart, cancellationStart);
+    expect(refundStart).toBeGreaterThan(notesStart);
+    const path = route.slice(notesStart, refundStart);
     expect(path).toContain("if (!status && adminNotes !== undefined && !hasAdditionalChargesUpdate)");
     expect(path).toContain(".set({ adminNotes, updatedAt: new Date() })");
     expect(path).toContain("bookingHistoryTable");
