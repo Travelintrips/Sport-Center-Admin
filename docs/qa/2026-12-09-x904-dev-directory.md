@@ -50,6 +50,10 @@ Main integration retains commit `ac76dc5caf7cfba4fb2e87775d5716851f8ae293` (PR #
 
 The original failed runs are retained separately. They exposed test-fixture incompatibilities when combining the existing access controls with the newly merged refund tests. The final fixtures perform the required HTTP handover, respect the existing current-day VIS policy and preserve genuine PostgreSQL transaction-time semantics for financial tests. No production policy or accounting assertion is weakened.
 
+## Initial CI correction
+
+The first consolidated head, `4b6f6c138876bcdeef9157b0dcc053edcdf41203`, passed the 207-case PostgreSQL pipeline, six Sport Center CI jobs, isolated build and DEV smoke. Two workflows stopped on the same pre-existing source-string assertion: a comma-space difference in the unchanged `bookingEligible` expression. The assertion now accepts whitespace while requiring the same statuses and expression. No production code changed. The exact affected workflow gate passed 16/16 locally, and the associated reservation contract passed 20/20; original failed CI runs remain available.
+
 ## Native DEV read verification before rollout
 
 The exact candidate SQL was executed inside a read-only transaction as the existing `sc_booking_dev_737` runtime role, using verified TLS:
