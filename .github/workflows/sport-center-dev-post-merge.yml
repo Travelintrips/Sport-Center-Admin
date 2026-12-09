@@ -11,11 +11,10 @@ concurrency:
 
 jobs:
   migrate-dev:
-    name: Rebuild native modules and migrate DEV
+    name: Verify shared DEV SQL integrity
     runs-on: ubuntu-latest
     env:
-      SUPABASE_DATABASE_URL_DEV: ${{ secrets.SUPABASE_DATABASE_URL_DEV }}
-      SESSION_SECRET: ${{ secrets.SESSION_SECRET_TEST }}
+      PARITY_TARGET: DEV
 
     steps:
       - name: Checkout
@@ -39,19 +38,36 @@ jobs:
         run: pnpm --filter @workspace/api-server rebuild sharp
 
       - name: Require DEV database secret
+        env:
+          SUPABASE_DATABASE_URL_DEV: ${{ secrets.SUPABASE_DATABASE_URL_DEV }}
         run: |
           if [ -z "$SUPABASE_DATABASE_URL_DEV" ]; then
             echo "::error::SUPABASE_DATABASE_URL_DEV is not configured in GitHub Actions"
             exit 1
           fi
 
-      - name: Verify pinned PROD parity guard unit tests
+      - name: Verify strict parity and shared-DEV integrity tests
         run: pnpm --filter @workspace/scripts run parity:dev:test
 
-      - name: Apply idempotent DEV migrations
+      - name: Inspect shared DEV before any migration
+        id: preflight
+        env:
+          SUPABASE_DATABASE_URL_DEV: ${{ secrets.SUPABASE_DATABASE_URL_DEV }}
+        run: pnpm --filter @workspace/scripts run shared-dev:integrity:verify
+
+      - name: Apply idempotent DEV migrations only to the strict baseline
+        if: steps.preflight.outputs.shared_dev_integrity == 'true' && steps.preflight.outputs.strict_prod_parity == 'true' && steps.preflight.outputs.automatic_migrations_allowed == 'true'
+        env:
+          SUPABASE_DATABASE_URL_DEV: ${{ secrets.SUPABASE_DATABASE_URL_DEV }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET_TEST }}
         run: pnpm --filter scripts migrate:dev
 
-      - name: Fail release on DEV drift from audited PROD SQL
+      - name: Preserve the registered DEV staging candidate
+        if: steps.preflight.outputs.known_dev_migration == 'true'
+        run: echo "::notice::HELD_SHARED_DEV_CANDIDATE — generic migrations were not run; application compatibility and PROD release are not authorized by this integrity check."
+
+      - name: Verify shared DEV integrity after the migration decision
+        if: always() && steps.preflight.outcome == 'success'
         env:
-          PARITY_TARGET: DEV
-        run: pnpm --filter @workspace/scripts run parity:dev:verify
+          SUPABASE_DATABASE_URL_DEV: ${{ secrets.SUPABASE_DATABASE_URL_DEV }}
+        run: pnpm --filter @workspace/scripts run shared-dev:integrity:verify
