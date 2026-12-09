@@ -21,6 +21,16 @@ const activationClockMigration = readFileSync("migrations/20261102_x904_nonmembe
 const businessHoursMigration = readFileSync("migrations/20261105_x904_nonmember_2300_wib_cutoff.sql","utf8");
 const liveAccessIndexMigration = readFileSync("migrations/20261107_x904_review_required_not_live.sql","utf8");
 
+// Compose the actual latest trigger and handover guard. A legacy pre-patched
+// fixture missed the Nov16 full replacement that removed the Admin VIS gate.
+const verifiedPinPaymentMigration = readFileSync("migrations/20261116_x904_verified_self_pin_auto_payment.sql", "utf8").replace(/\r\n/g, "\n");
+const adminVisPaymentGuardMigration = readFileSync("migrations/20261209122440_x904_admin_vis_gate_after_verified_pin.sql", "utf8").replace(/\r\n/g, "\n");
+async function installCurrentPaymentTrigger(): Promise<void> {
+  await run(verifiedPinPaymentMigration);
+  await run(adminVisPaymentGuardMigration);
+}
+
+
 beforeAll(async () => {
   await run("CREATE SCHEMA sport_center");
   await run(`CREATE TABLE sport_center.users(id int primary key,name text,registration_source text,account_status text,email text,password_hash text);
@@ -41,6 +51,7 @@ beforeAll(async () => {
   await run(activationClockMigration);
   await run(businessHoursMigration);
   await run(liveAccessIndexMigration);
+  await installCurrentPaymentTrigger();
   // Supabase roles are absent from bare PostgreSQL; create only in isolated fixture.
   await run("CREATE ROLE anon");
   await run("CREATE ROLE authenticated");
@@ -109,9 +120,7 @@ test("ADMIN LAPANGAN E2E: paid VIS stays closed before physical handover; activa
     // The shared isolated fixture seeds an unrelated unpaid VIS001 record (#9001).
     // Release only that synthetic fixture so this case tests a separate booking.
     await run("UPDATE sport_center.x904_nonmember_daily_access SET access_state='expired' WHERE booking_id=9001 AND access_state='pending'");
-    // Reuse only the DEV-confirmed payment trigger; never touch actual production.
-    const devTrigger = readFileSync("../../scripts/fixtures/20261110_admin_vis_dev_payment_trigger.sql","utf8");
-    await run(devTrigger);
+    await installCurrentPaymentTrigger();
     await run(`INSERT INTO sport_center.sport_bookings (id,booking_date,start_time,source,status,order_number,customer_name,grand_total,total_price)
       VALUES (9801,'2026-11-06','06:00','admin','confirmed','TEST-ADMIN-9801','VIS 001',30000,30000);
       INSERT INTO sport_center.x904_nonmember_daily_access
@@ -227,7 +236,7 @@ test("ADMIN LAPANGAN HTTP: actual VIS handover rejects invalid requests and rele
   const app=express();
   app.use(express.json()); app.use("/api",bookingsRouter);
   const request=supertest(app);
-  await run(readFileSync("../../scripts/fixtures/20261110_admin_vis_dev_payment_trigger.sql","utf8"));
+  await installCurrentPaymentTrigger();
   const id=9811,pay=9811;
   const dateParts=new Intl.DateTimeFormat("en-CA",{
     timeZone:"Asia/Jakarta",year:"numeric",month:"2-digit",day:"2-digit"
@@ -306,7 +315,7 @@ test("ADMIN LAPANGAN HTTP: actual VIS handover rejects invalid requests and rele
 test("ADMIN LAPANGAN EXPIRY: never handed-over paid VIS closes after booking day without X904 commands", async () => {
   process.env.GYM_X904_NONMEMBER_ONLY_PIN="15";
   try {
-    await run(readFileSync("../../scripts/fixtures/20261110_admin_vis_dev_payment_trigger.sql","utf8"));
+    await installCurrentPaymentTrigger();
     await run(`INSERT INTO sport_center.sport_bookings
       (id,booking_date,start_time,source,status,order_number,customer_name,grand_total,total_price)
       VALUES(9901,'2026-11-06','06:00','admin','confirmed','ADMIN-EXPIRY-9901','VIS 006',30000,30000);
@@ -447,7 +456,7 @@ test("ADMIN LAPANGAN HTTP: physical VIS return requires matching X904 suspend AC
 test("ADMIN LAPANGAN PAYMENT GATE: partial and duplicate confirmed receipts cannot activate PIN", async () => {
   const at=new Date("2026-11-06T01:00:00Z");
   await run("DELETE FROM sport_center.gym_x904_access_snapshots WHERE observed_at > $1",[at]);
-  await run(readFileSync("../../scripts/fixtures/20261110_admin_vis_dev_payment_trigger.sql","utf8"));
+  await installCurrentPaymentTrigger();
   await run(`INSERT INTO sport_center.sport_bookings
     (id,booking_date,start_time,source,status,order_number,customer_name,total_price,grand_total)
     VALUES(9820,'2026-11-06','06:00','admin','confirmed','CI-ADMIN-PARTIAL','TEST 606',30000,30000),
