@@ -37,6 +37,7 @@ import { getFacilityImage } from "@/lib/utils";
 import { useLang } from "@/lib/i18n";
 import { useCart } from "@/lib/cart";
 import { useToast } from "@/hooks/use-toast";
+import { gymAdmissionBookingUrl } from "@/lib/gymBookingNavigation";
 
 const MULTIGUNA_ACTIVITIES = [
   { value: "futsal", label: "Futsal", icon: "⚽" },
@@ -70,7 +71,7 @@ export default function FacilityDetail() {
   const [, setLocation] = useLocation();
   const facilityId = params?.id ? parseInt(params.id) : 0;
 
-  const { data: meData } = useGetMe({ query: { retry: false, queryKey: getGetMeQueryKey() } });
+  const { data: meData, isLoading: isLoadingAccount } = useGetMe({ query: { retry: false, queryKey: getGetMeQueryKey() } });
   const isOperationalAccount =
     !!meData && OPERATIONAL_BOOKING_ROLES.has((meData as { role?: string }).role ?? "");
 
@@ -164,6 +165,12 @@ export default function FacilityDetail() {
 
   const handleBook = () => {
     if (!facility || !date) return;
+
+    if (isGymFacility && (meData as { accountType?: string } | undefined)?.accountType !== "company") {
+      if (isLoadingAccount) return;
+      setLocation(gymAdmissionBookingUrl(facility.id, formattedDate, meData?.role));
+      return;
+    }
     
     if (isWalkIn) {
       const searchParams = new URLSearchParams({
@@ -614,6 +621,7 @@ export default function FacilityDetail() {
                         className="w-full text-base font-bold h-14 rounded-full shadow-lg shadow-primary/20 transition-all hover:-translate-y-1" 
                         onClick={handleBook}
                         disabled={
+                          (isGymFacility && isLoadingAccount) ||
                           !date || 
                           !hasValidDuration ||
                           (!isWalkIn && !selectedTime) ||
@@ -629,6 +637,13 @@ export default function FacilityDetail() {
                               : t("Lanjut ke Pembayaran", "Continue to Payment"))
                         }
                       </Button>
+
+                      {isGymFacility && (
+                        <Button type="button" variant="outline" className="w-full" disabled={!date || isLoadingAccount}
+                          onClick={() => setLocation(`/booking?${new URLSearchParams({ facilityId: String(facility.id), date: formattedDate, mode: "walk_in", options: "1" }).toString()}`)}>
+                          {t("Tarif AP, Perusahaan, atau Event", "AP, Corporate, or Event Booking")}
+                        </Button>
+                      )}
 
                       {/* Tombol tambah ke keranjang (hanya untuk time_slot) */}
                       {!isWalkIn && (

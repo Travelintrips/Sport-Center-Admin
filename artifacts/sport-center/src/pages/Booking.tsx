@@ -38,6 +38,7 @@ import {
 import { getToken } from "@/lib/auth";
 import { useToast } from "@/hooks/use-toast";
 import { useLang } from "@/lib/i18n";
+import { gymAdmissionBookingUrl } from "@/lib/gymBookingNavigation";
 
 function formatCurrency(n: number) {
   return "Rp " + n.toLocaleString("id-ID");
@@ -353,6 +354,7 @@ export default function Booking() {
 
   // Redirect if missing params
   useEffect(() => {
+    if (isLoadingFacility) return;
     if (search && (!facilityId || !date)) {
       toast({ title: t("Detail booking tidak lengkap", "Incomplete booking details"), description: t("Silakan pilih fasilitas dan waktu terlebih dahulu.", "Please select a facility and time first."), variant: "destructive" });
       setLocation("/facilities");
@@ -362,19 +364,24 @@ export default function Booking() {
       toast({ title: t("Detail booking tidak lengkap", "Incomplete booking details"), description: t("Silakan pilih jam terlebih dahulu.", "Please select a time slot first."), variant: "destructive" });
       setLocation("/facilities");
     }
-  }, [search, facilityId, date, startTime, isWalkIn, setLocation, toast]);
+  }, [search, facilityId, date, startTime, isWalkIn, isLoadingFacility, setLocation, toast]);
 
   // Redirect to login if not authenticated
   useEffect(() => {
-    if (!isLoadingUser && !currentUser) {
+    if (!isLoadingUser && !isLoadingFacility && !currentUser) {
+      if (isGymFacility && queryParams.get("options") !== "1") {
+        setLocation(gymAdmissionBookingUrl(facilityId, date));
+        return;
+      }
       toast({
         title: t("Login diperlukan", "Login required"),
         description: t("Silakan login terlebih dahulu untuk melanjutkan booking.", "Please log in first to continue booking."),
         variant: "destructive",
       });
-      setLocation(`/login?redirect=/booking${search ? "?" + search : ""}`);
+      const redirect = `/booking${search ? "?" + search : ""}`;
+      setLocation(`/login?${new URLSearchParams({ redirect }).toString()}`);
     }
-  }, [isLoadingUser, currentUser, setLocation, toast, search]);
+  }, [isLoadingUser, isLoadingFacility, isGymFacility, facilityId, date, currentUser, setLocation, toast, search]);
 
   // --- Validate coupon ---
   const validateCoupon = async () => {
@@ -420,6 +427,10 @@ export default function Booking() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!facilityId || !date) return;
+    if (isGymFacility && bookingMode === "umum" && !isCompanyBilling && !isCompanyAccount) {
+      setLocation(gymAdmissionBookingUrl(facilityId, date, currentUser?.role));
+      return;
+    }
     if (!isWalkIn && (!startTime || !duration)) return;
     if (isCustomPriceFacility && (!customPrice || Number(customPrice) <= 0)) {
       toast({
@@ -793,6 +804,18 @@ export default function Booking() {
         <h1 className="text-3xl md:text-4xl font-black tracking-tight">{t("Checkout", "Checkout")}</h1>
         <p className="text-muted-foreground">{t("Lengkapi detail booking kamu di bawah ini.", "Complete your booking details below.")}</p>
       </div>
+
+      {isGymFacility && bookingMode === "umum" && !isCompanyBilling && !isCompanyAccount && (
+        <Card className="mb-6 border-primary/30">
+          <CardContent className="space-y-3 pt-6">
+            <p className="font-semibold">{t("Tiket harian Gym menggunakan identitas PIN atau kartu VIS.", "Gym day admission requires a PIN or VIS card identity.")}</p>
+            <p className="text-sm text-muted-foreground">{t("Lanjutkan ke formulir Gym untuk memilih identitas dan mencatat pembayaran.", "Continue to the Gym form to select an identity and record payment.")}</p>
+            <Button type="button" onClick={() => setLocation(gymAdmissionBookingUrl(facilityId, date, currentUser?.role))}>
+              {t("Lanjutkan Booking Gym", "Continue Gym Booking")}
+            </Button>
+          </CardContent>
+        </Card>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Left - Form */}

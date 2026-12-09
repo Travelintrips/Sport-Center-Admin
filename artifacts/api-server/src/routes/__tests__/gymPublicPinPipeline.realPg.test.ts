@@ -14,6 +14,10 @@ import pg from "pg";
 import { readFileSync, writeFileSync } from "node:fs";
 import { installIsolatedPostgresClock } from "../../test/isolatedPostgresClock.js";
 import { randomUUID } from "node:crypto";
+import { registerWaBookingApprovalRegressionTests } from "./waBookingApproval.regressions";
+import { registerGymIdentityEntryRegressionTests } from "./gymIdentityEntry.regressions";
+import { registerBookingPrivacyTests } from "./bookingPrivacy.regressions";
+import { registerPaymentSubmissionRegressionTests } from "./paymentSubmission.regressions";
 import { processX904NonmemberDailyAccess } from "../../services/x904NonmemberDailyAccessWorker";
 import {
   pool as appPool,
@@ -63,6 +67,11 @@ suite(
   "PIN payment and access pipeline: real HTTP, triggers, RLS and worker",
   () => {
     let request: any;
+    registerWaBookingApprovalRegressionTests({ pool, request: () => request });
+    registerGymIdentityEntryRegressionTests({ pool, request: () => request });
+    registerPaymentSubmissionRegressionTests({ pool, request: () => request });
+    registerBookingPrivacyTests({ pool, request: () => request, submitGuest: () => submit(),
+      confirmPayment: (id: number) => confirm(id), setTestTime: (at: Date) => setTestTime(at) });
     let storageFailure = false;
     let scanAmount = 30000;
     let storageCalls = 0;
@@ -127,6 +136,16 @@ suite(
         `CREATE TABLE ${ident(cfg.schema!)}.${ident(cfg.name)} (${columns.join(",")})`,
       );
     }
+    async function ensureFixtureRole(name: string, login = false) {
+      const existing = (await pool.query("SELECT rolcanlogin,rolsuper,rolbypassrls,rolcreatedb,rolcreaterole,rolreplication,rolinherit FROM pg_roles WHERE rolname=$1", [name])).rows[0];
+      if (existing) {
+        if (existing.rolcanlogin !== login || existing.rolsuper || existing.rolbypassrls || existing.rolcreatedb || existing.rolcreaterole || existing.rolreplication || !existing.rolinherit) {
+          throw new Error("ISOLATED_ROLE_ATTRIBUTES_UNSAFE:" + name);
+        }
+        return;
+      }
+      await pool.query(`CREATE ROLE ${ident(name)} ${login ? "LOGIN PASSWORD 'pipeline_local_only'" : "NOLOGIN"} NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT`);
+    }
     beforeAll(async () => {
       const exists = await pool.query(
         "SELECT to_regnamespace('sport_center') AS existing",
@@ -156,9 +175,10 @@ suite(
         auditLogsTable,
       ])
         await makeTable(t);
-      await pool.query(`CREATE ROLE anon; CREATE ROLE authenticated;
-      CREATE ROLE sport_center_app LOGIN PASSWORD 'pipeline_local_only' NOSUPERUSER NOBYPASSRLS;
-      CREATE TABLE public.companies(id int primary key,code text,name text,company_name text,is_active boolean);
+      await ensureFixtureRole("anon");
+      await ensureFixtureRole("authenticated");
+      await ensureFixtureRole("sport_center_app", true);
+      await pool.query(`CREATE TABLE public.companies(id int primary key,code text,name text,company_name text,is_active boolean);
       INSERT INTO public.companies VALUES(5,'CST','TEST MERCHANT','TEST MERCHANT',true);
       INSERT INTO sport_center.sport_settings(bank_account,app_url) VALUES('TEST-ACCOUNT','https://isolated.invalid');
       INSERT INTO sport_center.facility_company_mappings(facility_id,company_id,effective_from) VALUES(6,5,'2026-01-01');
@@ -283,6 +303,12 @@ suite(
           scannedAt: new Date().toISOString(),
         })),
       }));
+      jest.unstable_mockModule("../../lib/paymentOcr.js", () => ({
+        readPaymentProofOcr: jest.fn(async () => ({
+          ocrName: null, ocrAmount: null, ocrDate: null, ocrRaw: null,
+          paymentMethodDetection: { highConfidence: false, paymentMethod: null, confidence: 0, signals: [], matchedTerms: [] },
+        })),
+      }));
       const storage = await import("../storage.js");
       jest.unstable_mockModule("../storage.js", () => ({
         ...storage,
@@ -343,6 +369,8 @@ suite(
       app.use("/api", payments);
       const { default: bookings } = await import("../bookings.js");
       app.use("/api", bookings);
+      const { default: legacyBookings } = await import("../sportCenterBookings.js");
+      app.use("/api", legacyBookings);
       const { default: bookingRefunds } = await import("../bookingRefunds.js");
       app.use("/api", bookingRefunds);
       const { default: cancellations } = await import("../cancellations.js");
@@ -1705,6 +1733,51 @@ suite(
           else expect(await grant(id)).toMatchObject({verification_state:"verified",access_state:"pending",activated_at:null});
           expect(await commands()).toHaveLength(0);
         });
+        test("Admin VIS handover rolls back custody when grant verification UPDATE affects zero rows",async()=>{
+          const id=await matrixCheckout(variants[1]);
+          const before={
+            booking:await matrixBooking(id),payment:await payment(id),access:await grant(id),
+            commands:await commands(),counts:await counts(),
+          };
+          expect(before.access).toMatchObject({verification_state:"pending",access_state:"pending",activated_at:null});
+          const custody=()=>pool.query("SELECT * FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1",[id]);
+          expect((await custody()).rows).toHaveLength(0);
+          // Reproduce a zero-row UPDATE after successful custody INSERT under
+          // the real application role, without weakening any production RLS.
+          await pool.query(`CREATE FUNCTION sport_center.isolated_suppress_admin_vis_handover()
+            RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`);
+          try {
+            await pool.query(`CREATE TRIGGER isolated_suppress_admin_vis_handover
+              BEFORE UPDATE OF verification_state ON sport_center.x904_nonmember_daily_access
+              FOR EACH ROW WHEN (OLD.booking_id=${id}
+                AND OLD.verification_state='pending' AND NEW.verification_state='verified')
+              EXECUTE FUNCTION sport_center.isolated_suppress_admin_vis_handover()`);
+            const response=await request.post("/api/bookings/"+id+"/x904-admin-card-handover")
+              .set("Authorization","Bearer "+matrixAdminToken)
+              .send({identityChecked:true,physicalCardHandedOver:true});
+            expect(response.status).toBe(503);
+            expect(response.body.success).toBeUndefined();
+            expect((await custody()).rows).toHaveLength(0);
+            expect({
+              booking:await matrixBooking(id),payment:await payment(id),access:await grant(id),
+              commands:await commands(),counts:await counts(),
+            }).toEqual(before);
+            expect((await pool.query("SELECT count(*)::int AS n FROM sport_center.audit_logs WHERE entity='booking' AND entity_id=$1 AND action='GYM_ADMIN_BOOKING_CARD_PHYSICAL_HANDOVER'",[id])).rows[0].n).toBe(0);
+          } finally {
+            await pool.query("DROP TRIGGER IF EXISTS isolated_suppress_admin_vis_handover ON sport_center.x904_nonmember_daily_access");
+            await pool.query("DROP FUNCTION IF EXISTS sport_center.isolated_suppress_admin_vis_handover()");
+          }
+          // The failed attempt leaves no false custody claim that could block
+          // a legitimate retry after the database can authorize the transition.
+          const retry=await request.post("/api/bookings/"+id+"/x904-admin-card-handover")
+            .set("Authorization","Bearer "+matrixAdminToken)
+            .send({identityChecked:true,physicalCardHandedOver:true});
+          expect({status:retry.status,error:retry.body.error}).toEqual({status:200,error:undefined});
+          expect((await custody()).rows).toHaveLength(1);
+          expect((await custody()).rows[0]).toMatchObject({state:"collected",collected_at:expect.any(Date)});
+          expect(await grant(id)).toMatchObject({verification_state:"verified",access_state:"pending",activated_at:null});
+          expect(await commands()).toHaveLength(0);
+        });
         test("Admin VIS handover rejects a cross-day booking with otherwise fresh machine evidence",async()=>{
           const id=await matrixCheckout(variants[1]);
           const before=await grant(id);
@@ -2850,7 +2923,7 @@ suite(
           await pool.query(readFileSync(commandCancellationMigration, "utf8"));
           // Model another application writer with existing source/mirror access,
           // but no access to private refund requests or recipient account data.
-          await pool.query("CREATE ROLE isolated_refund_legacy_writer NOLOGIN NOSUPERUSER NOBYPASSRLS");
+          await ensureFixtureRole("isolated_refund_legacy_writer");
           await pool.query("GRANT USAGE ON SCHEMA sport_center,public TO isolated_refund_legacy_writer");
           for (const table of ["sport_center.sport_bookings", "sport_center.sport_payments", "sport_center.bank_mutations",
             "sport_center.booking_groups", "public.sport_bookings", "public.sport_payments"]) {

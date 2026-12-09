@@ -15,6 +15,7 @@ import { eq, sql } from "drizzle-orm";
 import { logger } from "../lib/logger";
 import { getPaymentCallbackUrl } from "../lib/appUrl";
 import { authMiddleware, adminMiddleware } from "../lib/auth";
+import { requireBookingActorAccess, bookingReadHeaders } from "../lib/bookingReadAccess";
 import {
   loadPaylabsConfigFromDb,
   getPaylabsConfig,
@@ -711,7 +712,7 @@ router.get("/paylabs/config", async (_req, res) => {
 
 // ─── POST /api/paylabs/create-payment ────────────────────────────────────────
 
-router.post("/paylabs/create-payment", async (req, res) => {
+router.post("/paylabs/create-payment", authMiddleware, async (req, res) => {
   const { bookingId, paymentMethod = "qris" } = req.body as {
     bookingId: number;
     paymentMethod?: string;
@@ -726,6 +727,7 @@ router.post("/paylabs/create-payment", async (req, res) => {
     .where(eq(bookingsTable.id, Number(bookingId))).limit(1);
 
   if (!booking) { res.status(404).json({ error: "Booking not found" }); return; }
+  if (!await requireBookingActorAccess(req, res, booking)) return;
   if (!["pending_payment", "waiting_confirmation"].includes(booking.status ?? "")) {
     res.status(409).json({ error: `Booking status "${booking.status}" tidak memerlukan pembayaran gateway` });
     return;
@@ -1518,8 +1520,8 @@ router.post("/paylabs/reconcile", authMiddleware, adminMiddleware, async (req, r
 
 // ─── GET /api/paylabs/status/:tradeNo ────────────────────────────────────────
 
-router.get("/paylabs/status/:tradeNo", async (req, res) => {
-  const { tradeNo } = req.params;
+router.get("/paylabs/status/:tradeNo", authMiddleware, async (req, res) => {
+  const tradeNo = String(req.params.tradeNo);
   try {
     await ensureTransactionsTable();
     const rows = await db.execute(sql.raw(
@@ -1527,6 +1529,13 @@ router.get("/paylabs/status/:tradeNo", async (req, res) => {
     ));
     const local = (rows as any).rows?.[0] ?? (rows as any)[0];
 
+    if (!local || !Number.isSafeInteger(Number(local.booking_id))) {
+      res.status(404).json({ error: "Payment not found" }); return;
+    }
+    const [booking] = await db.select().from(bookingsTable).where(eq(bookingsTable.id, Number(local.booking_id))).limit(1);
+    if (!booking) { res.status(404).json({ error: "Booking not found" }); return; }
+    if (!await requireBookingActorAccess(req, res, booking)) return;
+    bookingReadHeaders(res);
     const localStatus = String(local?.status ?? "").toUpperCase();
     if (shouldSkipPaylabsInquiry(localStatus)) {
       return res.json({ local: local ?? null, paylabs: null, paylabsOk: false, inquirySkipped: true });

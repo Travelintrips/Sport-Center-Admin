@@ -19,6 +19,7 @@ import { logger } from "./logger";
 import { completeBooking } from "./bookingLifecycle";
 import { hasBookingSessionEnded } from "./bookingLifecycleRules";
 import { getBaseUrl } from "./appUrl";
+import { bookingStatusUrl } from "./bookingTicket";
 import { sendInvoiceToCustomer, sendGroupInvoiceToCustomer } from "./invoiceDelivery";
 
 function getWIBNow(): Date {
@@ -439,7 +440,7 @@ async function sendDayOfReminder(): Promise<void> {
         .set({ reminderDaySentAt: new Date() })
         .where(eq(bookingsTable.id, booking.id));
 
-      const statusUrl = `${appUrl}/status/${booking.orderNumber}`;
+      const statusUrl = bookingStatusUrl(appUrl, booking.orderNumber);
       const facilityInfo = facilityMap[booking.facilityId] ?? { name: "", category: "", bookingMode: "" };
       const facilityName = facilityInfo.name;
       const isGymBooking =

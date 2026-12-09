@@ -32,6 +32,7 @@ interface OcrPreview {
 
 interface ActionInfo {
   action: string;
+  statusUrl: string;
   booking: {
     orderNumber: string;
     customerName: string;
@@ -225,7 +226,7 @@ export default function WaProofUpload() {
               </p>
             </div>
             <a
-              href={`/status/${orderNumber}`}
+              href={info?.statusUrl}
               className="block w-full bg-orange-500 hover:bg-orange-600 text-white font-bold py-3 px-4 rounded-lg text-sm transition-colors">
               🔍 Cek Status Booking
             </a>

@@ -4,7 +4,7 @@ import { releaseExpiredUnusedVisReservations } from "./x904VisUnusedReservationC
 import { auditPaidGymEntitlementConsistency } from "./x904PaidGymConsistencyAudit";
 import { processPaidVisRecoveryCycle } from "./x904PaidVisRecoveryCycle";
 import { sql } from "drizzle-orm";
-import { isX904AutoSuspendExempt, x904NonmemberOpeningHours, x904NonmemberEffectiveExpiry, x904NonmemberSameWibDate } from "./x904NonmemberAccessPolicy";
+import { isX904AutoSuspendExempt, x904NonmemberOpeningHours, x904NonmemberEffectiveExpiry, x904NonmemberSameWibDate, X904_GYM_OPEN_HOUR_WIB } from "./x904NonmemberAccessPolicy";
 import { x904AutomaticCommandKey } from "./x904AutomationDecision";
 import { expireUnusedAdminVisGrants } from "./x904AdminVisPendingExpiry";
 
@@ -573,6 +573,14 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         console.warn("[x904-nonmember] booking schedule invalid; access held", JSON.stringify({accessId:Number(a.access_id)}));
         return;
       }
+      // Waiting for the booked day or its opening hour is not an authorization
+      // failure. Keep an unactivated pending grant eligible for a later tick;
+      // review-required grants are never promoted here. Revocations and already
+      // activated grants still take the ordinary guarded closing path.
+      const bookingOpensAt = x904NonmemberScheduledStart(a.booking_date,
+        `${String(X904_GYM_OPEN_HOUR_WIB).padStart(2, "0")}:00`);
+      if (!closingAccess && a.activated_at == null && a.access_state === "pending" &&
+          bookingOpensAt !== null && now.getTime() < bookingOpensAt) return;
       // A verified, paid Gym admission uses its booked WIB DATE rather than the
       // displayed one-hour slot. The slot remains useful for arrival planning,
       // but a later arrival on that date is not automatically denied.

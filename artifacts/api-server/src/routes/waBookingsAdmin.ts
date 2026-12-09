@@ -25,6 +25,7 @@ import {
 } from "../lib/notifications";
 import { sendRekapPemakaianToAdmin } from "../lib/rekapPemakaian";
 import { getBaseUrl } from "../lib/appUrl";
+import { bookingStatusUrl } from "../lib/bookingTicket";
 import { ensurePaymentBankAccount, resolveRequiredPaymentEnrichment } from "../lib/paymentEnrichment";
 import { createPaymentProviderId, createPaymentProviderOrderId, normalizeProviderName } from "../lib/paymentMetadata";
 import { resolveGymGuestName } from "../services/x904GymGuestNameRouting";
@@ -397,7 +398,7 @@ router.post("/admin/wa-bookings/:orderNumber/approve", adminMiddleware, async (r
     endTime: booking.endTime,
     totalPrice: amountToPay.toLocaleString("id-ID"),
     paymentDeadline: deadlineStr,
-    statusUrl: `${await getBaseUrl()}/status/${booking.orderNumber}`,
+    statusUrl: bookingStatusUrl(await getBaseUrl(), booking.orderNumber),
     uploadProofUrl: `${await getBaseUrl()}/bukti/${proofToken}`,
     bankName: settings?.bankName ?? "",
     bankAccount: settings?.bankAccount ?? "",
@@ -653,7 +654,7 @@ router.post("/admin/wa-bookings/:orderNumber/resend", adminMiddleware, async (re
       endTime: booking.endTime,
       totalPrice: amountToPay.toLocaleString("id-ID"),
       paymentDeadline: deadline,
-      statusUrl: `${await getBaseUrl()}/status/${booking.orderNumber}`,
+      statusUrl: bookingStatusUrl(await getBaseUrl(), booking.orderNumber),
       uploadProofUrl: `${await getBaseUrl()}/bukti/${proofToken}`,
       bankName: settings?.bankName ?? "",
       bankAccount: settings?.bankAccount ?? "",
@@ -670,7 +671,7 @@ router.post("/admin/wa-bookings/:orderNumber/resend", adminMiddleware, async (re
       startTime: booking.startTime,
       endTime: booking.endTime,
       totalPrice: Number(booking.totalPrice).toLocaleString("id-ID"),
-      statusUrl: `${await getBaseUrl()}/status/${booking.orderNumber}`,
+      statusUrl: bookingStatusUrl(await getBaseUrl(), booking.orderNumber),
     });
     sentTo = "customer (konfirmasi booking)";
   } else {
@@ -722,7 +723,7 @@ router.post("/admin/wa-bookings/:orderNumber/auto-allocate-vis", adminMiddleware
           userName: adminEmail,
           after: { cardCode: assigned.cardCode, state: assigned.state, payment: "manual_admin_confirmed", bankReference: String(req.body?.officialBankReference ?? "").trim().toUpperCase(), fundsConfirmedBy: adminEmail },
         });
-        const statusUrl = `${await getBaseUrl()}/status/${booking.orderNumber}`;
+        const statusUrl = bookingStatusUrl(await getBaseUrl(), booking.orderNumber);
         // Failure of WhatsApp dispatch must never duplicate the reservation.
         notifyGymVisitorCardReserved({
           bookingId: booking.id, orderNumber: booking.orderNumber,

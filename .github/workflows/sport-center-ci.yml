@@ -285,6 +285,12 @@ jobs:
       - name: Booking CSV regression contracts (no production access)
         run: node --test scripts/booking-csv-regression.test.mjs
 
+      - name: Gym identity navigation regression
+        run: node --experimental-strip-types --test artifacts/sport-center/src/lib/gymBookingNavigation.test.ts
+
+      - name: Legacy invoice migration recovery regression (isolated adapters)
+        run: node --test scripts/migrate_legacy_invoice_pdfs.test.mjs
+
       - name: Booking table QRIS net-total regression (read-only)
         run: node --experimental-strip-types --test scripts/booking-table-qris-mdr.test.mjs
 
@@ -547,6 +553,11 @@ jobs:
           pnpm --filter @workspace/api-server exec node --experimental-vm-modules
           ./node_modules/jest/bin/jest.js --runInBand
           src/routes/__tests__/gymPublicPinPipeline.realPg.test.ts
+      - name: SC1851 incident correction rollback and idempotency (isolated PostgreSQL 17)
+        env:
+          SC1851_REPAIR_TESTS: enabled
+          SC1851_REPAIR_TEST_DATABASE_URL: postgresql://postgres:pipeline_ci_only@127.0.0.1:55444/sc1851_repair_isolated
+        run: node --test scripts/repair-sc1851-paid-status.realPg.test.mjs
 
   qris-correction-886-real-postgres:
     name: Issue 886 — Owner-approved DEV executor isolated PostgreSQL

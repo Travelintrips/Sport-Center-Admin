@@ -1,7 +1,8 @@
 import { Router } from "express";
 import { db, bookingsTable, bookingExtensionRequestsTable, facilitiesTable, bookingHistoryTable, paymentsTable, usersTable } from "@workspace/db";
 import { eq, and, not, inArray } from "drizzle-orm";
-import { adminMiddleware } from "../lib/auth";
+import { adminMiddleware, authMiddleware } from "../lib/auth";
+import { hasBookingReadCredential, requireBookingReadAccess, requireBookingActorAccess } from "../lib/bookingReadAccess";
 import { logAudit, getClientInfo, getUserFromReq } from "../lib/auditLog";
 import {
   recordTaxTransaction,
@@ -28,6 +29,7 @@ function addHours(time: string, hours: number): string {
 // GET /bookings/:id/extend-options — available extension hours (no conflict, ≤5h, within close time)
 router.get("/bookings/:id/extend-options", async (req, res) => {
   try {
+    if (!hasBookingReadCredential(req, res)) return;
     const bookingId = parseInt(String(req.params.id));
     const [booking] = await db.select().from(bookingsTable).where(eq(bookingsTable.id, bookingId)).limit(1);
     if (!booking) { res.status(404).json({ error: "Booking tidak ditemukan" }); return; }
@@ -35,6 +37,7 @@ router.get("/bookings/:id/extend-options", async (req, res) => {
     const [facility] = await db.select().from(facilitiesTable).where(eq(facilitiesTable.id, booking.facilityId)).limit(1);
     if (!facility) { res.status(404).json({ error: "Fasilitas tidak ditemukan" }); return; }
 
+    if (!await requireBookingReadAccess(req, res, booking)) return;
     const closeMinutes = timeToMinutes(facility.closeTime);
     const existingBookings = await db.select().from(bookingsTable)
       .where(and(
@@ -72,7 +75,7 @@ router.get("/bookings/:id/extend-options", async (req, res) => {
 });
 
 // POST /bookings/:id/extend — customer requests time extension
-router.post("/bookings/:id/extend", async (req, res) => {
+router.post("/bookings/:id/extend", authMiddleware, async (req, res) => {
   try {
     const bookingId = parseInt(String(req.params.id));
     const { extraHours, reason } = req.body;
@@ -85,6 +88,7 @@ router.post("/bookings/:id/extend", async (req, res) => {
     const [booking] = await db.select().from(bookingsTable).where(eq(bookingsTable.id, bookingId)).limit(1);
     if (!booking) { res.status(404).json({ error: "Booking tidak ditemukan" }); return; }
 
+    if (!await requireBookingActorAccess(req, res, booking)) return;
     if (!["pending_payment", "confirmed", "paid", "waiting_confirmation"].includes(booking.status)) {
       res.status(400).json({ error: `Booking berstatus '${booking.status}' tidak dapat diperpanjang` });
       return;

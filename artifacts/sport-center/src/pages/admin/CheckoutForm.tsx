@@ -8,7 +8,7 @@ import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useListFacilities, useListCustomers } from "@workspace/api-client-react";
 import { useToast } from "@/hooks/use-toast";
-import { useLocation } from "wouter";
+import { useLocation, useSearch } from "wouter";
 import { Card, CardContent, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import { BookingFormSection } from "@/components/admin/BookingFormSection";
 import "./CheckoutForm.css";
@@ -129,6 +129,7 @@ function previewGymRenewalPeriod(
 export default function AdminCheckoutForm() {
   const { toast } = useToast();
   const [, setLocation] = useLocation();
+  const initialBookingParams = new URLSearchParams(useSearch());
 
   const [selectedCustomerId, setSelectedCustomerId] = useState("");
   const [customerSearch, setCustomerSearch] = useState("");
@@ -144,7 +145,10 @@ export default function AdminCheckoutForm() {
   const [guestEmail, setGuestEmail] = useState("");
   const [slotOptions, setSlotOptions] = useState<Array<{time: string; available: boolean; reason: string | null}>>([]);
   const [slotState, setSlotState] = useState<"idle" | "loading" | "ready" | "error">("idle");
-  const [selectedFacilityId, setSelectedFacilityId] = useState("");
+  const [selectedFacilityId, setSelectedFacilityId] = useState(() => {
+    const initial = initialBookingParams.get("facilityId") ?? "";
+    return /^[1-9][0-9]*$/.test(initial) ? initial : "";
+  });
   const [selectedActivityType, setSelectedActivityType] = useState("");
   const [x904IdentityType, setX904IdentityType] = useState<"pin" | "card">("card");
   const [x904IdentityValue, setX904IdentityValue] = useState("");
@@ -171,7 +175,10 @@ export default function AdminCheckoutForm() {
   const [x904VerificationError, setX904VerificationError] = useState("");
   const [x904Verifying, setX904Verifying] = useState(false);
   const [startTime, setStartTime] = useState("");
-  const [bookingDay, setBookingDay] = useState("");
+  const [bookingDay, setBookingDay] = useState(() => {
+    const initial = initialBookingParams.get("date") ?? "";
+    return /^\d{4}-\d{2}-\d{2}$/.test(initial) ? initial : "";
+  });
   const [endTime, setEndTime] = useState("");
   const [duration, setDuration] = useState("1");
   const [bookingKind, setBookingKind] = useState("personal");
@@ -326,7 +333,7 @@ export default function AdminCheckoutForm() {
       setX904Verifying(true);
       try {
         const query = new URLSearchParams({ type: x904IdentityType, value: x904IdentityValue.trim() });
-        const response = await fetch("/api/wa/x904-identity?" + query, { signal: controller.signal });
+        const response = await fetch("/api/wa/x904-identity?" + query, { signal: controller.signal, headers: { Authorization: `Bearer ${getToken() ?? ""}` } });
         const data = await response.json();
         if (!response.ok || data.valid !== true || !data.displayName) throw new Error(data.error || "Identitas X904 tidak ditemukan");
         if (!controller.signal.aborted) setX904VerifiedName(data.displayName);

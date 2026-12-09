@@ -199,12 +199,11 @@ router.get("/my-bookings", authMiddleware, async (req, res) => {
     const [user] = await db.select().from(usersTable).where(eq(usersTable.id, userId)).limit(1);
     if (!user) { res.status(401).json({ error: "User not found" }); return; }
 
-    // Cocokkan via customerId ATAU bookedByUserId ATAU customerEmail (case-insensitive)
+    // Ownership is persisted by account ID; an unverified email match is not a claim.
     const bookings = await db.select().from(bookingsTable).where(
       or(
         eq(bookingsTable.customerId, userId),
         eq(bookingsTable.bookedByUserId, userId),
-        user.email ? ilike(bookingsTable.customerEmail, user.email) : undefined,
       )
     );
     const facilities = await db.select().from(facilitiesTable);

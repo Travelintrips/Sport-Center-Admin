@@ -6,6 +6,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { db, auditLogsTable, bookingsTable, facilitiesTable, paymentsTable, paymentAllocationsTable, bookingGroupsTable, bookingHistoryTable, waActionTokensTable, settingsTable, usersTable, blockedSchedulesTable, waBookingSessionsTable } from "@workspace/db";
 import { eq, and, desc, isNotNull, inArray, or, ne, lt, gt, sql } from "drizzle-orm";
 import { createWaToken, verifyWaToken, consumeWaToken, getWaTokenRow } from "../lib/waTokens";
+import { decideWaBookingApproval, readWaBookingApproval, WaBookingApprovalError } from "../services/waBookingApproval";
+import { lockValidatedPaymentSubmission, PaymentSubmissionConflict } from "../services/paymentSubmission";
 import { getBaseUrl } from "../lib/appUrl";
 import {
   parseIntent,
@@ -44,7 +46,10 @@ import { calculatePrice } from "../lib/pricing";
 import { calculateBookingWithholdingTax } from "../lib/tax";
 import { logAudit, logAccountingError } from "../lib/auditLog";
 import { extractBookingDpp, postConfirmedPaymentAccounting } from "../lib/accounting";
-import { hashPassword } from "../lib/auth";
+import { hashPassword, adminMiddleware, authMiddleware } from "../lib/auth";
+import { bookingStatusUrl, bookingInvoiceUrl, createBookingTicket } from "../lib/bookingTicket";
+import { hasBookingReadCredential, requireBookingReadAccess, authorizedBookingReadTicket, readBookingActor, actorMayReadBooking, isBookingOperator, bookingReadHeaders, requireBookingActorAccess } from "../lib/bookingReadAccess";
+import { resolvePublicBookingPayment } from "../lib/publicBookingPayment";
 import { syncBookingToBizportal, syncStatusToBizportal, pushConfirmedPaymentAsBankMutation } from "../lib/bizportalSync";
 import { recordTaxTransaction, resolveCustomerTax } from "../lib/tax";
 import { generateBookingOrderNumber } from "../lib/orderNumber";
@@ -53,7 +58,7 @@ import {
   completeBooking,
   isBookingConfirmableStatus,
 } from "../lib/bookingLifecycle";
-import { ensurePaymentBankAccount, resolveRequiredPaymentEnrichment } from "../lib/paymentEnrichment";
+import { ensurePaymentBankAccount, preparePaymentBankAccountUpdate, resolveRequiredPaymentEnrichment } from "../lib/paymentEnrichment";
 import { createPaymentProviderId, createPaymentProviderOrderId, normalizeProviderName } from "../lib/paymentMetadata";
 import { broadcastAvailabilityChange } from "../lib/supabase";
 import { logger } from "../lib/logger";
@@ -477,9 +482,9 @@ router.get("/wa/facility/:facilityId", async (req, res) => {
 });
 
 // GET /api/wa/customer/check/:phone — cek apakah nomor WA sudah terdaftar
-router.get("/wa/customer/check/:phone", async (req, res) => {
+router.get("/wa/customer/check/:phone", authMiddleware, async (req, res) => {
   try {
-    const cleaned = cleanPhone(req.params.phone);
+    const cleaned = cleanPhone(String(req.params.phone));
     const [user] = await db.select({
       id: usersTable.id,
       name: usersTable.name,
@@ -491,6 +496,12 @@ router.get("/wa/customer/check/:phone", async (req, res) => {
       res.json({ registered: false });
       return;
     }
+    const actor = (req as any).user;
+    if (actor.userId !== user.id && !isBookingOperator(actor)) {
+      res.status(403).json({ error: "Data kontak hanya tersedia bagi pemilik akun atau petugas." });
+      return;
+    }
+    bookingReadHeaders(res);
     res.json({ registered: true, name: user.name, customerCode: user.customerCode, registrationSource: user.registrationSource });
   } catch (err) {
     res.status(500).json({ error: "Internal server error" });
@@ -515,7 +526,6 @@ router.post("/wa/customer/register", async (req, res) => {
     if (existing) {
       res.status(409).json({
         error: "Nomor WhatsApp sudah terdaftar",
-        customerCode: existing.customerCode,
         alreadyRegistered: true,
       });
       return;
@@ -698,7 +708,7 @@ router.post("/wa/webhook-legacy", async (req, res) => {
         const b = bookings[0];
         const [fac] = await db.select({ name: facilitiesTable.name }).from(facilitiesTable)
           .where(eq(facilitiesTable.id, b.facilityId)).limit(1);
-        const statusUrl = `${await getBaseUrl()}/status/${b.orderNumber}`;
+        const statusUrl = bookingStatusUrl(await getBaseUrl(), b.orderNumber);
         await sendWAReply(senderPhone,
           `🔍 *Status Booking Terakhir*\n\n` +
           `Order: *${b.orderNumber}*\n` +
@@ -837,8 +847,9 @@ async function sendWAReply(phone: string, message: string): Promise<void> {
   await sendWAMsg(phone, message, true);
 }
 
-// Public read-only identity lookup. Never creates bookings, payments or X904 commands.
-router.get("/wa/x904-identity", async (req, res) => {
+// Staff-only identity lookup: raw PIN enumeration must not reveal stored names to anonymous clients.
+// No-login guests use the opaque, rate-limited gym-name-route flow instead.
+router.get("/wa/x904-identity", adminMiddleware, async (req, res) => {
   try {
     const type = String(req.query.type ?? "");
     const value = String(req.query.value ?? "").trim().toUpperCase();
@@ -1050,6 +1061,10 @@ router.post("/wa/booking", uploadProof.single("proof"), async (req, res) => {
       bookingCustomerName = verifiedX904Identity.displayName;
     }
     if (x904IdentityType != null || x904IdentityValue != null) {
+      if (!isBookingOperator(await readBookingActor(req))) {
+        res.status(403).json({ error: "Pemilihan identitas X904 memerlukan akun petugas. Pengunjung gunakan alur Booking Gym mandiri." });
+        return;
+      }
       if (!gymWalkIn || !["pin", "card"].includes(String(x904IdentityType))) {
         res.status(400).json({ error: "Identitas X904 hanya berlaku untuk booking Gym." });
         return;
@@ -1414,7 +1429,7 @@ router.post("/wa/booking", uploadProof.single("proof"), async (req, res) => {
 
     // Send WA to customer — kirim grandTotal (termasuk PPN) sebagai jumlah transfer
     const amountToPay = taxCalc.taxAmount > 0 ? taxCalc.grandTotal : totalPrice;
-    const statusUrl = `${bookingBaseUrl}/status/${orderNumber}`;
+    const statusUrl = bookingStatusUrl(bookingBaseUrl, orderNumber);
     const uploadProofUrl = `${bookingBaseUrl}/bukti/${proofToken}`;
 
     const deadlineStr = paymentDeadline.toLocaleString("id-ID", { timeZone: "Asia/Jakarta", hour12: false });
@@ -1463,6 +1478,7 @@ router.post("/wa/booking", uploadProof.single("proof"), async (req, res) => {
     res.status(201).json({
       ...booking,
       publicProofToken: undefined,
+      bookingTicket: createBookingTicket(booking.orderNumber),
       totalPrice: Number(booking.totalPrice),
       discountAmount: Number(booking.discountAmount),
       facilityName: facility.name,
@@ -1501,21 +1517,53 @@ router.post("/wa/booking", uploadProof.single("proof"), async (req, res) => {
 // GET /api/wa/status/:orderNumber — public booking status
 router.get("/wa/status/:orderNumber", async (req, res) => {
   try {
+    if (!hasBookingReadCredential(req, res)) return;
     const [booking] = await db.select().from(bookingsTable)
       .where(eq(bookingsTable.orderNumber, req.params.orderNumber)).limit(1);
     if (!booking) { res.status(404).json({ error: "Booking tidak ditemukan" }); return; }
 
     const [facility] = await db.select().from(facilitiesTable)
       .where(eq(facilitiesTable.id, booking.facilityId)).limit(1);
-    const [payment] = await db.select().from(paymentsTable)
-      .where(eq(paymentsTable.bookingId, booking.id)).limit(1);
+    if (!await requireBookingReadAccess(req, res, booking)) return;
+    const scopeBookings = booking.groupRef
+      ? await db.select().from(bookingsTable).where(eq(bookingsTable.groupRef, booking.groupRef))
+      : [booking];
+    const scopeIds = scopeBookings.map(row => row.id);
+    const receipts = await db.select().from(paymentsTable)
+      .where(inArray(paymentsTable.bookingId, scopeIds)).orderBy(desc(paymentsTable.id));
+    const [group] = booking.groupRef
+      ? await db.select().from(bookingGroupsTable).where(eq(bookingGroupsTable.groupRef, booking.groupRef)).limit(1)
+      : [];
+    let amountDue: Array<string | number> = scopeBookings.map(row => calculateBookingWithholdingTax(row).netAmount);
+    if (group) {
+      // The invoice total override and withholding apply once to the group, not once per receipt/allocation.
+      const gross = Math.max(0, Math.round(group.totalPaymentOverride != null
+        ? Number(group.totalPaymentOverride)
+        : scopeBookings.reduce((sum, row) => sum + Number(row.totalPrice ?? row.grandTotal ?? 0), 0)));
+      const hasPpn = Number(group.ppnAmount ?? 0) > 0 || group.ppnTreatment === "inclusive"
+        || scopeBookings.some(row => Number(row.ppnAmount ?? 0) > 0 || row.ppnTreatment === "inclusive");
+      const pphSource = scopeBookings.find(row => row.companyCustomerId != null &&
+        (Number(row.pphRate ?? 0) > 0 || Number(row.pphAmount ?? 0) > 0)) ?? booking;
+      amountDue = [calculateBookingWithholdingTax({
+        grandTotal: gross, dpp: hasPpn ? Math.round(gross / 1.11) : gross,
+        companyCustomerId: pphSource.companyCustomerId,
+        pphRate: group.pphRate ?? pphSource.pphRate,
+        pphAmount: group.pphAmount ?? pphSource.pphAmount,
+      }).netAmount];
+    }
+    const paymentSummary = resolvePublicBookingPayment(receipts, amountDue);
+    const payment = paymentSummary.representative
+      ? { ...paymentSummary.representative, status: paymentSummary.status }
+      : null;
 
-    // Get upload proof token (non-consumed upload_proof token)
-    const tokens = await db.select().from(waActionTokensTable)
-      .where(and(eq(waActionTokensTable.bookingId, booking.id), eq(waActionTokensTable.action, "upload_proof")))
-      .orderBy(desc(waActionTokensTable.createdAt))
-      .limit(1);
-    const proofToken = tokens[0]?.token ?? null;
+    // A read ticket never yields a mutation capability. Guests keep the original proof link issued at checkout/WA.
+    const actor = await readBookingActor(req);
+    const tokens = actorMayReadBooking(actor, booking)
+      ? await db.select().from(waActionTokensTable)
+        .where(and(eq(waActionTokensTable.bookingId, booking.id), eq(waActionTokensTable.action, "upload_proof")))
+        .orderBy(desc(waActionTokensTable.createdAt)).limit(1)
+      : [];
+    const proofToken = tokens.find(row => !row.usedAt && (!row.expiresAt || row.expiresAt > new Date()))?.token ?? null;
 
     const baseUrl = await getBaseUrl();
     const [supportSettings] = await db.select({
@@ -1653,11 +1701,17 @@ router.get("/wa/status/:orderNumber", async (req, res) => {
         status: payment.status,
         proofUrl: payment.proofUrl,
         confirmedAt: payment.confirmedAt,
+        confirmedAmount: paymentSummary.confirmedAmount,
+        remainingAmount: paymentSummary.remainingAmount,
+        confirmedReceiptCount: paymentSummary.confirmedReceiptCount,
       } : null,
       uploadProofUrl: proofToken ? `${baseUrl}/bukti/${proofToken}` : null,
       supportWhatsapp,
       invoicePdfUrl: ["confirmed", "completed"].includes(booking.status)
-        ? `${baseUrl}/api/public/invoices/${booking.orderNumber}/pdf`
+        ? booking.groupRef
+          ? scopeBookings.every(row => actorMayReadBooking(actor, row))
+            ? bookingInvoiceUrl(baseUrl, booking.groupRef, true) : null
+          : bookingInvoiceUrl(baseUrl, booking.orderNumber, false, await authorizedBookingReadTicket(req, booking))
         : null,
     });
   } catch (err) {
@@ -1668,6 +1722,7 @@ router.get("/wa/status/:orderNumber", async (req, res) => {
 // GET /api/wa/action/:token — get action details (no auth)
 router.get("/wa/action/:token", async (req, res) => {
   try {
+    bookingReadHeaders(res);
     const tokenRow = await getWaTokenRow(Array.isArray(req.params.token) ? req.params.token[0] : req.params.token);
     if (!tokenRow) { res.status(404).json({ error: "Link tidak valid" }); return; }
     if (tokenRow.expiresAt && tokenRow.expiresAt < new Date()) {
@@ -1730,6 +1785,7 @@ router.get("/wa/action/:token", async (req, res) => {
 
     res.json({
       action: tokenRow.action,
+      statusUrl: bookingStatusUrl(await getBaseUrl(), booking.orderNumber),
       // Authless proof/check-in links must not expose legacy PIN/UID notes.
       booking: booking.source === "gym_public_guest"
         ? { ...booking, notes: "Identitas X904 ditinjau petugas." }
@@ -1807,7 +1863,7 @@ router.post("/wa/action/:token", async (req, res) => {
             : "Pembayaran dikonfirmasi via WhatsApp",
         );
 
-        const statusUrl = `${await getBaseUrl()}/status/${booking.orderNumber}`;
+        const statusUrl = bookingStatusUrl(await getBaseUrl(), booking.orderNumber);
         notifyWaBookingConfirmed({
           customerName: booking.customerName, customerPhone: booking.customerPhone,
           orderNumber: booking.orderNumber, facilityName: facility?.name ?? "",
@@ -1942,12 +1998,12 @@ router.post("/wa/action/:token", async (req, res) => {
   }
 });
 
-// GET /api/wa/get-proof-token/:orderNumber — cari token upload bukti aktif untuk order (no auth)
-router.get("/wa/get-proof-token/:orderNumber", async (req, res) => {
+// Guest writes use the original upload_proof capability; a raw order/read ticket cannot retrieve one.
+router.get("/wa/get-proof-token/:orderNumber", authMiddleware, async (req, res) => {
   try {
     const { orderNumber } = req.params as { orderNumber: string };
     const [booking] = await db
-      .select({ id: bookingsTable.id, status: bookingsTable.status, orderNumber: bookingsTable.orderNumber })
+      .select({ id: bookingsTable.id, status: bookingsTable.status, orderNumber: bookingsTable.orderNumber, customerId: bookingsTable.customerId, bookedByUserId: bookingsTable.bookedByUserId })
       .from(bookingsTable)
       .where(eq(bookingsTable.orderNumber, orderNumber))
       .limit(1);
@@ -1956,6 +2012,8 @@ router.get("/wa/get-proof-token/:orderNumber", async (req, res) => {
       res.status(404).json({ error: "Booking tidak ditemukan" });
       return;
     }
+    if (!await requireBookingActorAccess(req, res, booking)) return;
+    bookingReadHeaders(res);
     if (!["pending_payment", "expired"].includes(booking.status)) {
       res.status(404).json({ error: "Link upload tidak tersedia untuk status booking ini" });
       return;
@@ -1964,7 +2022,8 @@ router.get("/wa/get-proof-token/:orderNumber", async (req, res) => {
     const [tokenRow] = await db
       .select({ token: waActionTokensTable.token, expiresAt: waActionTokensTable.expiresAt })
       .from(waActionTokensTable)
-      .where(and(eq(waActionTokensTable.bookingId, booking.id), eq(waActionTokensTable.action, "upload_proof")))
+      .where(and(eq(waActionTokensTable.bookingId, booking.id), eq(waActionTokensTable.action, "upload_proof"),
+        sql`${waActionTokensTable.usedAt} IS NULL`, or(sql`${waActionTokensTable.expiresAt} IS NULL`, gt(waActionTokensTable.expiresAt, new Date()))))
       .orderBy(desc(waActionTokensTable.createdAt))
       .limit(1);
 
@@ -2001,8 +2060,10 @@ async function getWaProofValidationContext(
   selectedMethod: WaProofPaymentMethod,
 ) {
   const [bookingGroup] = booking.groupRef
-    ? await db.select({ totalPayment: bookingGroupsTable.totalPayment })
-        .from(bookingGroupsTable)
+    ? await db.select({
+        totalPayment: bookingGroupsTable.totalPayment,
+        netPayment: bookingGroupsTable.netPayment,
+      }).from(bookingGroupsTable)
         .where(eq(bookingGroupsTable.groupRef, booking.groupRef))
         .limit(1)
     : [];
@@ -2022,7 +2083,7 @@ async function getWaProofValidationContext(
       ? [settings?.centerName, settings?.bankAccountName]
       : [settings?.bankAccountName],
   )].map((name) => String(name ?? "").trim()).filter(Boolean);
-  return { expectedAmount, expectedRecipients };
+  return { expectedAmount, expectedRecipients, bookingGroup: bookingGroup ?? null };
 }
 
 router.post("/wa/booking/proof-scan", uploadProof.single("proof"), async (req, res) => {
@@ -2219,8 +2280,11 @@ router.post("/wa/proof/:token", uploadProof.single("proof"), async (req, res) =>
       return;
     }
 
-    const [facility] = await db.select({ name: facilitiesTable.name }).from(facilitiesTable)
-      .where(eq(facilitiesTable.id, booking.facilityId)).limit(1);
+    const [facility] = await db.select({
+      name: facilitiesTable.name,
+      category: facilitiesTable.category,
+      bookingMode: facilitiesTable.bookingMode,
+    }).from(facilitiesTable).where(eq(facilitiesTable.id, booking.facilityId)).limit(1);
 
     // Auto-confirm is intentionally narrow so company billing, membership,
     // event, grouped, DP/pelunasan, and other special booking flows keep their
@@ -2228,6 +2292,9 @@ router.post("/wa/proof/:token", uploadProof.single("proof"), async (req, res) =>
     // only flow changed here.
     const autoConfirmEligible =
       booking.source !== "gym_public_guest" &&
+      // Historical source=web Gym bookings still require Finance verification.
+      // A name-only facility projection must never turn them into OCR approval.
+      booking.facilityId !== 6 &&
       booking.status === "pending_payment" &&
       (booking.payerType == null || booking.payerType === "personal") &&
       booking.paymentRequiredNow !== false &&
@@ -2276,49 +2343,38 @@ router.post("/wa/proof/:token", uploadProof.single("proof"), async (req, res) =>
           hashtextextended(${`sport-center:wa-proof-confirm:${booking.id}`}, 0)
         )`);
 
+        // Match Finance's receipt-before-booking lock order. The advisory
+        // lock alone does not serialize cancellation or authenticated uploads.
+        const paymentRows = await tx.select().from(paymentsTable)
+          .where(eq(paymentsTable.bookingId, booking.id))
+          .orderBy(paymentsTable.id).for("update");
         const [lockedBooking] = await tx.select().from(bookingsTable)
           .where(eq(bookingsTable.id, booking.id))
-          .limit(1);
-        if (!lockedBooking) {
-          return { kind: "not_found" as const };
-        }
+          .limit(1).for("update");
+        if (!lockedBooking) return { kind: "not_found" as const };
 
         const [lockedToken] = await tx.select().from(waActionTokensTable)
           .where(eq(waActionTokensTable.id, tokenRow.id))
-          .limit(1);
-        if (!lockedToken) {
+          .limit(1).for("update");
+        if (!lockedToken || lockedToken.action !== "upload_proof" ||
+            lockedToken.bookingId !== booking.id || lockedToken.token !== tokenRow.token) {
           return { kind: "invalid_token" as const };
         }
-
-        const paymentRows = await tx.select().from(paymentsTable)
-          .where(eq(paymentsTable.bookingId, lockedBooking.id))
-          .orderBy(desc(paymentsTable.createdAt));
-
-        const alreadyConfirmed = paymentRows.find((p) => p.status === "confirmed");
-        if (alreadyConfirmed) {
-          if (!lockedToken.usedAt) {
-            await tx.update(waActionTokensTable)
-              .set({ usedAt: confirmedAt })
-              .where(eq(waActionTokensTable.id, lockedToken.id));
-          }
-          return {
-            kind: "confirmed" as const,
-            payment: alreadyConfirmed,
-            newlyConfirmed: false,
-          };
-        }
-
-        if (lockedToken.usedAt) {
-          return { kind: "used_token" as const };
-        }
-        if (lockedToken.expiresAt && lockedToken.expiresAt < confirmedAt) {
+        if (lockedToken.expiresAt && lockedToken.expiresAt.getTime() <= Date.now()) {
           return { kind: "expired_token" as const };
         }
-        if (lockedBooking.status !== "pending_payment") {
-          return {
-            kind: "status_conflict" as const,
-            status: lockedBooking.status,
-          };
+        const alreadyConfirmed = paymentRows.find(p => p.status === "confirmed");
+        if (alreadyConfirmed && lockedBooking.status === "confirmed") {
+          if (!lockedToken.usedAt) {
+            await tx.update(waActionTokensTable).set({ usedAt: confirmedAt })
+              .where(eq(waActionTokensTable.id, lockedToken.id));
+          }
+          return { kind: "confirmed" as const, payment: alreadyConfirmed, newlyConfirmed: false };
+        }
+        if (lockedToken.usedAt) return { kind: "used_token" as const };
+        if (lockedBooking.status !== "pending_payment" ||
+            JSON.stringify(lockedBooking) !== JSON.stringify(booking) || alreadyConfirmed) {
+          return { kind: "status_conflict" as const, status: lockedBooking.status };
         }
 
         const existingPending = paymentRows.find(
@@ -2420,7 +2476,7 @@ router.post("/wa/proof/:token", uploadProof.single("proof"), async (req, res) =>
       }
 
       if (result.newlyConfirmed) {
-        const statusUrl = `${await getBaseUrl()}/status/${booking.orderNumber}`;
+        const statusUrl = bookingStatusUrl(await getBaseUrl(), booking.orderNumber);
         await Promise.allSettled([
           notifyWaProofAutoConfirmed({
             customerName: booking.customerName,
@@ -2495,16 +2551,8 @@ router.post("/wa/proof/:token", uploadProof.single("proof"), async (req, res) =>
     }
 
     const groupBookings = booking.groupRef
-      ? await db.select({
-          id: bookingsTable.id,
-          totalPrice: bookingsTable.totalPrice,
-          grandTotal: bookingsTable.grandTotal,
-        }).from(bookingsTable).where(eq(bookingsTable.groupRef, booking.groupRef))
-      : [{
-          id: booking.id,
-          totalPrice: booking.totalPrice,
-          grandTotal: booking.grandTotal,
-        }];
+      ? await db.select().from(bookingsTable).where(eq(bookingsTable.groupRef, booking.groupRef))
+      : [booking];
     const groupBookingIds = groupBookings.map((row) => row.id);
     const groupPayments = await db.select().from(paymentsTable)
       .where(inArray(paymentsTable.bookingId, groupBookingIds))
@@ -2525,180 +2573,149 @@ router.post("/wa/proof/:token", uploadProof.single("proof"), async (req, res) =>
       res.status(400).json({ error: "Tidak ada bukti yang diupload" });
       return;
     }
-    let paymentForFlow: typeof paymentsTable.$inferSelect | undefined;
-
-    if (existing) {
-      const paymentBooking = groupBookings.find((member) => member.id === existing.bookingId) ?? booking;
-      await ensurePaymentBankAccount(existing, paymentBooking as typeof booking);
-      await db.update(paymentsTable).set({
-        proofUrl,
-        paymentMethod: resolvedPaymentMethod,
-        paymentProvider: resolvedProvider,
-        ocrName: proofOcr?.name ?? null,
-        ocrAmount: proofOcr?.amount == null ? null : String(proofOcr.amount),
-        ocrDate: proofOcr?.date ?? null,
-        ocrRaw: proofOcr?.rawText ?? null,
-        ocrData: proofOcr ? {
-          paymentMethod: proofOcr.paymentMethod,
-          confidence: proofOcr.confidence,
-          signals: proofOcr.signals,
-          recipient: proofOcr.recipient,
-          engine: proofOcr.engine,
-          scannedAt: proofOcr.scannedAt,
-          methodMatch: ocrMethodMatch,
-          amountMatch,
-          dateMatch,
-          recipientMatch,
-        } : null,
-        status: "pending",
-        updatedAt: new Date(),
-      })
-        .where(eq(paymentsTable.id, existing.id));
-      paymentForFlow = {
-        ...existing,
-        proofUrl,
-        paymentMethod: resolvedPaymentMethod,
-        paymentProvider: resolvedProvider,
-        ocrName: proofOcr?.name ?? null,
-        ocrAmount: proofOcr?.amount == null ? null : String(proofOcr.amount),
-        ocrDate: proofOcr?.date ?? null,
-        ocrRaw: proofOcr?.rawText ?? null,
-        ocrData: proofOcr ? {
-          paymentMethod: proofOcr.paymentMethod,
-          confidence: proofOcr.confidence,
-          signals: proofOcr.signals,
-          recipient: proofOcr.recipient,
-          engine: proofOcr.engine,
-          scannedAt: proofOcr.scannedAt,
-          methodMatch: ocrMethodMatch,
-          amountMatch,
-          dateMatch,
-          recipientMatch,
-        } : null,
-        status: "pending",
-      };
-    } else {
-      const paymentEnrichment = await resolveRequiredPaymentEnrichment(booking, resolvedProvider, new Date());
-      [paymentForFlow] = await db.insert(paymentsTable).values({
-        bookingId,
-        amount: String(payableTotal),
-        proofUrl,
-        paymentMethod: resolvedPaymentMethod,
-        paymentProvider: resolvedProvider,
-        providerName: normalizeProviderName(resolvedProvider),
-        providerId: createPaymentProviderId(resolvedProvider, `wa-${bookingId}`),
-        providerOrderId: createPaymentProviderOrderId(resolvedProvider, `wa-order-${bookingId}`),
-        companyId: paymentEnrichment.companyId,
-        bankAccountId: paymentEnrichment.bankAccountId,
-        expectedSettlementDate: paymentEnrichment.expectedSettlementDate,
-        paidAt: paymentEnrichment.paidAt,
-        ocrName: proofOcr?.name ?? null,
-        ocrAmount: proofOcr?.amount == null ? null : String(proofOcr.amount),
-        ocrDate: proofOcr?.date ?? null,
-        ocrRaw: proofOcr?.rawText ?? null,
-        ocrData: proofOcr ? {
-          paymentMethod: proofOcr.paymentMethod,
-          confidence: proofOcr.confidence,
-          signals: proofOcr.signals,
-          recipient: proofOcr.recipient,
-          engine: proofOcr.engine,
-          scannedAt: proofOcr.scannedAt,
-          methodMatch: ocrMethodMatch,
-          amountMatch,
-          dateMatch,
-          recipientMatch,
-        } : null,
-        status: "pending",
-      }).returning();
-    }
-    const allocationPaymentId = paymentForFlow?.id;
-    if (booking.groupRef && allocationPaymentId) {
-      await insertGroupPaymentAllocations(allocationPaymentId, groupBookings, payableTotal);
-    }
-
-    const methodMatch = ocrMethodMatch === true;
-    // Passing OCR only allows the proof into the admin review queue; it does
-    // not automatically confirm the payment.
-    const nextStatus = "waiting_confirmation" as const;
-    await db.update(bookingsTable).set({
-      status: nextStatus,
-      paidAt: null,
-      updatedAt: new Date(),
-    })
-      .where(eq(bookingsTable.id, bookingId));
-
-    await db.insert(bookingHistoryTable).values({
-      bookingId, fromStatus: booking.status, toStatus: nextStatus,
-      changedByName: booking.customerName,
-      note: "Bukti pembayaran diterima dan menunggu verifikasi admin. OCR hanya digunakan sebagai bukti pendukung.",
-    });
-
-    if (booking.groupRef) {
-      const siblings = await db.select().from(bookingsTable).where(and(
-        eq(bookingsTable.groupRef, booking.groupRef),
-        ne(bookingsTable.id, bookingId),
-      ));
-      for (const sibling of siblings) {
-        if (INACTIVE_STATUSES.includes(sibling.status)) continue;
-      await db.update(bookingsTable).set({
-          status: nextStatus,
-          updatedAt: new Date(),
-        }).where(eq(bookingsTable.id, sibling.id));
-        await db.insert(bookingHistoryTable).values({
-          bookingId: sibling.id,
-          fromStatus: sibling.status,
-          toStatus: nextStatus,
-          changedByName: booking.customerName,
-          note: `Bukti pembayaran diupload via WhatsApp (grup ${booking.groupRef})`,
-        });
-      }
-    }
-
-    // Every accepted proof gets a review link. Admin approval is mandatory even
-    // when OCR found a matching method and amount.
-    const reviewToken = await createWaToken(bookingId, "review_payment", 7);
-
-    const fullProofUrl = proofUrl;
-    const ocrNote = methodMatch && amountMatch && dateMatch && recipientMatch
-      ? "OCR mendeteksi metode, nominal, tanggal, dan penerima sesuai. Tetap wajib diverifikasi admin."
-      : "OCR belum dapat memastikan seluruh detail bukti pembayaran.";
-    notifyWaProofUploaded({
-      customerName: booking.customerName, customerPhone: booking.customerPhone,
-      orderNumber: booking.orderNumber, facilityName: facility?.name ?? "",
-      bookingDate: booking.bookingDate, startTime: booking.startTime, endTime: booking.endTime,
-      totalPrice: Number(booking.grandTotal ?? booking.totalPrice).toLocaleString("id-ID"),
-      proofUrl: fullProofUrl,
-      reviewUrl: `${await getBaseUrl()}/ulasan/${reviewToken}`,
-      note: ocrNote,
-    });
-    notifyWaProofReceived({
-      customerName: booking.customerName,
-      customerPhone: booking.customerPhone,
-      orderNumber: booking.orderNumber,
-      facilityName: facility?.name ?? "",
-      bookingDate: booking.bookingDate,
-      startTime: booking.startTime,
-      endTime: booking.endTime,
-      totalPrice: Number(booking.grandTotal ?? booking.totalPrice).toLocaleString("id-ID"),
-      statusUrl: `${await getBaseUrl()}/status/${booking.orderNumber}`,
-    });
-
-    await logAudit({
-      action: "wa_proof_uploaded",
-      entity: "booking",
-      entityId: bookingId,
-      after: {
-        proofUrl,
-        status: nextStatus,
-        ocrMatched: methodMatch && amountMatch && dateMatch && recipientMatch,
-        methodMatch,
+    const acceptedProofUrl = proofUrl;
+    const paymentBooking = groupBookings.find(member => member.id === existing?.bookingId) ?? booking;
+    // Resolve configuration before opening the transaction: production's
+    // one-connection pool must not be re-entered by enrichment while locked.
+    const bankUpdate = existing
+      ? await preparePaymentBankAccountUpdate(existing, paymentBooking)
+      : null;
+    const paymentEnrichment = existing
+      ? null
+      : await resolveRequiredPaymentEnrichment(booking, resolvedProvider, new Date());
+    const proofValues = {
+      proofUrl: acceptedProofUrl,
+      paymentMethod: resolvedPaymentMethod,
+      paymentProvider: resolvedProvider,
+      ocrName: proofOcr?.name ?? null,
+      ocrAmount: proofOcr?.amount == null ? null : String(proofOcr.amount),
+      ocrDate: proofOcr?.date ?? null,
+      ocrRaw: proofOcr?.rawText ?? null,
+      ocrData: proofOcr ? {
+        paymentMethod: proofOcr.paymentMethod,
+        confidence: proofOcr.confidence,
+        signals: proofOcr.signals,
+        recipient: proofOcr.recipient,
+        engine: proofOcr.engine,
+        scannedAt: proofOcr.scannedAt,
+        methodMatch: ocrMethodMatch,
         amountMatch,
         dateMatch,
         recipientMatch,
-      },
+      } : null,
+      status: "pending" as const,
+      updatedAt: new Date(),
+    };
+    const methodMatch = ocrMethodMatch === true;
+    const nextStatus = "waiting_confirmation" as const;
+    const reviewToken = randomBytes(6).toString("base64url");
+    await db.transaction(async (tx) => {
+      const lockedBookings = await lockValidatedPaymentSubmission(tx, {
+        booking, bookings: groupBookings, payments: groupPayments,
+        groupTotals: validationContext.bookingGroup,
+      });
+      const [lockedToken] = await tx.select().from(waActionTokensTable)
+        .where(eq(waActionTokensTable.id, tokenRow.id)).for("update");
+      const submittedAt = new Date();
+      if (!lockedToken || lockedToken.action !== "upload_proof" ||
+          lockedToken.bookingId !== booking.id || lockedToken.token !== tokenRow.token) {
+        throw new PaymentSubmissionConflict(404, "WA_PROOF_TOKEN_INVALID", "Link tidak valid");
+      }
+      if (lockedToken.expiresAt && lockedToken.expiresAt.getTime() <= submittedAt.getTime()) {
+        throw new PaymentSubmissionConflict(410, "WA_PROOF_TOKEN_EXPIRED", "Link sudah kedaluwarsa");
+      }
+      if (lockedToken.usedAt) {
+        throw new PaymentSubmissionConflict(409, "WA_PROOF_TOKEN_USED", "Link sudah digunakan");
+      }
+
+      const [paymentForFlow] = existing
+        ? await tx.update(paymentsTable).set({ ...bankUpdate, ...proofValues })
+            .where(and(
+              eq(paymentsTable.id, existing.id),
+              inArray(paymentsTable.status, ["pending", "waiting_confirmation"]),
+            )).returning()
+        : await tx.insert(paymentsTable).values({
+            bookingId,
+            amount: String(payableTotal),
+            ...proofValues,
+            providerName: normalizeProviderName(resolvedProvider),
+            providerId: createPaymentProviderId(resolvedProvider, `wa-${bookingId}`),
+            providerOrderId: createPaymentProviderOrderId(resolvedProvider, `wa-order-${bookingId}`),
+            companyId: paymentEnrichment!.companyId,
+            bankAccountId: paymentEnrichment!.bankAccountId,
+            expectedSettlementDate: paymentEnrichment!.expectedSettlementDate,
+            paidAt: paymentEnrichment!.paidAt,
+          }).returning();
+      if (!paymentForFlow) throw new PaymentSubmissionConflict();
+      if (booking.groupRef) {
+        await insertGroupPaymentAllocations(paymentForFlow.id, groupBookings, payableTotal, undefined, tx);
+      }
+      for (const member of lockedBookings) {
+        if (member.id !== bookingId && INACTIVE_STATUSES.includes(member.status)) continue;
+        await tx.update(bookingsTable).set({
+          status: nextStatus,
+          ...(member.id === bookingId ? { paidAt: null } : {}),
+          updatedAt: submittedAt,
+        }).where(eq(bookingsTable.id, member.id));
+        await tx.insert(bookingHistoryTable).values({
+          bookingId: member.id,
+          fromStatus: member.status,
+          toStatus: nextStatus,
+          changedByName: booking.customerName,
+          note: member.id === bookingId
+            ? "Bukti pembayaran diterima dan menunggu verifikasi admin. OCR hanya digunakan sebagai bukti pendukung."
+            : `Bukti pembayaran diupload via WhatsApp (grup ${booking.groupRef})`,
+        });
+      }
+      // The upload capability remains reusable after Finance rejects a proof.
+      // The locked booking state prevents parallel duplicate submissions.
+      await tx.insert(waActionTokensTable).values({
+        token: reviewToken, bookingId, action: "review_payment",
+        expiresAt: new Date(submittedAt.getTime() + 7 * 86_400_000),
+      });
+      await tx.insert(auditLogsTable).values({
+        action: "wa_proof_uploaded", entity: "booking", entityId: bookingId,
+        after: {
+          proofUrl: acceptedProofUrl, status: nextStatus,
+          ocrMatched: methodMatch && amountMatch && dateMatch && recipientMatch,
+          methodMatch, amountMatch, dateMatch, recipientMatch,
+        },
+      });
     });
 
-    syncStatusToBizportal(booking.orderNumber, nextStatus, proofUrl, null, booking).catch(() => {});
+    // The financial submission has committed. Notification failures must not
+    // tell the guest that the proof failed or invite a duplicate retry.
+    try {
+      const fullProofUrl = proofUrl;
+      const ocrNote = methodMatch && amountMatch && dateMatch && recipientMatch
+        ? "OCR mendeteksi metode, nominal, tanggal, dan penerima sesuai. Tetap wajib diverifikasi admin."
+        : "OCR belum dapat memastikan seluruh detail bukti pembayaran.";
+      notifyWaProofUploaded({
+        customerName: booking.customerName, customerPhone: booking.customerPhone,
+        orderNumber: booking.orderNumber, facilityName: facility?.name ?? "",
+        bookingDate: booking.bookingDate, startTime: booking.startTime, endTime: booking.endTime,
+        totalPrice: Number(booking.grandTotal ?? booking.totalPrice).toLocaleString("id-ID"),
+        proofUrl: fullProofUrl,
+        reviewUrl: `${await getBaseUrl()}/ulasan/${reviewToken}`,
+        note: ocrNote,
+      }).catch(err => logger.warn({ err, bookingId }, "WA proof review notification failed"));
+      notifyWaProofReceived({
+        customerName: booking.customerName,
+        customerPhone: booking.customerPhone,
+        orderNumber: booking.orderNumber,
+        facilityName: facility?.name ?? "",
+        bookingDate: booking.bookingDate,
+        startTime: booking.startTime,
+        endTime: booking.endTime,
+        totalPrice: Number(booking.grandTotal ?? booking.totalPrice).toLocaleString("id-ID"),
+        statusUrl: bookingStatusUrl(await getBaseUrl(), booking.orderNumber),
+      }).catch(err => logger.warn({ err, bookingId }, "WA proof receipt notification failed"));
+
+      syncStatusToBizportal(booking.orderNumber, nextStatus, proofUrl, null, booking).catch(() => {});
+
+    } catch (err) {
+      logger.warn({ err, bookingId }, "WA proof post-commit notification failed");
+    }
 
     res.json({
       success: true,
@@ -2708,6 +2725,10 @@ router.post("/wa/proof/:token", uploadProof.single("proof"), async (req, res) =>
       message: "Bukti pembayaran diterima dan menunggu verifikasi admin.",
     });
   } catch (err) {
+    if (err instanceof PaymentSubmissionConflict) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      return;
+    }
     console.error("[wa/proof] error:", err);
     res.status(500).json({ error: "Internal server error" });
   }
@@ -2795,7 +2816,7 @@ router.post("/wa/review/:token", async (req, res) => {
           : "Pembayaran dikonfirmasi via WA Review Link",
       );
 
-      const statusUrl = `${await getBaseUrl()}/status/${booking.orderNumber}`;
+      const statusUrl = bookingStatusUrl(await getBaseUrl(), booking.orderNumber);
       notifyWaBookingConfirmed({
         customerName: booking.customerName, customerPhone: booking.customerPhone,
         orderNumber: booking.orderNumber, facilityName: facility?.name ?? "",
@@ -3659,7 +3680,7 @@ async function execAdminApprove(adminPhone: string, orderNumber: string) {
     const settingsRows = await db.select().from(settingsTable).limit(1);
     const settings = settingsRows[0];
     const amountToPay = booking.grandTotal ? Number(booking.grandTotal) : Number(booking.totalPrice);
-    const statusUrl = `${await getBaseUrl()}/status/${booking.orderNumber}`;
+    const statusUrl = bookingStatusUrl(await getBaseUrl(), booking.orderNumber);
     const uploadProofUrl = `${await getBaseUrl()}/bukti/${proofToken}`;
     const deadlineStr = paymentDeadline.toLocaleString("id-ID", { timeZone: "Asia/Jakarta", hour12: false });
 
@@ -3746,7 +3767,7 @@ async function execAdminApprove(adminPhone: string, orderNumber: string) {
 
   const checkinToken = await createWaToken(booking.id, "checkin", 30);
   const finishToken = await createWaToken(booking.id, "finish", 30);
-  const statusUrl = `${await getBaseUrl()}/status/${booking.orderNumber}`;
+  const statusUrl = bookingStatusUrl(await getBaseUrl(), booking.orderNumber);
 
   notifyWaBookingConfirmed({
     customerName: booking.customerName,
@@ -3885,7 +3906,7 @@ async function execAdminStatus(adminPhone: string, orderNumber: string) {
     `Total: *${formatIDR(Number(booking.grandTotal ?? booking.totalPrice))}*\n` +
     `Status: *${booking.status.replace(/_/g, " ").toUpperCase()}*\n` +
     (payment ? `Bukti: ${payment.proofUrl ?? "-"}\n` : "") +
-    `\n🔗 ${await getBaseUrl()}/status/${orderNumber}`
+    `\n🔗 ${bookingStatusUrl(await getBaseUrl(), orderNumber)}`
   );
 }
 
@@ -3959,7 +3980,7 @@ async function execAdminPaid(adminPhone: string, orderNumber: string) {
     startTime: booking.startTime,
     endTime: booking.endTime,
     totalPrice: Number(booking.totalPrice).toLocaleString("id-ID"),
-    statusUrl: `${await getBaseUrl()}/status/${booking.orderNumber}`,
+    statusUrl: bookingStatusUrl(await getBaseUrl(), booking.orderNumber),
   });
 
   notifyWaStaffCheckin({
@@ -4105,7 +4126,7 @@ async function execAdminResend(adminPhone: string, orderNumber: string) {
       endTime: booking.endTime,
       totalPrice: amountToPay.toLocaleString("id-ID"),
       paymentDeadline: deadline,
-      statusUrl: `${await getBaseUrl()}/status/${booking.orderNumber}`,
+      statusUrl: bookingStatusUrl(await getBaseUrl(), booking.orderNumber),
       uploadProofUrl: `${await getBaseUrl()}/bukti/${proofToken}`,
       bankName: settings?.bankName ?? "",
       bankAccount: settings?.bankAccount ?? "",
@@ -4122,7 +4143,7 @@ async function execAdminResend(adminPhone: string, orderNumber: string) {
       startTime: booking.startTime,
       endTime: booking.endTime,
       totalPrice: Number(booking.totalPrice).toLocaleString("id-ID"),
-      statusUrl: `${await getBaseUrl()}/status/${booking.orderNumber}`,
+      statusUrl: bookingStatusUrl(await getBaseUrl(), booking.orderNumber),
     });
     await sendWAMsg(adminPhone, `✅ Konfirmasi booking dikirim ulang ke customer *${booking.customerName}*.`);
   } else {
@@ -6103,7 +6124,7 @@ async function execCreateBookingFromSession(
     },
   });
 
-  const statusUrl = `${await getBaseUrl()}/status/${orderNumber}`;
+  const statusUrl = bookingStatusUrl(await getBaseUrl(), orderNumber);
   const weekend = isWeekendDate(session.bookingDate);
   const paymentToken = await createWaToken(booking.id, "upload_proof", 7);
   const paymentUrl = `${await getBaseUrl()}/bayar/${paymentToken}`;
@@ -6758,7 +6779,7 @@ const handleFonnteWebhook = async (req: Request, res: Response) => {
           `   ${facMap.get(b.facilityId) ?? "-"} — ${b.bookingDate} ${b.startTime}–${b.endTime}\n` +
           `   Status: *${statusLabel}*\n\n`;
       }
-      reply += `Detail: ${await getBaseUrl()}/status/${allBookings[0].orderNumber}`;
+      reply += `Detail: ${bookingStatusUrl(await getBaseUrl(), allBookings[0].orderNumber)}`;
       await sendWAMsg(phone, reply, true);
       return;
     }
@@ -6870,20 +6891,9 @@ router.post(["/wa/fonnte/webhook", "/webhook/fonnte", "/wa/webhook"], handleFonn
 
 // ─── GET /api/wa/booking-approval/:token — load form data (no auth) ──────────
 router.get("/wa/booking-approval/:token", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   try {
-    const tokenRow = await getWaTokenRow(req.params.token);
-    if (!tokenRow) { res.status(404).json({ error: "Link tidak valid atau sudah kedaluwarsa" }); return; }
-    if (tokenRow.action !== "approve_booking") { res.status(400).json({ error: "Link tidak valid untuk aksi ini" }); return; }
-    if (tokenRow.expiresAt && tokenRow.expiresAt < new Date()) {
-      res.status(410).json({ error: "Link sudah kedaluwarsa (24 jam)" }); return;
-    }
-    if (tokenRow.usedAt) {
-      res.status(409).json({ error: "Link ini sudah digunakan", usedAt: tokenRow.usedAt }); return;
-    }
-
-    const [booking] = await db.select().from(bookingsTable)
-      .where(eq(bookingsTable.id, tokenRow.bookingId)).limit(1);
-    if (!booking) { res.status(404).json({ error: "Booking tidak ditemukan" }); return; }
+    const { tokenRow, booking, canReject } = await readWaBookingApproval(String(req.params.token));
 
     const [facility] = await db.select({ name: facilitiesTable.name, category: facilitiesTable.category })
       .from(facilitiesTable).where(eq(facilitiesTable.id, booking.facilityId)).limit(1);
@@ -6915,8 +6925,12 @@ router.get("/wa/booking-approval/:token", async (req, res) => {
         source: booking.source ?? null,
       },
       expiresAt: tokenRow.expiresAt,
+      canReject,
     });
   } catch (err) {
+    if (err instanceof WaBookingApprovalError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code }); return;
+    }
     console.error("[wa/booking-approval GET]", err);
     res.status(500).json({ error: "Internal server error" });
   }
@@ -6924,115 +6938,71 @@ router.get("/wa/booking-approval/:token", async (req, res) => {
 
 // ─── POST /api/wa/booking-approval — submit approve / reject ─────────────────
 router.post("/wa/booking-approval", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   try {
-    const { token, status, note } = req.body as { token: string; status: "approved" | "rejected"; note?: string };
-
-    if (!token || !status || !["approved", "rejected"].includes(status)) {
+    const { token, status, note } = req.body ?? {};
+    if (typeof token !== "string" || !token || token.length > 128 ||
+        !["approved", "rejected"].includes(status) ||
+        (note !== undefined && typeof note !== "string")) {
       res.status(400).json({ error: "Parameter tidak valid" }); return;
     }
 
-    const tokenRow = await getWaTokenRow(token);
-    if (!tokenRow) { res.status(404).json({ error: "Link tidak valid" }); return; }
-    if (tokenRow.action !== "approve_booking") { res.status(400).json({ error: "Link tidak valid untuk aksi ini" }); return; }
-    if (tokenRow.expiresAt && tokenRow.expiresAt < new Date()) {
-      res.status(410).json({ error: "Link sudah kedaluwarsa" }); return;
+    const { booking, uploadToken } = await decideWaBookingApproval({
+      token, status, note, ipAddress: req.ip, userAgent: req.get("user-agent"),
+    });
+
+    // The decision is committed. Notification failures must not report a
+    // failed decision or invite a second token submission.
+    try {
+      const [facility] = await db.select({ name: facilitiesTable.name })
+        .from(facilitiesTable).where(eq(facilitiesTable.id, booking.facilityId)).limit(1);
+      if (status === "approved") {
+        const [settings] = await db.select().from(settingsTable).limit(1);
+        const baseUrl = await getBaseUrl();
+        const statusUrl = bookingStatusUrl(baseUrl, booking.orderNumber);
+        const uploadProofUrl = `${baseUrl}/bukti/${uploadToken}`;
+        const deadlineStr = booking.paymentDeadline!.toLocaleString("id-ID", {
+          timeZone: "Asia/Jakarta", hour12: false,
+        });
+        notifyCustomerBookingApproved({
+          customerPhone: booking.customerPhone,
+          customerName: booking.customerName,
+          orderNumber: booking.orderNumber,
+          facilityName: facility?.name ?? "-",
+          bookingDate: booking.bookingDate,
+          startTime: booking.startTime,
+          endTime: booking.endTime,
+          totalPrice: Number(booking.totalPrice).toLocaleString("id-ID"),
+          bankName: settings?.bankName ?? "",
+          bankAccount: settings?.bankAccount ?? "",
+          bankAccountName: settings?.bankAccountName ?? "",
+          uploadProofUrl,
+          paymentDeadline: deadlineStr,
+          statusUrl,
+        }).catch(() => {});
+      } else {
+        notifyCustomerBookingRejectedByAdmin({
+          customerPhone: booking.customerPhone,
+          customerName: booking.customerName,
+          orderNumber: booking.orderNumber,
+          facilityName: facility?.name ?? "-",
+          bookingDate: booking.bookingDate,
+          startTime: booking.startTime,
+          endTime: booking.endTime,
+          reason: String(note).trim(),
+        }).catch(() => {});
+      }
+    } catch (notificationError) {
+      console.error("[wa/booking-approval notification]", notificationError);
     }
-    if (tokenRow.usedAt) {
-      res.status(409).json({ error: "Aksi ini sudah dilakukan sebelumnya" }); return;
-    }
-
-    const [booking] = await db.select().from(bookingsTable)
-      .where(eq(bookingsTable.id, tokenRow.bookingId)).limit(1);
-    if (!booking) { res.status(404).json({ error: "Booking tidak ditemukan" }); return; }
-
-    const [facility] = await db.select({ name: facilitiesTable.name })
-      .from(facilitiesTable).where(eq(facilitiesTable.id, booking.facilityId)).limit(1);
-    const [settings] = await db.select().from(settingsTable).limit(1);
-
-    await consumeWaToken(token);
-
-    if (status === "approved") {
-      await db.update(bookingsTable)
-        .set({ status: "pending_payment", approvedByAdminPhone: "wa-link", approvedAt: new Date(), updatedAt: new Date() })
-        .where(eq(bookingsTable.id, booking.id));
-      await db.insert(bookingHistoryTable).values({
-        bookingId: booking.id,
-        fromStatus: booking.status,
-        toStatus: "pending_payment",
-        changedByName: "admin (WhatsApp approval)",
-        note: note ? `Disetujui. Catatan: ${note}` : "Disetujui via WhatsApp Mini Form",
-      });
-
-      await logAudit({
-        action: "WA_APPROVAL_APPROVED",
-        entity: "booking",
-        entityId: booking.id,
-        before: { status: booking.status },
-        after: { status: "pending_payment", note },
-        userName: "admin (WhatsApp approval)",
-      });
-
-
-      const uploadToken = await createWaToken(booking.id, "upload_proof", 3);
-      const statusUrl = `${await getBaseUrl()}/status/${booking.orderNumber}`;
-      const uploadProofUrl = `${await getBaseUrl()}/bukti/${uploadToken}`;
-      const deadline = new Date(Date.now() + 24 * 60 * 60 * 1000);
-      const deadlineStr = deadline.toLocaleString("id-ID", { timeZone: "Asia/Jakarta", hour12: false });
-
-      notifyCustomerBookingApproved({
-        customerPhone: booking.customerPhone,
-        customerName: booking.customerName,
-        orderNumber: booking.orderNumber,
-        facilityName: facility?.name ?? "-",
-        bookingDate: booking.bookingDate,
-        startTime: booking.startTime,
-        endTime: booking.endTime,
-        totalPrice: Number(booking.totalPrice).toLocaleString("id-ID"),
-        bankName: settings?.bankName ?? "",
-        bankAccount: settings?.bankAccount ?? "",
-        bankAccountName: settings?.bankAccountName ?? "",
-        uploadProofUrl,
-        paymentDeadline: deadlineStr,
-        statusUrl,
-      }).catch(() => {});
-
-      res.json({ success: true, message: `Booking ${booking.orderNumber} disetujui. Customer dikirim notifikasi WA.` });
-
-    } else {
-      await db.update(bookingsTable)
-        .set({ status: "cancelled", rejectedReason: note ?? null, updatedAt: new Date() })
-        .where(eq(bookingsTable.id, booking.id));
-      await db.insert(bookingHistoryTable).values({
-        bookingId: booking.id,
-        fromStatus: booking.status,
-        toStatus: "cancelled",
-        changedByName: "admin (WhatsApp approval)",
-        note: note ? `Ditolak. Alasan: ${note}` : "Ditolak via WhatsApp Mini Form",
-      });
-
-      await logAudit({
-        action: "WA_APPROVAL_REJECTED",
-        entity: "booking",
-        entityId: booking.id,
-        before: { status: booking.status },
-        after: { status: "cancelled", note },
-        userName: "admin (WhatsApp approval)",
-      });
-
-      notifyCustomerBookingRejectedByAdmin({
-        customerPhone: booking.customerPhone,
-        customerName: booking.customerName,
-        orderNumber: booking.orderNumber,
-        facilityName: facility?.name ?? "-",
-        bookingDate: booking.bookingDate,
-        startTime: booking.startTime,
-        endTime: booking.endTime,
-        reason: note,
-      }).catch(() => {});
-
-      res.json({ success: true, message: `Booking ${booking.orderNumber} ditolak. Customer diberitahu via WA.` });
-    }
+    res.json({
+      success: true,
+      message: `Booking ${booking.orderNumber} ${status === "approved" ? "disetujui" : "ditolak"}. Notifikasi WA customer diproses.`,
+    });
   } catch (err) {
+    if (err instanceof WaBookingApprovalError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code }); return;
+    }
     console.error("[wa/booking-approval POST]", err);
     res.status(500).json({ error: "Internal server error" });
   }
