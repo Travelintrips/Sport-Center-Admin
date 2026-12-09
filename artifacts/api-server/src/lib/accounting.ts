@@ -1624,6 +1624,7 @@ export async function createJournalEntry(
         grossAmount: accountingJournalsTable.grossAmount,
         dppAmount: accountingJournalsTable.dppAmount,
         taxAmount: accountingJournalsTable.taxAmount,
+        pphAmount: accountingJournalsTable.pphAmount,
         debitAmount: accountingJournalsTable.debitAmount,
         creditRevenueAmount: accountingJournalsTable.creditRevenueAmount,
         creditPpnAmount: accountingJournalsTable.creditPpnAmount,
@@ -1644,10 +1645,14 @@ export async function createJournalEntry(
     if (existing.length > 0) {
       const current = existing[0];
       const existingLines = await db
-        .select({ id: accountingJournalLinesTable.id })
+        .select({
+          id: accountingJournalLinesTable.id,
+          lineType: accountingJournalLinesTable.lineType,
+          accountCode: accountingJournalLinesTable.accountCode,
+          amount: accountingJournalLinesTable.amount,
+        })
         .from(accountingJournalLinesTable)
-        .where(eq(accountingJournalLinesTable.journalId, current.id))
-        .limit(1);
+        .where(eq(accountingJournalLinesTable.journalId, current.id));
 
       // Posted journals are immutable by design. A retry must therefore be a
       // pure idempotency check: validate the financial snapshot and return
@@ -1665,17 +1670,42 @@ export async function createJournalEntry(
           );
         }
         const expectedGross = Number(paymentContext?.grossAmount ?? grandTotal);
-        const headerDebit = Number(current.debitAmount ?? 0);
+        const expectedPph = Number(paymentContext?.pphAmount ?? 0);
+        const expectedCash = Number(paymentContext?.netAmount ?? cashAmount);
+        const headerCash = Number(current.debitAmount ?? 0);
+        const headerPph = Number(current.pphAmount ?? 0);
         const headerCredit =
           Number(current.creditRevenueAmount ?? 0) + Number(current.creditPpnAmount ?? 0);
-        // Legacy journals may carry stale gross/dpp/tax metadata from the
-        // primary booking of a group. The posted header and lines are the
-        // immutable financial evidence; accept the retry when those totals
-        // still equal the canonical payment amount.
+        const lineTotals = existingLines.reduce((totals, line) => {
+          const amount = Number(line.amount);
+          if (!Number.isFinite(amount) || amount < 0 ||
+              (line.lineType !== "debit" && line.lineType !== "credit")) {
+            totals.invalid = true;
+          } else if (line.lineType === "debit") {
+            totals.debit += amount;
+            if (line.accountCode === "1-1301") totals.pph += amount;
+          } else {
+            totals.credit += amount;
+          }
+          return totals;
+        }, { debit: 0, credit: 0, pph: 0, invalid: false });
+        // debit_amount is the net cash receipt; withheld PPh is a separate
+        // debit line. Both must match the payment snapshot and sum to gross.
+        // Legacy group gross/dpp/tax metadata can be stale, so validate the
+        // immutable financial header and actual lines instead of rewriting it.
         if (
-          Math.abs(headerDebit - expectedGross) > 0.01 ||
+          ![expectedGross, expectedCash, expectedPph, headerCash, headerPph, headerCredit]
+            .every((amount) => Number.isFinite(amount) && amount >= 0) ||
+          expectedGross <= 0 || lineTotals.invalid ||
+          Math.abs(expectedCash + expectedPph - expectedGross) > 0.01 ||
+          Math.abs(headerCash - expectedCash) > 0.01 ||
+          Math.abs(headerPph - expectedPph) > 0.01 ||
+          Math.abs(headerCash + headerPph - expectedGross) > 0.01 ||
           Math.abs(headerCredit - expectedGross) > 0.01 ||
-          Math.abs(headerDebit - headerCredit) > 0.01
+          Math.abs(lineTotals.debit - expectedGross) > 0.01 ||
+          Math.abs(lineTotals.credit - expectedGross) > 0.01 ||
+          Math.abs(lineTotals.pph - headerPph) > 0.01 ||
+          Math.abs(lineTotals.debit - lineTotals.pph - headerCash) > 0.01
         ) {
           throw new Error(
             `[accounting] POSTED_JOURNAL_AMOUNT_MISMATCH: payment=${paymentId} journal=${current.id}`,

@@ -39,13 +39,10 @@ const {
 } = await import("./tax.js");
 
 function selectResult(rows: unknown[]) {
-  return {
-    from: () => ({
-      where: () => ({
-        limit: jest.fn().mockResolvedValue(rows),
-      }),
-    }),
-  };
+  const result = Object.assign(Promise.resolve(rows), {
+    limit: jest.fn().mockResolvedValue(rows),
+  });
+  return { from: () => ({ where: () => result }) };
 }
 
 function insertResult(returningRows: unknown[] = []) {
@@ -245,7 +242,11 @@ describe("confirmed booking payment accounting", () => {
         creditRevenueAmount: "180180",
         creditPpnAmount: "19820",
       }]))
-      .mockImplementationOnce(() => selectResult([{ id: 9001 }]));
+      .mockImplementationOnce(() => selectResult([
+        { id: 9001, lineType: "debit", accountCode: "1104", amount: "200000" },
+        { id: 9002, lineType: "credit", accountCode: "4-1001", amount: "180180" },
+        { id: 9003, lineType: "credit", accountCode: "2-1101", amount: "19820" },
+      ]));
 
     await createJournalEntry(
       15,
@@ -281,7 +282,11 @@ describe("confirmed booking payment accounting", () => {
         creditRevenueAmount: "180180",
         creditPpnAmount: "19820",
       }]))
-      .mockImplementationOnce(() => selectResult([{ id: 9002 }]));
+      .mockImplementationOnce(() => selectResult([
+        { id: 9001, lineType: "debit", accountCode: "1104", amount: "200000" },
+        { id: 9002, lineType: "credit", accountCode: "4-1001", amount: "180180" },
+        { id: 9003, lineType: "credit", accountCode: "2-1101", amount: "19820" },
+      ]));
 
     await expect(createJournalEntry(
       15,
@@ -332,5 +337,111 @@ describe("confirmed booking payment accounting", () => {
       pphAmount: "18018",
       netAmount: "181982",
     });
+  });
+});
+
+describe("posted payment journal PPh replay", () => {
+  type PaymentContext = NonNullable<Parameters<typeof createJournalEntry>[7]>;
+  type JournalLine = { id: number; lineType: string; accountCode: string; amount: string };
+  const context: PaymentContext = { grossAmount: 111000, pphAmount: 2000, netAmount: 109000 };
+  const header = () => ({
+    id: 305, status: "posted", bookingId: 15,
+    debitAmount: "109000", pphAmount: "2000",
+    creditRevenueAmount: "100000", creditPpnAmount: "11000",
+    grossAmount: "111000", dppAmount: "100000", taxAmount: "11000",
+  });
+  const lines = (): JournalLine[] => [
+    { id: 1, lineType: "debit", accountCode: "1104", amount: "109000" },
+    { id: 2, lineType: "debit", accountCode: "1-1301", amount: "2000" },
+    { id: 3, lineType: "credit", accountCode: "4-1001", amount: "100000" },
+    { id: 4, lineType: "credit", accountCode: "2-1101", amount: "11000" },
+  ];
+  const replay = (overrides: Partial<PaymentContext> = {}) => createJournalEntry(
+    15, "SC-0015", 100000, 11000, "2026-12-09", "Transfer Bank", 805,
+    { ...context, ...overrides },
+  );
+
+  function mockPosted(
+    journal = header(),
+    journalLines = lines(),
+  ): void {
+    mockSelect.mockImplementation((selection: unknown) =>
+      selectResult("status" in (selection as Record<string, unknown>) ? [journal] : journalLines),
+    );
+  }
+
+  beforeEach(() => {
+    mockSelect.mockReset();
+    mockInsert.mockReset();
+    mockUpdate.mockReset();
+  });
+
+  afterEach(() => {
+    expect(mockInsert).not.toHaveBeenCalled();
+    expect(mockUpdate).not.toHaveBeenCalled();
+  });
+
+  it("accepts repeated and concurrent net-cash plus PPh retries without writes", async () => {
+    mockPosted();
+    await replay();
+    await Promise.all(Array.from({ length: 8 }, () => replay()));
+    expect(mockSelect).toHaveBeenCalledTimes(18);
+  });
+
+  it("uses immutable header and lines when legacy group amount metadata is stale", async () => {
+    mockPosted({ ...header(), grossAmount: "333000", dppAmount: "300000", taxAmount: "33000" });
+    await replay();
+  });
+
+  it.each([
+    ["cash", { netAmount: 110000 }],
+    ["PPh", { pphAmount: 3000 }],
+    ["gross", { grossAmount: 112000 }],
+    ["negative PPh", { pphAmount: -2000 }],
+    ["non-finite gross", { grossAmount: Number.NaN }],
+  ])("rejects an incorrect caller %s snapshot", async (_name, overrides) => {
+    mockPosted();
+    await expect(replay(overrides as Partial<PaymentContext>))
+      .rejects.toThrow("POSTED_JOURNAL_AMOUNT_MISMATCH");
+  });
+
+  it.each([
+    ["cash", { debitAmount: "108000" }],
+    ["PPh", { pphAmount: "3000" }],
+    ["credit", { creditRevenueAmount: "99000" }],
+  ])("rejects an incorrect posted %s header", async (_name, overrides) => {
+    mockPosted({ ...header(), ...overrides });
+    await expect(replay()).rejects.toThrow("POSTED_JOURNAL_AMOUNT_MISMATCH");
+  });
+
+  it.each([
+    ["debit", 0, "108000"],
+    ["credit", 2, "99000"],
+    ["invalid amount", 1, "NaN"],
+  ])("rejects %s lines even when header totals match", async (_name, index, amount) => {
+    const journalLines = lines();
+    journalLines[Number(index)].amount = String(amount);
+    mockPosted(header(), journalLines);
+    await expect(replay()).rejects.toThrow("POSTED_JOURNAL_AMOUNT_MISMATCH");
+  });
+
+  it("rejects a different cash/PPh split even when total debits and credits balance", async () => {
+    const journalLines = lines();
+    journalLines[0].amount = "108000";
+    journalLines[1].amount = "3000";
+    mockPosted(header(), journalLines);
+    await expect(replay()).rejects.toThrow("POSTED_JOURNAL_AMOUNT_MISMATCH");
+  });
+
+  it("requires the withholding debit to use the PPh account", async () => {
+    const journalLines = lines();
+    journalLines[1].accountCode = "1104";
+    mockPosted(header(), journalLines);
+    await expect(replay()).rejects.toThrow("POSTED_JOURNAL_AMOUNT_MISMATCH");
+  });
+
+  it("keeps the posted-journal missing-lines guard", async () => {
+    mockPosted(header(), []);
+    await expect(replay()).rejects.toThrow("POSTED_JOURNAL_WITHOUT_LINES");
   });
 });
