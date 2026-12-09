@@ -12,6 +12,7 @@ import { getTableConfig, PgDialect } from "drizzle-orm/pg-core";
 import { SQL } from "drizzle-orm";
 import pg from "pg";
 import { readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { processX904NonmemberDailyAccess } from "../../services/x904NonmemberDailyAccessWorker";
 import {
   pool as appPool,
@@ -38,7 +39,8 @@ import {
 // Real multipart checkout, identity lookup, payment enrichment, HTTP payment
 // confirmation, payment-to-grant trigger, mandatory audit, PIN approval and worker.
 // The application connects as sport_center_app (no superuser or RLS bypass).
-// External OCR, blob storage, transport and accounting projection/startup are stubs.
+// External OCR, blob storage, transport and original incoming accounting projection
+// are stubs. Refund posting uses real PostgreSQL ledgers and production guards.
 // Device ACKs and snapshots are simulated fixtures, never physical-device evidence.
 // This suite refuses DEV/PROD: explicitly disposable localhost databases only.
 const url = process.env.GYM_PIN_PIPELINE_PG_URL;
@@ -235,6 +237,10 @@ suite(
           `ALTER TABLE sport_center.${table} ENABLE ROW LEVEL SECURITY; CREATE POLICY sport_center_app_backend ON sport_center.${table} FOR ALL TO sport_center_app USING(true) WITH CHECK(true)`,
         );
       }
+      await pool.query(readFileSync("src/routes/__tests__/fixtures/refundAccounting.fixture.sql", "utf8"));
+      for (const file of ["20261209_verified_booking_refunds.sql", "20261209_verified_booking_refunds_finality.sql", "20261209_verified_booking_refunds_ledger_rls.sql"]) {
+        await pool.query(readFileSync("migrations/" + file, "utf8"));
+      }
       jest.useFakeTimers(clockOptions);
       jest.setSystemTime(clock);
       process.env.GYM_X904_NONMEMBER_ACCESS_ENABLED = "true";
@@ -327,6 +333,8 @@ suite(
       app.use("/api", payments);
       const { default: bookings } = await import("../bookings.js");
       app.use("/api", bookings);
+      const { default: bookingRefunds } = await import("../bookingRefunds.js");
+      app.use("/api", bookingRefunds);
       const { default: cancellations } = await import("../cancellations.js");
       app.use("/api", cancellations);
       const { default: waBookingsAdmin } = await import("../waBookingsAdmin.js");
@@ -351,6 +359,12 @@ suite(
       await pool.query(
         "TRUNCATE sport_center.sport_bookings CASCADE; TRUNCATE sport_center.booking_history,sport_center.wa_action_tokens,sport_center.audit_logs,sport_center.x904_user_commands,sport_center.gym_x904_access_snapshots",
       );
+      await pool.query(`TRUNCATE public.sport_refunds,public.sport_payments,public.sport_bookings,
+        public.accounting_entries,public.accounting_entry_lines,public.gl_tax_lines,public.fleet_ledger_entries,
+        public.bank_mutations,public.financial_periods,public.accounting_period_locks,public.financial_closings,
+        sport_center.bank_mutations,sport_center.bank_journal_entries,sport_center.bank_account_balances,sport_center.bank_reconciliation_matches,
+        sport_center.bank_reconciliation_closing,sport_center.accounting_period_locks,
+        sport_center.accounting_journals,sport_center.accounting_journal_lines,sport_center.tax_transactions CASCADE`);
       await pool.query("TRUNCATE sport_center.gym_x904_connector_heartbeats");
       for (const table of [bookingCancellationsTable, companyInvoiceItemsTable, companyInvoicesTable, membershipPaymentsTable, bookingGroupsTable]) {
         const cfg = getTableConfig(table);
@@ -1587,6 +1601,99 @@ suite(
             COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.created_at,c.command_id) FROM sport_center.x904_user_commands c),'[]') commands
         `, [id])).rows[0];
       }
+      describe("refund revocation uses the existing verified X904 worker", () => {
+        async function activatedForRefund(s: MatrixIdentity, consumeAck = true, wrongUid = false) {
+          const id = await matrixCheckout(s);
+          await tick(new Date(matrixStart.getTime() + 2000));
+          const activate = (await commands()).find((c: any) => c.command_type === "ACTIVATE_USER");
+          expect(activate).toBeDefined();
+          const ackAt = new Date(matrixStart.getTime() + 10000);
+          await pool.query("UPDATE sport_center.x904_user_commands SET state='completed',completed_at=$2,result=$3 WHERE command_id=$1",
+            [activate.command_id, ackAt, JSON.stringify({ readBackConfirmed: true, deviceUid: wrongUid ? 999 : s.uid, afterGroup: 1 })]);
+          await matrixSnapshot(new Date(matrixStart.getTime() + 11000), s.pin, 1);
+          if (consumeAck) {
+            await tick(new Date(matrixStart.getTime() + 12000));
+            expect((await grant(id)).access_state).toBe("active");
+          }
+          return { id, activate, ackAt };
+        }
+
+        test.each([variants[0], variants[1]])("full refund closes active $identity on the fast expiry sweep before its original expiry", async s => {
+          const { id, ackAt } = await activatedForRefund(s);
+          // Only the financial outcome is a fixture in these worker-specific
+          // cases. The refund HTTP suite below covers that actual transaction.
+          await pool.query("UPDATE sport_center.sport_bookings SET status='refunded' WHERE id=$1", [id]);
+          const at = new Date(matrixStart.getTime() + 14000);
+          await processX904NonmemberDailyAccess(db as any, at, true);
+          const suspend = (await commands()).find((c: any) => c.command_type === "SUSPEND_USER");
+          expect(suspend).toMatchObject({ state: "queued", user_pin: s.pin });
+          expect((await payment(id)).status).toBe("confirmed");
+          expect((await grant(id)).activated_at).toEqual(ackAt);
+          expect((await grant(id)).access_state).not.toBe("expired");
+          await pool.query("UPDATE sport_center.x904_user_commands SET state='completed',completed_at=$2,result=$3 WHERE command_id=$1",
+            [suspend.command_id, new Date(at.getTime() + 1000), JSON.stringify({ readBackConfirmed: true, deviceUid: s.uid, afterGroup: 2 })]);
+          await matrixSnapshot(new Date(at.getTime() + 2000), s.pin, 2);
+          await processX904NonmemberDailyAccess(db as any, new Date(at.getTime() + 3000), true);
+          expect((await grant(id)).access_state).toBe("expired");
+          await processX904NonmemberDailyAccess(db as any, new Date(at.getTime() + 4000), true);
+          expect(await commands()).toHaveLength(2);
+        });
+
+        test("refund cancels an unclaimed activation without inventing a device transition", async () => {
+          const id = await matrixCheckout(variants[0]);
+          await tick(new Date(matrixStart.getTime() + 2000));
+          await pool.query("UPDATE sport_center.sport_bookings SET status='refunded' WHERE id=$1", [id]);
+          await processX904NonmemberDailyAccess(db as any, new Date(matrixStart.getTime() + 3000), true);
+          expect(await commands()).toEqual([expect.objectContaining({ command_type: "ACTIVATE_USER", state: "cancelled" })]);
+          expect((await grant(id)).activated_at).toBeNull();
+          expect((await payment(id)).status).toBe("confirmed");
+        });
+
+        test("refund consumes a late correct-UID activation ACK and queues the verified suspension", async () => {
+          const { id, ackAt } = await activatedForRefund(variants[0], false);
+          expect((await grant(id)).activated_at).toBeNull();
+          await pool.query("UPDATE sport_center.sport_bookings SET status='refunded' WHERE id=$1", [id]);
+          await processX904NonmemberDailyAccess(db as any, new Date(matrixStart.getTime() + 14000), true);
+          expect((await grant(id)).activated_at).toEqual(ackAt);
+          expect((await commands()).filter((c: any) => c.command_type === "SUSPEND_USER"))
+            .toEqual([expect.objectContaining({ state: "queued", user_pin: "700" })]);
+        });
+
+        test("a late wrong-UID ACK cannot claim activation ownership or suspend another identity", async () => {
+          const { id } = await activatedForRefund(variants[0], false, true);
+          await pool.query("UPDATE sport_center.sport_bookings SET status='refunded' WHERE id=$1", [id]);
+          await processX904NonmemberDailyAccess(db as any, new Date(matrixStart.getTime() + 14000), true);
+          expect((await grant(id)).activated_at).toBeNull();
+          expect((await commands()).filter((c: any) => c.command_type === "SUSPEND_USER")).toHaveLength(0);
+        });
+
+        test.each(["confirmed", "refunded"])("a shared PIN protects only a still-entitled other booking (%s)", async otherStatus => {
+          const { id } = await activatedForRefund(variants[0]);
+          // Historical grants awaiting verified closure can coexist with a new
+          // live grant under the real partial unique index. Keep that index.
+          await pool.query("UPDATE sport_center.x904_nonmember_daily_access SET access_state='review_required' WHERE booking_id=$1", [id]);
+          const first = await matrixBooking(id);
+          const sourcePayment = (await pool.query("SELECT * FROM sport_center.sport_payments WHERE booking_id=$1", [id])).rows[0];
+          const copy = async (table: any, row: any, overrides: any) => {
+            const cfg = getTableConfig(table);
+            const names = cfg.columns.map(c => c.name).filter(n => n !== "id");
+            const values = names.map(n => Object.hasOwn(overrides, n) ? overrides[n] : row[n]);
+            return (await pool.query(`INSERT INTO ${ident(cfg.schema!)}.${ident(cfg.name)} (${names.map(ident).join(",")}) VALUES (${names.map((_,i)=>"$"+(i+1)).join(",")}) RETURNING id`, values)).rows[0].id;
+          };
+          const secondId = await copy(bookingsTable, first, { order_number: first.order_number + "-OTHER", status: "confirmed" });
+          const secondPayment = await copy(paymentsTable, sourcePayment, { booking_id: secondId, provider_id: "overlap-" + secondId, provider_order_id: "overlap-order-" + secondId });
+          await pool.query(`INSERT INTO sport_center.x904_nonmember_daily_access
+            (device_serial,identity_type,identity_label,user_pin,device_uid,verified_name,booking_id,payment_id,confirmed_at,expires_at,activated_at,verification_state,access_state)
+            SELECT device_serial,identity_type,identity_label,user_pin,device_uid,verified_name,$2,$3,confirmed_at,expires_at,activated_at,verification_state,CASE WHEN $4::text='confirmed' THEN 'active' ELSE 'review_required' END
+            FROM sport_center.x904_nonmember_daily_access WHERE booking_id=$1
+            ON CONFLICT (booking_id) DO UPDATE SET activated_at=EXCLUDED.activated_at,expires_at=EXCLUDED.expires_at,access_state=EXCLUDED.access_state`, [id, secondId, secondPayment, otherStatus]);
+          if (otherStatus === "refunded") await pool.query("UPDATE sport_center.sport_bookings SET status='refunded' WHERE id=$1", [secondId]);
+          await pool.query("UPDATE sport_center.sport_bookings SET status='refunded' WHERE id=$1", [id]);
+          await processX904NonmemberDailyAccess(db as any, new Date(matrixStart.getTime() + 14000), true);
+          expect((await commands()).filter((c: any) => c.command_type === "SUSPEND_USER")).toHaveLength(otherStatus === "confirmed" ? 0 : 1);
+        });
+      });
+
       describe("HTTP cancellation and refund boundaries", () => {
         const methods = ["canonical", "legacy"] as const;
         function cancel(id: number, method: typeof methods[number], actorToken: string | null = matrixAdminToken, reason: unknown = "ISOLATED HTTP CANCELLATION") {
@@ -2402,6 +2509,452 @@ suite(
         expect((await payment(id)).id).toBe(originalPayment.id);
         const identity: MatrixIdentity = { source: "gym_public_guest", identity: "pin", pin: "701", uid: 344, name: visitor };
         await matrixLifecycle(id, identity, true);
+      });
+      describe("verified refund HTTP and real financial ledgers", () => {
+        const recipient = { name: "TEST REFUND CUSTOMER", bankName: "TEST BANK", accountNumber: "1234567890" };
+        let savedMatrixDay = "";
+        let financialDay = "";
+        let savedMatrixStart: Date;
+        beforeEach(async () => {
+          savedMatrixDay = matrixDay; savedMatrixStart = matrixStart;
+          const now = (await pool.query("SELECT (now() AT TIME ZONE 'Asia/Jakarta')::date::text AS day,((now() AT TIME ZONE 'Asia/Jakarta')::date-1)::text AS booking_day")).rows[0];
+          // Exercise booking/activation on a past open business day; bank
+          // evidence and delayed ACK delivery use the real DB clock. The VIS
+          // fixture below translates its SQL snapshot clock at confirmation.
+          // CI therefore also works outside 06:00–23:00 WIB.
+          financialDay = now.day; matrixDay = now.booking_day;
+          matrixStart = new Date(matrixDay + "T08:00:00+07:00");
+          jest.setSystemTime(matrixStart);
+          const { createToken } = await import("../../lib/auth.js");
+          token = createToken(302, "staff"); adminToken = createToken(303, "finance"); matrixAdminToken = createToken(306, "admin");
+          await pool.query("TRUNCATE sport_center.gym_x904_access_snapshots");
+          await matrixSnapshot(new Date(matrixStart.getTime() - 1000));
+        });
+        afterEach(() => { matrixDay = savedMatrixDay; matrixStart = savedMatrixStart; });
+
+        function requestBody(id: number, suffix = "one") {
+          return { idempotencyKey: `isolated-refund-${id}-${suffix}`, reason: "ISOLATED CUSTOMER REFUND", recipient };
+        }
+        function askRefund(id: number, body: any = requestBody(id), actorToken: string | null = token) {
+          let call = request.post(`/api/bookings/${id}/refunds`);
+          if (actorToken) call = call.set("Authorization", "Bearer " + actorToken);
+          return call.send(body);
+        }
+        async function makeRefund(id: number) {
+          const response = await askRefund(id);
+          expect({ status: response.status, code: response.body.code, error: response.body.error }).toEqual({ status: 201, code: undefined, error: undefined });
+          return response.body.request;
+        }
+        async function original(id: number, taxAmount = 0) {
+          const p = await payment(id);
+          await pool.query("SELECT sport_center.test_seed_refund_original($1,$2)", [p.id, taxAmount]);
+          return p;
+        }
+        async function bankOut(amount = "30000.00", overrides: Record<string, unknown> = {}) {
+          const row: Record<string, unknown> = {
+            company_id: 5, bank_account_id: "TEST-ACCOUNT", transaction_date: financialDay,
+            description: "BANK TRANSFER TO TEST REFUND CUSTOMER", credit_amount: "0.00", debit_amount: amount,
+            amount, direction: "OUT", mutation_key: "isolated-bank-" + randomUUID(),
+            source_classification: "bank_statement", status: "unmatched", ...overrides,
+          };
+          const columns = Object.keys(row);
+          const inserted = (await pool.query(`INSERT INTO sport_center.bank_mutations (${columns.map(ident).join(",")}) VALUES (${columns.map((_, i) => "$" + (i + 1)).join(",")}) RETURNING id`, Object.values(row))).rows[0];
+          const reference = "TEST-REFUND-" + inserted.id;
+          await pool.query("UPDATE sport_center.bank_mutations SET raw_payload=$2::jsonb WHERE id=$1", [inserted.id, JSON.stringify({ bank_reference: reference })]);
+          return { id: Number(inserted.id), reference };
+        }
+        function verifyRefund(id: number, evidence: { id: number; reference: string }, extra: Record<string, unknown> = {}, actorToken: string | null = adminToken) {
+          let call = request.post(`/api/booking-refunds/${id}/verify`);
+          if (actorToken) call = call.set("Authorization", "Bearer " + actorToken);
+          return call.send({ bankMutationId: evidence.id, transferReference: evidence.reference,
+            proofUrl: "https://isolated.invalid/refund-proof.png", recipientConfirmed: true, ...extra });
+        }
+        async function financeState() {
+          const tableNames = ["sport_center.booking_refund_requests", "sport_center.booking_refund_payments",
+            "sport_center.booking_refund_scope", "public.sport_refunds", "public.sport_bookings", "public.sport_payments",
+            "public.accounting_entries", "public.accounting_entry_lines", "public.fleet_ledger_entries", "public.gl_tax_lines",
+            "sport_center.bank_mutations", "sport_center.bank_journal_entries", "sport_center.bank_account_balances", "sport_center.tax_transactions",
+            "sport_center.accounting_journals", "sport_center.accounting_journal_lines", "sport_center.booking_history",
+            "sport_center.booking_cancellations", "sport_center.audit_logs"];
+          const values: Record<string, unknown> = {};
+          for (const name of tableNames) values[name] = (await pool.query(`SELECT to_jsonb(t) AS row FROM ${name} t ORDER BY to_jsonb(t)::text`)).rows;
+          values.bookings = (await pool.query("SELECT * FROM sport_center.sport_bookings ORDER BY id")).rows;
+          values.payments = (await pool.query("SELECT * FROM sport_center.sport_payments ORDER BY id")).rows;
+          values.commands = await commands();
+          return values;
+        }
+        async function prepared(taxAmount = 0, identity = variants[0]) {
+          const historicalVis = identity.source === "gym_public_guest" && identity.identity === "card";
+          const id = await matrixCheckout(identity, !historicalVis);
+          if (historicalVis) {
+            // The real VIS allocator uses PostgreSQL now() for inventory age,
+            // while the worker accepts the historical test clock. Supply its
+            // actual SQL-clock snapshot, then translate fixture timestamps back
+            // before simulating that day's worker. Do not create/verify a grant
+            // or record a handover through test SQL.
+            await matrixSnapshot((await pool.query("SELECT clock_timestamp() AS at")).rows[0].at);
+            await matrixConfirm(id);
+            const reserved = await pool.query(`UPDATE sport_center.gym_vis_card_reservations r
+              SET reserved_at=p.confirmed_at,funds_verified_at=p.confirmed_at
+              FROM sport_center.sport_payments p
+              WHERE r.booking_id=$1 AND p.id=r.payment_id RETURNING r.id`, [id]);
+            expect(reserved.rows).toHaveLength(1);
+            expect(await grant(id)).toMatchObject({ identity_type: "card", verification_state: "verified", access_state: "pending", activated_at: null });
+            await matrixSnapshot(new Date(matrixStart.getTime() - 1000));
+          }
+          const p = await original(id, taxAmount);
+          const refund = await makeRefund(id); const evidence = await bankOut();
+          return { id, p, refund, evidence };
+        }
+
+        test("administrative sessions are required and staff cannot approve financial refunds", async () => {
+          const id = await matrixCheckout(variants[0]); await original(id);
+          const { createToken } = await import("../../lib/auth.js");
+          const before = await financeState();
+          for (const [actorToken, status] of [[null, 401], [createToken(305, "customer"), 403], [createToken(304, "staff"), 401], [createToken(305, "staff"), 401]] as const) {
+            expect((await askRefund(id, requestBody(id), actorToken)).status).toBe(status);
+            expect(await financeState()).toEqual(before);
+          }
+          const refund = await makeRefund(id); const evidence = await bankOut();
+          const pending = await financeState();
+          expect((await verifyRefund(refund.id, evidence, {}, token)).status).toBe(403);
+          expect((await request.get(`/api/booking-refunds/${refund.id}/bank-candidates`).set("Authorization", "Bearer " + token)).status).toBe(403);
+          expect(await financeState()).toEqual(pending);
+          const summary = await request.get(`/api/bookings/${id}/refunds`).set("Authorization", "Bearer " + token);
+          expect(summary.body.capabilities).toEqual({ canRequest: true, canVerify: false });
+        });
+
+        test.each(["unpaid", "unverified"])("%s funds cannot become a refund request", async mode => {
+          const id = mode === "unpaid" ? await matrixCreateUnpaidBooking(variants[0]) : await matrixCheckout(variants[0], false);
+          const before = await financeState();
+          const result = await askRefund(id);
+          expect(result.status).toBe(409); expect(await financeState()).toEqual(before);
+        });
+
+        test("amount and group scope are server fixed; requests preserve money and are idempotent", async () => {
+          const id = await matrixCheckout(variants[0]); const p = await original(id);
+          const paymentBefore = (await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [p.id])).rows[0];
+          const bookingBefore = await matrixBooking(id);
+          expect((await askRefund(id, { ...requestBody(id), amount: "1.00" })).body.code).toBe("REFUND_AMOUNT_SERVER_FIXED");
+          const refund = await makeRefund(id);
+          expect(refund).toMatchObject({ status: "pending", amount: "30000.00", bookingIds: [id], requestedBy: { id: 302, name: "TEST OPERATOR", role: "staff" } });
+          expect(await matrixBooking(id)).toEqual(bookingBefore);
+          expect((await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [p.id])).rows[0]).toEqual(paymentBefore);
+          const beforeReplay = await financeState();
+          const replay = await askRefund(id);
+          expect(replay.status).toBe(200); expect(replay.body.alreadyExists).toBe(true);
+          expect((await askRefund(id, { ...requestBody(id), reason: "DIFFERENT REQUEST" })).status).toBe(409);
+          expect((await askRefund(id, requestBody(id, "second"))).status).toBe(409);
+          expect(await financeState()).toEqual(beforeReplay);
+          const cancel = await request.patch(`/api/bookings/${id}`).set("Authorization", "Bearer " + matrixAdminToken).send({ status: "cancelled", adminNotes: "direct cancellation" });
+          expect(cancel.status).toBe(409);
+        });
+
+        test("void requires finance, releases the payment reservation, and keeps its immutable audit", async () => {
+          const { id, refund } = await prepared();
+          const call = (bearer: string) => request.post(`/api/booking-refunds/${refund.id}/void`).set("Authorization", "Bearer " + bearer).send({ reason: "CUSTOMER RETAINS BOOKING" });
+          expect((await call(token)).status).toBe(403);
+          expect((await call(adminToken)).body.request.status).toBe("voided");
+          expect((await payment(id)).status).toBe("confirmed"); expect((await matrixBooking(id)).status).toBe("confirmed");
+          expect((await pool.query("SELECT reserved FROM sport_center.booking_refund_payments WHERE request_id=$1", [refund.id])).rows).toEqual([{ reserved: false }]);
+          expect((await askRefund(id, requestBody(id, "after-void"))).status).toBe(201);
+          await expect(appPool.query("UPDATE sport_center.booking_refund_requests SET reason='TAMPER' WHERE id=$1", [refund.id])).rejects.toHaveProperty("code", "23514");
+        });
+
+        test.each([0, 3000])("verified OUT posts an exact balanced refund including tax %i and preserves original confirmed receipts", async taxAmount => {
+          const { id, p, refund, evidence } = await prepared(taxAmount);
+          const candidates = await request.get(`/api/booking-refunds/${refund.id}/bank-candidates`).set("Authorization", "Bearer " + adminToken);
+          expect(candidates.status).toBe(200);
+          expect(candidates.body.candidates).toContainEqual(expect.objectContaining({ id: evidence.id, approvedAt: null }));
+          const result = await verifyRefund(refund.id, evidence);
+          expect({ status: result.status, code: result.body.code, error: result.body.error }).toEqual({ status: 200, code: undefined, error: undefined });
+          expect(result.body.request).toMatchObject({ id: refund.id, status: "completed", amount: "30000.00", bankMutationId: evidence.id,
+            verifiedBy: { id: 303, name: "TEST FINANCE", role: "finance" }, access: { state: "not_activated" } });
+          expect((await matrixBooking(id)).status).toBe("refunded"); expect((await payment(id)).status).toBe("confirmed");
+          const receipt = (await pool.query("SELECT * FROM public.sport_refunds WHERE sc_refund_request_id=$1", [refund.id])).rows[0];
+          const mirrors = (await pool.query("SELECT p.id AS payment_id,b.id AS booking_id,p.status,p.source_payment_id,b.status AS booking_status FROM public.sport_payments p JOIN public.sport_bookings b ON b.id=p.booking_id WHERE p.source_payment_id=$1", [p.id])).rows[0];
+          expect(receipt).toMatchObject({ status: "completed", payment_id: mirrors.payment_id, booking_id: mirrors.booking_id, bank_mutation_id: evidence.id, source_payment_ids: [p.id], source_booking_ids: [id] });
+          expect(mirrors).toMatchObject({ status: "paid", booking_status: "refunded" });
+          expect(Number(mirrors.source_payment_id)).toBe(p.id);
+          const entries = (await pool.query("SELECT e.id,e.status,sum(l.debit)::text AS debit,sum(l.credit)::text AS credit FROM public.accounting_entries e JOIN public.accounting_entry_lines l ON l.entry_id=e.id WHERE e.id=ANY($1::int[]) GROUP BY e.id ORDER BY e.id", [[receipt.recognition_entry_id, receipt.outflow_entry_id]])).rows;
+          expect(entries).toHaveLength(2);
+          for (const entry of entries) { expect(entry.status).toBe("posted"); expect(Number(entry.debit)).toBe(30000); expect(Number(entry.credit)).toBe(30000); }
+          const cash = (await pool.query("SELECT account_id,debit::text,credit::text FROM public.accounting_entry_lines WHERE entry_id=$1 ORDER BY id", [receipt.outflow_entry_id])).rows;
+          expect(cash.map(row => [row.account_id, Number(row.debit), Number(row.credit)])).toEqual([[950003, 30000, 0], [950001, 0, 30000]]);
+          expect((await pool.query("SELECT status,accounting_posted FROM sport_center.bank_mutations WHERE id=$1", [evidence.id])).rows[0]).toEqual({ status: "approved", accounting_posted: true });
+          expect((await pool.query("SELECT count(*)::int AS n FROM sport_center.bank_journal_entries WHERE mutation_id=$1", [evidence.id])).rows[0].n).toBe(1);
+          expect(Number((await pool.query("SELECT current_balance FROM sport_center.bank_account_balances WHERE bank_account_id='TEST-ACCOUNT' AND company_id=5")).rows[0].current_balance)).toBe(-30000);
+          expect((await pool.query("SELECT count(*)::int AS n FROM sport_center.booking_history WHERE booking_id=$1 AND to_status='refunded'", [id])).rows[0].n).toBe(1);
+          expect((await pool.query("SELECT refund_status,refund_amount FROM sport_center.booking_cancellations WHERE booking_id=$1", [id])).rows[0]).toMatchObject({ refund_status: "completed", refund_amount: "30000.00" });
+          if (taxAmount) {
+            expect(Number((await pool.query("SELECT sum(tax_amount)::text AS n FROM public.gl_tax_lines WHERE accounting_entry_id=$1", [receipt.recognition_entry_id])).rows[0].n)).toBe(-taxAmount);
+            expect(Number((await pool.query("SELECT sum(tax_amount)::text AS n FROM sport_center.tax_transactions WHERE transaction_type='reversal'")).rows[0].n)).toBe(-taxAmount);
+          }
+        });
+
+        test.each([
+          ["wrong amount", { amount: "29999.00", debit_amount: "29999.00" }],
+          ["incoming money", { direction: "IN", debit_amount: "0.00", credit_amount: "30000.00" }],
+          ["other company", { company_id: 6 }],
+          ["other bank", { bank_account_id: "WRONG-ACCOUNT" }],
+          ["synthetic evidence", { source_classification: "synthetic", uat_marker: "fixture" }],
+          ["already rejected", { status: "rejected" }],
+        ] as const)("%s is rejected with no financial, booking, audit or bank approval change", async (_name, override) => {
+          const id = await matrixCheckout(variants[0]); await original(id); const refund = await makeRefund(id);
+          const evidence = await bankOut("30000.00", override); const before = await financeState();
+          expect((await verifyRefund(refund.id, evidence)).status).toBe(409);
+          expect(await financeState()).toEqual(before);
+        });
+
+        test.each([
+          ["recipient not verified", { recipientConfirmed: false }, 400],
+          ["insecure proof", { proofUrl: "http://isolated.invalid/proof.png" }, 400],
+          ["different bank reference", { transferReference: "WRONG-REFERENCE" }, 409],
+          ["client amount", { amount: "30000" }, 400],
+        ] as const)("%s cannot mark a refund complete", async (_name, override, status) => {
+          const { refund, evidence } = await prepared(); const before = await financeState();
+          expect((await verifyRefund(refund.id, evidence, override)).status).toBe(status);
+          expect(await financeState()).toEqual(before);
+        });
+
+        test("changed source payment is detected before bank approval or posting", async () => {
+          const { p, refund, evidence } = await prepared();
+          await pool.query("UPDATE sport_center.sport_payments SET provider_reference='CHANGED AFTER REQUEST' WHERE id=$1", [p.id]);
+          const before = await financeState();
+          const result = await verifyRefund(refund.id, evidence);
+          expect(result.status).toBe(409); expect(result.body.code).toBe("REFUND_SCOPE_CHANGED");
+          expect(await financeState()).toEqual(before);
+        });
+
+        test("new unverified receipt after request prevents stale full refund", async () => {
+          const { id, refund, evidence } = await prepared();
+          const cfg = getTableConfig(paymentsTable); const source = (await pool.query("SELECT * FROM sport_center.sport_payments WHERE booking_id=$1", [id])).rows[0];
+          const names = cfg.columns.map(c => c.name).filter(n => n !== "id");
+          const row = { ...source, status: "waiting_confirmation", provider_id: "new-after-request", provider_order_id: "new-after-request", confirmed_at: null };
+          await pool.query(`INSERT INTO sport_center.sport_payments (${names.map(ident).join(",")}) VALUES (${names.map((_, i) => "$" + (i + 1)).join(",")})`, names.map(n => row[n]));
+          const before = await financeState();
+          expect((await verifyRefund(refund.id, evidence)).status).toBe(409); expect(await financeState()).toEqual(before);
+        });
+
+        test("missing original canonical journals cannot silently return money", async () => {
+          const id = await matrixCheckout(variants[0]); const refund = await makeRefund(id); const evidence = await bankOut();
+          const before = await financeState();
+          expect((await verifyRefund(refund.id, evidence)).status).toBe(409); expect(await financeState()).toEqual(before);
+        });
+
+        test("closed financial period rejects and rolls back the OUT approval", async () => {
+          const { refund, evidence } = await prepared();
+          await pool.query("INSERT INTO public.financial_periods(company_id,year,month,is_closed) VALUES(5,EXTRACT(YEAR FROM $1::date),EXTRACT(MONTH FROM $1::date),true)", [financialDay]);
+          const before = await financeState(); const result = await verifyRefund(refund.id, evidence);
+          expect(result.status).toBe(423); expect(result.body.code).toBe("REFUND_PERIOD_CLOSED"); expect(await financeState()).toEqual(before);
+        });
+
+        test.each([
+          ["mandatory audit", "sport_center.audit_logs", "action <> 'BOOKING_REFUND_VERIFIED'"],
+          ["booking history", "sport_center.booking_history", "to_status::text <> 'refunded'"],
+          ["refund receipt", "sport_center.booking_cancellations", "refund_status <> 'completed'"],
+          ["canonical journal", "public.accounting_entry_lines", "source_module IS DISTINCT FROM 'booking_refund'"],
+        ] as const)("%s failure rolls back the entire verification", async (_name, tableName, predicate) => {
+          const { refund, evidence } = await prepared(); const before = await financeState();
+          await pool.query(`ALTER TABLE ${tableName} ADD CONSTRAINT isolated_refund_failure CHECK (${predicate}) NOT VALID`);
+          try {
+            expect((await verifyRefund(refund.id, evidence)).status).toBe(503); expect(await financeState()).toEqual(before);
+          } finally { await pool.query(`ALTER TABLE ${tableName} DROP CONSTRAINT isolated_refund_failure`); }
+        });
+
+        test("concurrent retries produce one refund and reject replacement evidence", async () => {
+          const { id, refund, evidence } = await prepared();
+          const results = await Promise.all([verifyRefund(refund.id, evidence), verifyRefund(refund.id, evidence)]);
+          expect(results.map(r => r.status)).toEqual([200, 200]); expect(results.filter(r => r.body.alreadyCompleted)).toHaveLength(1);
+          expect((await pool.query("SELECT count(*)::int AS n FROM public.sport_refunds")).rows[0].n).toBe(1);
+          expect((await pool.query("SELECT count(*)::int AS n FROM public.accounting_entries WHERE source::text IN ('sport_center_refund','sport_center_booking_refund')")).rows[0].n).toBe(2);
+          const other = await bankOut(); const before = await financeState();
+          expect((await verifyRefund(refund.id, other)).status).toBe(409); expect((await askRefund(id, requestBody(id, "again"))).status).toBe(409);
+          expect(await financeState()).toEqual(before);
+        });
+
+        test("one OUT transfer cannot settle a second unrelated booking", async () => {
+          const first = await prepared(); expect((await verifyRefund(first.refund.id, first.evidence)).status).toBe(200);
+          const id = await matrixCheckout(variants[1]); await original(id); const refund = await makeRefund(id); const before = await financeState();
+          expect((await verifyRefund(refund.id, first.evidence)).status).toBe(409); expect(await financeState()).toEqual(before);
+        });
+
+        test("group DP and settlement refund only the confirmed total once, with exact allocations", async () => {
+          const first = await matrixCheckout(variants[0], false); const second = await matrixCheckout(variants[1], false);
+          await matrixConfirm(first); await matrixConfirm(second);
+          const one = await payment(first), two = await payment(second); const groupRef = "TEST-GROUP-" + first;
+          await pool.query("INSERT INTO sport_center.booking_groups(group_ref,customer_phone,customer_name,total_payment,down_payment,is_dp_paid,status) VALUES($1,'628111222333','TEST REFUND CUSTOMER',60000,10000,true,'paid')", [groupRef]);
+          await pool.query("UPDATE sport_center.sport_bookings SET group_ref=$2 WHERE id=ANY($1::int[])", [[first, second], groupRef]);
+          await pool.query("UPDATE sport_center.sport_payments SET payment_type=CASE WHEN id=$1 THEN 'dp'::sport_center.payment_type ELSE 'pelunasan'::sport_center.payment_type END,amount=CASE WHEN id=$1 THEN 10000 ELSE 20000 END,net_amount=CASE WHEN id=$1 THEN 10000 ELSE 20000 END WHERE id=ANY($2::int[])", [one.id, [one.id, two.id]]);
+          await pool.query("UPDATE sport_center.sport_payments SET bank_account_id='TEST-SECOND-INCOMING' WHERE id=$1", [two.id]);
+          await original(first); await original(second);
+          const refund = await makeRefund(second);
+          expect(refund).toMatchObject({ bookingIds: [first, second], groupRef, amount: "30000.00" });
+          const evidence = await bankOut(); const result = await verifyRefund(refund.id, evidence);
+          expect({ status: result.status, code: result.body.code }).toEqual({ status: 200, code: undefined });
+          expect((await matrixBooking(first)).status).toBe("refunded"); expect((await matrixBooking(second)).status).toBe("refunded");
+          expect((await pool.query("SELECT status FROM sport_center.booking_groups WHERE group_ref=$1", [groupRef])).rows[0].status).toBe("cancelled");
+          const receipt = (await pool.query("SELECT payment_id,source_payment_ids,refund_amount FROM public.sport_refunds")).rows[0];
+          expect(receipt.payment_id).toBeNull(); expect(receipt.source_payment_ids).toEqual([one.id, two.id]); expect(Number(receipt.refund_amount)).toBe(30000);
+          const cancellations = (await pool.query("SELECT refund_amount FROM sport_center.booking_cancellations ORDER BY booking_id")).rows;
+          expect(cancellations.map(row => Number(row.refund_amount))).toEqual([15000, 15000]);
+          // Existing merge/group endpoints must not reopen or redefine a
+          // completed refund, even though they bypass the booking status API.
+          for (const [statement, args] of [
+            ["UPDATE sport_center.booking_groups SET status='paid' WHERE group_ref=$1", [groupRef]],
+            ["UPDATE sport_center.booking_groups SET total_payment=1 WHERE group_ref=$1", [groupRef]],
+            ["UPDATE sport_center.sport_bookings SET group_ref=NULL WHERE id=$1", [first]],
+            ["UPDATE sport_center.sport_bookings SET group_ref='OTHER-GROUP' WHERE id=$1", [second]],
+          ] as const) await expect(appPool.query(statement, [...args])).rejects.toHaveProperty("code", "23514");
+          await expect(pool.query("DELETE FROM sport_center.booking_groups WHERE group_ref=$1", [groupRef])).rejects.toHaveProperty("code", "23514");
+          const source = await matrixBooking(first), cfg = getTableConfig(bookingsTable);
+          const columns = cfg.columns.map(column => column.name).filter(name => name !== "id");
+          const clone = { ...source, status: "pending_payment", order_number: source.order_number + "-REFUND-GROUP-INSERT" };
+          const insertSql = `INSERT INTO sport_center.sport_bookings (${columns.map(ident).join(",")}) VALUES (${columns.map((_, i) => "$" + (i + 1)).join(",")}) RETURNING id`;
+          await expect(appPool.query(insertSql, columns.map(name => clone[name]))).rejects.toHaveProperty("code", "23514");
+          const outside = (await appPool.query(insertSql, columns.map(name => name === "group_ref" ? null : clone[name]))).rows[0];
+          await expect(appPool.query("UPDATE sport_center.sport_bookings SET group_ref=$2 WHERE id=$1", [outside.id, groupRef])).rejects.toHaveProperty("code", "23514");
+          await appPool.query("UPDATE sport_center.booking_groups SET notes='Administrative follow-up only' WHERE group_ref=$1", [groupRef]);
+          expect((await pool.query("SELECT status FROM sport_center.booking_groups WHERE group_ref=$1", [groupRef])).rows[0].status).toBe("cancelled");
+        });
+
+        test("a prior-day transfer uses its statement date while verification is recorded today", async () => {
+          const id = await matrixCheckout(variants[0]); const p = await payment(id);
+          await pool.query("UPDATE sport_center.sport_payments SET paid_at=now()-interval '2 days',confirmed_at=now()-interval '2 days' WHERE id=$1", [p.id]);
+          await original(id); const refund = await makeRefund(id);
+          const yesterday = (await pool.query("SELECT ((now() AT TIME ZONE 'Asia/Jakarta')::date-1)::text AS day")).rows[0].day;
+          const evidence = await bankOut("30000.00", { transaction_date: yesterday });
+          const result = await verifyRefund(refund.id, evidence);
+          expect({ status: result.status, code: result.body.code }).toEqual({ status: 200, code: undefined });
+          const row = (await pool.query("SELECT (refunded_at AT TIME ZONE 'Asia/Jakarta')::date::text AS refunded_day,(verified_at AT TIME ZONE 'Asia/Jakarta')::date::text AS verified_day FROM public.sport_refunds")).rows[0];
+          expect(row).toEqual({ refunded_day: yesterday, verified_day: financialDay });
+        });
+
+        test("a legacy refund receipt stays visible to the unprivileged duplicate guard", async () => {
+          const { id, p, refund, evidence } = await prepared();
+          const mirror = (await pool.query("SELECT id,booking_id FROM public.sport_payments WHERE source_payment_id=$1", [p.id])).rows[0];
+          await pool.query("INSERT INTO public.sport_refunds(company_id,booking_id,payment_id,refund_number,refund_amount,refund_reason,status) VALUES(5,$1,$2,'LEGACY-REFUND',30000,'EARLIER REFUND','completed')", [mirror.booking_id, mirror.id]);
+          const before = await financeState();
+          expect((await verifyRefund(refund.id, evidence)).status).toBe(409); expect(await financeState()).toEqual(before);
+          expect((await matrixBooking(id)).status).toBe("confirmed");
+        });
+
+        test("a compatible already posted OUT is adopted without a second bank debit", async () => {
+          const { refund, evidence } = await prepared();
+          const entry = (await pool.query(`INSERT INTO public.accounting_entries
+            (entry_number,journal_id,date,ref,status,entry_status,source,source_id,total_debit,total_credit,company_id,provider_reference,created_by_id)
+            VALUES($1,951002,$2::date,$1,'draft','DRAFT','bank_reconciliation',$3,30000,30000,5,$4,'isolated-test-fixture') RETURNING id`,
+            ["ADOPT-OUT-" + evidence.id, financialDay, evidence.id, evidence.reference])).rows[0];
+          await pool.query("INSERT INTO public.accounting_entry_lines(entry_id,account_id,debit,credit,company_id) VALUES($1,950003,30000,0,5),($1,950001,0,30000,5)", [entry.id]);
+          await pool.query("UPDATE public.accounting_entries SET status='posted',entry_status='POSTED' WHERE id=$1", [entry.id]);
+          await pool.query(`INSERT INTO public.bank_mutations(bank_account_id,transaction_date,amount,direction,mutation_key,company_id,
+            status,accounting_posted,journal_entry_id,bank_reference,source_app,source_table,source_id,source_classification)
+            VALUES('952001',$1::date,30000,'OUT',$2,5,'approved',true,$3,$4,'sport_center','bank_mutations',$5,'bank_statement')`,
+            [financialDay,"public-out-"+evidence.id,entry.id,evidence.reference,evidence.id]);
+          const journalId = "ADOPT-SC-" + evidence.id;
+          await pool.query(`UPDATE sport_center.bank_mutations SET status='approved',transaction_type='REFUND',approved_by='TEST IMPORT',
+            approved_at=now(),accounting_posted=true,journal_id=$2 WHERE id=$1`, [evidence.id,journalId]);
+          await pool.query(`INSERT INTO sport_center.bank_journal_entries(company_id,journal_id,mutation_id,direction,amount,
+            debit_account_code,debit_account_name,credit_account_code,credit_account_name,memo,candidate_type,candidate_id)
+            VALUES(5,$1,$2,'OUT',30000,'2002','LEGACY REFUND','1104','LEGACY BANK','EXISTING APPROVED OUT','expense',900002)`, [journalId,evidence.id]);
+          const result = await verifyRefund(refund.id, evidence);
+          expect({ status: result.status, code: result.body.code }).toEqual({ status: 200, code: undefined });
+          const receipt = (await pool.query("SELECT outflow_entry_id FROM public.sport_refunds WHERE sc_refund_request_id=$1", [refund.id])).rows[0];
+          expect(receipt.outflow_entry_id).toBe(entry.id);
+          expect((await pool.query("SELECT count(*)::int AS n FROM public.accounting_entries")).rows[0].n).toBe(3);
+          expect((await pool.query("SELECT count(*)::int AS n FROM sport_center.bank_journal_entries WHERE mutation_id=$1", [evidence.id])).rows[0].n).toBe(1);
+          expect(Number((await pool.query("SELECT current_balance FROM sport_center.bank_account_balances WHERE bank_account_id='TEST-ACCOUNT' AND company_id=5")).rows[0].current_balance)).toBe(-30000);
+          expect(Number((await pool.query("SELECT sum(credit)::text AS credit FROM public.accounting_entry_lines WHERE account_id=950001")).rows[0].credit)).toBe(30000);
+        });
+
+        test("completed refund stays final across legacy booking, payment and bank updates", async () => {
+          const { id, p, refund, evidence } = await prepared(); expect((await verifyRefund(refund.id, evidence)).status).toBe(200);
+          const before = await financeState();
+          for (const status of ["confirmed", "refunded"]) {
+            const response = await request.patch(`/api/bookings/${id}`).set("Authorization", "Bearer " + adminToken).send({ status });
+            expect(response.status).toBe(409); expect(response.body.code).toBe("BOOKING_REFUND_FINAL");
+          }
+          for (const [sql, args] of [
+            ["UPDATE sport_center.sport_payments SET amount=1 WHERE id=$1", [p.id]],
+            ["UPDATE sport_center.sport_bookings SET status='confirmed' WHERE id=$1", [id]],
+            ["UPDATE public.sport_bookings SET status='confirmed' WHERE sc_booking_id=$1", [id]],
+            ["UPDATE public.sport_payments SET amount=1 WHERE source_payment_id=$1", [p.id]],
+            ["UPDATE sport_center.bank_mutations SET amount=1 WHERE id=$1", [evidence.id]],
+            ["UPDATE sport_center.bank_mutations SET debit_amount=1 WHERE id=$1", [evidence.id]],
+            ["UPDATE sport_center.bank_mutations SET matched_payment_id=999 WHERE id=$1", [evidence.id]],
+            ["UPDATE sport_center.booking_refund_requests SET amount=1 WHERE id=$1", [refund.id]],
+            ["UPDATE public.sport_refunds SET refund_amount=1 WHERE sc_refund_request_id=$1", [refund.id]],
+          ] as const) await expect(appPool.query(sql, [...args])).rejects.toThrow();
+          await expect(pool.query("DELETE FROM sport_center.sport_payments WHERE id=$1", [p.id])).rejects.toHaveProperty("code", "23514");
+          expect(await financeState()).toEqual(before);
+        });
+
+        test.each(["claimed", "failed", "wrong_uid"])("%s activation evidence never claims a completed physical closure", async commandState => {
+          const { id, refund, evidence } = await prepared();
+          await tick(new Date(matrixStart.getTime() + 2000));
+          const activate = (await commands())[0];
+          expect(activate.command_type).toBe("ACTIVATE_USER");
+          await pool.query("UPDATE sport_center.x904_user_commands SET state=$2,attempts=1,completed_at=CASE WHEN $2='claimed' THEN NULL ELSE now() END,result=$3::jsonb WHERE command_id=$1",
+            [activate.command_id, commandState === "wrong_uid" ? "completed" : commandState,
+              JSON.stringify(commandState === "wrong_uid" ? { readBackConfirmed: true, deviceUid: 999, afterGroup: 1 } : { readBackConfirmed: false, errorCode: "NO_VERIFIED_ACK" })]);
+          if (commandState !== "claimed") await pool.query("UPDATE sport_center.x904_nonmember_daily_access SET access_state='review_required' WHERE booking_id=$1", [id]);
+          const result = await verifyRefund(refund.id, evidence);
+          expect(result.status).toBe(200);
+          expect(result.body.request.access.state).toBe(commandState === "claimed" ? "closing_pending" : "review_required");
+          const details = await request.get(`/api/bookings/${id}/refunds`).set("Authorization", "Bearer " + adminToken);
+          expect(details.body.requests[0].access.state).toBe(commandState === "claimed" ? "closing_pending" : "review_required");
+          expect((await commands())[0].state).toBe(commandState === "wrong_uid" ? "completed" : commandState);
+        });
+
+        test.each([variants[0], variants[3]])("a claimed $identity activation is closed only after its late ACK and a verified suspension", async identity => {
+          const { id, refund, evidence } = await prepared(0, identity);
+          const sentAt = new Date(matrixStart.getTime() + 2000);
+          const activatedAt = new Date(matrixStart.getTime() + 10000);
+          await tick(sentAt);
+          const activate = (await commands())[0];
+          // Only external command-fixture timestamps are translated. Its
+          // physical action happened on the booking day, but its ACK is not
+          // delivered until today's refund/expiry sweep.
+          await pool.query("UPDATE sport_center.x904_user_commands SET state='claimed',attempts=1,created_at=$2 WHERE command_id=$1", [activate.command_id,sentAt]);
+          const result = await verifyRefund(refund.id, evidence);
+          expect(result.status).toBe(200); expect(result.body.request.access.state).toBe("closing_pending");
+          await processX904NonmemberDailyAccess(db as any,(await pool.query("SELECT clock_timestamp() AS at")).rows[0].at,true);
+          expect(await commands()).toEqual([expect.objectContaining({command_id:activate.command_id,state:"claimed"})]);
+          await pool.query("UPDATE sport_center.x904_user_commands SET state='completed',completed_at=$3,result=$2::jsonb WHERE command_id=$1",
+            [activate.command_id,JSON.stringify({readBackConfirmed:true,deviceUid:identity.uid,afterGroup:1}),activatedAt]);
+          // This fresh SQL-clock snapshot follows both the historical action
+          // and its delayed report; it cannot backdate a physical suspension.
+          const observed = (await pool.query("SELECT clock_timestamp() AS at")).rows[0].at;
+          await matrixSnapshot(observed,identity.pin,1);
+          await processX904NonmemberDailyAccess(db as any,(await pool.query("SELECT clock_timestamp() AS at")).rows[0].at,true);
+          expect((await grant(id)).activated_at).toEqual(activatedAt);
+          const suspend = (await commands()).find((command:any)=>command.command_type==="SUSPEND_USER");
+          expect(suspend).toMatchObject({state:"queued",user_pin:identity.pin});
+          const waiting = await request.get(`/api/bookings/${id}/refunds`).set("Authorization","Bearer "+adminToken);
+          expect(["closing_pending","review_required"]).toContain(waiting.body.requests[0].access.state);
+          await pool.query("UPDATE sport_center.x904_user_commands SET state='completed',completed_at=clock_timestamp(),result=$2::jsonb WHERE command_id=$1",
+            [suspend.command_id,JSON.stringify({readBackConfirmed:true,deviceUid:identity.uid,afterGroup:2})]);
+          await new Promise(resolve => setTimeout(resolve, 5));
+          const closedObservation = (await pool.query("SELECT clock_timestamp() AS at")).rows[0].at;
+          await matrixSnapshot(closedObservation,identity.pin,2);
+          await processX904NonmemberDailyAccess(db as any,(await pool.query("SELECT clock_timestamp() AS at")).rows[0].at,true);
+          const closed = await request.get(`/api/bookings/${id}/refunds`).set("Authorization","Bearer "+adminToken);
+          expect(closed.body.requests[0].access.state).toBe("closed");
+          expect((await commands()).filter((command:any)=>command.command_type==="SUSPEND_USER")).toHaveLength(1);
+          expect((await payment(id)).status).toBe("confirmed");
+        });
+
+        test("refund cancels queued activation but never invents a physical suspension or VIS return", async () => {
+          const { id, refund, evidence } = await prepared(0, variants[3]);
+          await tick(new Date(matrixStart.getTime() + 2000));
+          expect(await commands()).toEqual([expect.objectContaining({ command_type: "ACTIVATE_USER", state: "queued" })]);
+          const result = await verifyRefund(refund.id, evidence);
+          expect(result.status).toBe(200); expect(result.body.request.access.state).toBe("not_activated");
+          expect(await commands()).toEqual([expect.objectContaining({ command_type: "ACTIVATE_USER", state: "cancelled", result: expect.objectContaining({ readBackConfirmed: false }) })]);
+          const reservation = (await pool.query("SELECT returned_at FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1", [id])).rows[0];
+          expect(reservation.returned_at).toBeNull();
+          expect((await payment(id)).status).toBe("confirmed");
+        });
       });
     });
 
