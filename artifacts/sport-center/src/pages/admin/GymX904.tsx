@@ -714,7 +714,7 @@ export default function GymX904() {
               <p>PASS hanya setelah ada perintah suspend, ACK, dan snapshot X904 Grup 2 terbaru.</p>
             </div>
           ) : <p className="mt-1">Status konfigurasi otomatis hanya tersedia bagi Owner/Super Admin.</p>}
-          <p className="mt-1">Status mesin hanya sah setelah perintah di-ACK dan grup dibaca ulang dari X904; Grup 2 berarti akses tetap ditahan.</p>
+          <p className="mt-1">Perubahan akses baru dinyatakan berhasil setelah perintah di-ACK dan grup dibaca ulang dari X904; Grup 2 berarti akses tetap ditahan.</p>
         </div>
         <div className="rounded-lg border border-border/70 bg-muted/20 p-3 text-xs text-muted-foreground space-y-1" aria-label="Sumber status direktori">
           <p>Daftar pengguna, pemetaan membership, dan grup akses dibaca secara terpisah. Pemetaan membership mengikuti data lingkungan yang sedang dibuka.</p>
