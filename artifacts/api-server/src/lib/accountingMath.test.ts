@@ -388,6 +388,24 @@ describe("posted payment journal PPh replay", () => {
     expect(mockSelect).toHaveBeenCalledTimes(18);
   });
 
+  it.each([
+    ["without withholding", 0, 111000, 777],
+    ["with withholding", 2000, 109000, 763],
+  ])("keeps QRIS receipt before MDR %s idempotent", async (_name, pph, receipt, mdr) => {
+    const journalLines = lines().filter((line) => Number(pph) > 0 || line.accountCode !== "1-1301");
+    journalLines[0].amount = String(receipt);
+    mockPosted({ ...header(), debitAmount: String(receipt), pphAmount: String(pph) }, journalLines);
+    const replayQris = () => createJournalEntry(
+      15, "SC-0015", 100000, 11000, "2026-12-09", "QRIS", 805,
+      {
+        grossAmount: 111000, pphAmount: Number(pph), netAmount: Number(receipt),
+        paymentProvider: "mandiri_direct", mdrRate: 0.007, mdrAmount: Number(mdr),
+      },
+    );
+    await replayQris();
+    await replayQris();
+  });
+
   it("uses immutable header and lines when legacy group amount metadata is stale", async () => {
     mockPosted({ ...header(), grossAmount: "333000", dppAmount: "300000", taxAmount: "33000" });
     await replay();

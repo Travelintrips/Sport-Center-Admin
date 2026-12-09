@@ -1578,6 +1578,7 @@ export async function createJournalEntry(
     taxAmount?: number | null;
     pphRate?: number | null;
     pphAmount?: number | null;
+    // Customer receipt after PPh, before provider MDR; not settlement net.
     netAmount?: number | null;
     providerReference?: string | null;
     providerOrderId?: string | null;
@@ -1950,6 +1951,8 @@ export function postConfirmedPaymentAccounting(
       input.ppnTreatment === "collected_by_customer";
     const accountingPpnAmount = collectedByCustomer ? 0 : snapshotPpn;
     const accountingGrossAmount = collectedByCustomer ? snapshotDpp : snapshotGross;
+    // payment.amount is the customer receipt. payment.net_amount is provider
+    // settlement after MDR and must not reduce this receipt/withholding journal.
     const netAmount = Math.round(Number(payment?.amount ?? input.netAmount ?? bookingSnapshot?.netAmount ?? input.dpp + input.ppnAmount));
     const grossAmount = resolvePartialPaymentGrossAmount({
       paymentType: payment?.paymentType ?? input.paymentType ?? "full_payment",
