@@ -1,0 +1,252 @@
+import pg from "pg";
+import { createHash } from "node:crypto";
+import { appendFileSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import path from "node:path";
+import { compareParity, withAuditedX904Payment } from "./check-dev-prod-parity.mjs";
+
+// This is a read-only inventory check for shared DEV, never a release gate.
+// Keep the strict parity command and both audited PROD manifests unchanged.
+
+const PINNED_DEV_MIGRATION = {
+  "schema_version": 1,
+  "purpose": "shared_dev_integrity_only",
+  "target": "DEV",
+  "project_ref": "xssrfshdrtdfupgqwfdw",
+  "object": {
+    "schema": "sport_center",
+    "function": "link_x904_nonmember_daily_payment",
+    "args": ""
+  },
+  "source": {
+    "repository": "Travelintrips/Sport-Center-Admin",
+    "pull_request": 905,
+    "commit": "631896532d08d45c401f3ea4dc84df3564c0efac",
+    "path": "artifacts/api-server/migrations/20261209122440_x904_admin_vis_gate_after_verified_pin.sql",
+    "git_blob_sha1": "8e214cec96c296f17d287bcb601c9a765da18cc6",
+    "sql_sha256": "393c22b4c3f802f664c45d34b83ae6f838c2c9f09c6f4b351ef3fd1264c5ef0e",
+    "sql_bytes": 1807
+  },
+  "migration": {
+    "version": "20261209123259",
+    "name": "x904_admin_vis_gate_after_verified_pin"
+  },
+  "baseline_md5": "aeb8d6099b6da69d8f691ada9a035f04",
+  "forward_md5": "79c0224dca5927044d5be763203479d7",
+  "forward_definition_sha256": "ed26de3009c686640aafec21632ee31da28cf08669cf4469b4640fbf1e09bd22",
+  "application_compatibility": "not_evaluated",
+  "application_deployment_authorized": false,
+  "prod_release_authorized": false
+};
+
+export const reviewedDevMigration = JSON.parse(
+  readFileSync(new URL("./reviewed-dev-admin-vis-20261209.json", import.meta.url), "utf8"),
+);
+const reviewedSql = readFileSync(new URL("./evidence/pr905-admin-vis-guard.sql", import.meta.url), "utf8");
+const digest = (value, algorithm = "sha256") => createHash(algorithm).update(value).digest("hex");
+const gitBlob = sql => digest(Buffer.concat([
+  Buffer.from("blob " + Buffer.byteLength(sql, "utf8") + "\0"), Buffer.from(sql, "utf8"),
+]), "sha1");
+
+function requireReviewedContract(contract) {
+  if (!isDeepStrictEqual(contract, PINNED_DEV_MIGRATION) ||
+      Buffer.byteLength(reviewedSql, "utf8") !== contract.source.sql_bytes ||
+      digest(reviewedSql) !== contract.source.sql_sha256 ||
+      gitBlob(reviewedSql) !== contract.source.git_blob_sha1) {
+    throw new Error("UNREVIEWED_DEV_FORWARD_MIGRATION");
+  }
+}
+requireReviewedContract(reviewedDevMigration);
+
+const objectId = row => row.proname + "(" + row.args + ")";
+const triggerId = row => row.table_name + "." + row.tgname;
+const unique = (rows, key) => new Set(rows.map(key)).size === rows.length;
+
+export function assessSharedDevIntegrity({
+  baseline, functions, triggers, migrations, contract = reviewedDevMigration,
+}) {
+  requireReviewedContract(contract);
+  const targetId = contract.object.function + "(" + contract.object.args + ")";
+  const pinned = baseline.functions.filter(row => objectId(row) === targetId);
+  if (pinned.length !== 1 || pinned[0].hash !== contract.baseline_md5) {
+    throw new Error("INVALID_PINNED_DEV_BASELINE");
+  }
+  const result = {
+    sharedDevIntegrity: false, strictProdParity: false, knownDevMigration: false,
+    automaticMigrationsAllowed: false,
+    applicationCompatibility: "not_evaluated",
+    applicationDeploymentAuthorized: false, prodReleaseAuthorized: false,
+    checkedFunctions: baseline.functions.length, checkedTriggers: baseline.triggers.length,
+    reason: "UNVERIFIED_SHARED_DEV_STATE",
+  };
+  if (![functions, triggers, migrations].every(Array.isArray)) {
+    return {...result, reason: "INVALID_DEV_EVIDENCE"};
+  }
+  if (!unique(functions, objectId) || !unique(triggers, triggerId)) {
+    return {...result, reason: "DUPLICATED_DEV_CATALOG_IDENTITY"};
+  }
+  const strict = compareParity(baseline, functions, triggers);
+  result.strictProdParity = strict.ok;
+  result.missing = strict.missing;
+  result.changed = strict.changed;
+  const history = migrations.filter(row =>
+    row.version === contract.migration.version || row.name === contract.migration.name);
+  if (history.length === 0) {
+    return {...result, sharedDevIntegrity: strict.ok,
+      automaticMigrationsAllowed: strict.ok,
+      reason: strict.ok ? "STRICT_PROD_BASELINE_MATCH" : "UNREGISTERED_DEV_DRIFT"};
+  }
+  if (history.length !== 1) return {...result, reason: "DUPLICATED_DEV_MIGRATION_HISTORY"};
+  const applied = history[0];
+  if (applied.version !== contract.migration.version || applied.name !== contract.migration.name ||
+      !Array.isArray(applied.statements) || applied.statements.length !== 1 ||
+      typeof applied.statements[0] !== "string" || applied.statements[0] !== reviewedSql ||
+      digest(applied.statements[0]) !== contract.source.sql_sha256 ||
+      gitBlob(applied.statements[0]) !== contract.source.git_blob_sha1) {
+    return {...result, reason: "DEV_MIGRATION_SOURCE_MISMATCH"};
+  }
+  const actual = functions.find(row => objectId(row) === targetId);
+  if (!actual || actual.hash !== contract.forward_md5 ||
+      actual.definition_sha256 !== contract.forward_definition_sha256) {
+    return {...result, reason: "DEV_MIGRATION_CATALOG_MISMATCH"};
+  }
+  // Validate every pinned reference against baseline + exactly this one change.
+  // Do not describe the unchanged strict comparator as passing for staged DEV.
+  const staged = {...baseline, functions: baseline.functions.map(row =>
+    objectId(row) === targetId ? {...row, hash: contract.forward_md5} : row)};
+  const integrity = compareParity(staged, functions, triggers);
+  if (!integrity.ok) return {...result, reason: "ADDITIONAL_DEV_BASELINE_DRIFT",
+    missing: integrity.missing, changed: integrity.changed};
+  return {...result, sharedDevIntegrity: true, strictProdParity: false,
+    knownDevMigration: true, automaticMigrationsAllowed: false,
+    reason: "HELD_SHARED_DEV_CANDIDATE",
+    registeredMigration: contract.migration.version,
+    sourceCommit: contract.source.commit, sourcePullRequest: contract.source.pull_request};
+}
+
+export function validateDevTarget(env = process.env) {
+  const rawUrl = env.SUPABASE_DATABASE_URL_DEV || "";
+  let parsed, username;
+  try {
+    parsed = new URL(rawUrl);
+    username = decodeURIComponent(parsed.username);
+  } catch { throw new Error("INTEGRITY_VERIFICATION_DEV_DATABASE_ONLY"); }
+  const ref = PINNED_DEV_MIGRATION.project_ref;
+  const isPooler = parsed.hostname.endsWith(".pooler.supabase.com") &&
+    username.endsWith("." + ref);
+  const isDirect = parsed.hostname === "db." + ref + ".supabase.co";
+  // pg lets query parameters override URL authority and startup options.
+  // Only a single non-routing TLS mode is allowed; reject all other keys.
+  const query = [...parsed.searchParams.entries()];
+  const safeQuery = query.length === 0 || (query.length === 1 &&
+    query[0][0] === "sslmode" && ["require", "verify-ca", "verify-full"].includes(query[0][1]));
+  if (env.PARITY_TARGET !== "DEV" || env.SUPABASE_DATABASE_URL || parsed.hash || !safeQuery ||
+      !["postgres:", "postgresql:"].includes(parsed.protocol) ||
+      !(isPooler || isDirect) || !username ||
+      (isDirect && username.includes(".") && !username.endsWith("." + ref))) {
+    throw new Error("INTEGRITY_VERIFICATION_DEV_DATABASE_ONLY");
+  }
+  if (isPooler && parsed.port === "6543") parsed.port = "5432";
+  return parsed.toString();
+}
+
+const functionQuery = [
+  "SELECT p.proname,pg_get_function_identity_arguments(p.oid) args,",
+  "md5(pg_get_functiondef(p.oid)) hash,",
+  "encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex') definition_sha256",
+  "FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace",
+  "WHERE n.nspname='sport_center'",
+  "AND (p.proname ILIKE '%x904%' OR p.proname ILIKE '%booking%'",
+  "OR p.proname ILIKE '%payment%' OR p.proname ILIKE '%checkin%')",
+  "ORDER BY p.proname,args",
+].join("\n");
+const triggerQuery = [
+  "SELECT c.relname table_name,t.tgname,md5(pg_get_triggerdef(t.oid)) hash",
+  "FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid",
+  "JOIN pg_namespace n ON n.oid=c.relnamespace",
+  "WHERE n.nspname='sport_center' AND NOT t.tgisinternal",
+  "AND c.relname IN ('sport_bookings','sport_payments','gym_x904_lan_logs',",
+  "'gym_x904_auto_checkin_sources','x904_nonmember_daily_access',",
+  "'gym_vis_card_reservations','sport_membership_payments')",
+  "ORDER BY c.relname,t.tgname",
+].join("\n");
+
+export async function readSharedDevSnapshot(client, contract = reviewedDevMigration) {
+  requireReviewedContract(contract);
+  // One consistent snapshot; neither catalog definitions nor history SQL is executed.
+  await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  try {
+    await client.query("SET LOCAL statement_timeout = '10s'");
+    const functions = await client.query(functionQuery);
+    const triggers = await client.query(triggerQuery);
+    const migrations = await client.query(
+      "SELECT version,name,statements FROM supabase_migrations.schema_migrations " +
+      "WHERE version=$1 OR name=$2 ORDER BY version,name",
+      [contract.migration.version, contract.migration.name],
+    );
+    await client.query("COMMIT");
+    return {functions: functions.rows, triggers: triggers.rows, migrations: migrations.rows};
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  }
+}
+
+function recordSuccessfulResult(result, env) {
+  if (!result.sharedDevIntegrity) throw new Error("SHARED_DEV_INTEGRITY_BLOCKED:" + result.reason);
+  if (env.GITHUB_OUTPUT) {
+    appendFileSync(env.GITHUB_OUTPUT, [
+      "shared_dev_integrity=true",
+      "strict_prod_parity=" + result.strictProdParity,
+      "known_dev_migration=" + result.knownDevMigration,
+      "automatic_migrations_allowed=" + result.automaticMigrationsAllowed,
+      "application_deployment_authorized=false",
+      "prod_release_authorized=false",
+      "",
+    ].join("\n"), "utf8");
+  }
+  if (env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(env.GITHUB_STEP_SUMMARY, [
+      "### Shared DEV SQL integrity",
+      "",
+      "- Result: " + result.reason,
+      "- Tracked scope: " + result.checkedFunctions + " functions and " + result.checkedTriggers + " triggers.",
+      "- Strict equality with pinned PROD: **" + result.strictProdParity + "**.",
+      "- Registered DEV forward migration: **" + result.knownDevMigration + "**.",
+      "- Generic DEV migrations allowed: **" + result.automaticMigrationsAllowed + "**.",
+      "- Application compatibility: **not evaluated**.",
+      "- Application deployment and PROD release authorized: **false**.",
+      "",
+    ].join("\n"), "utf8");
+  }
+}
+
+export async function verifySharedDevIntegrity({
+  env = process.env, createClient = config => new pg.Client(config),
+  log = value => console.log(value),
+} = {}) {
+  const url = validateDevTarget(env);
+  requireReviewedContract(reviewedDevMigration);
+  const historical = JSON.parse(readFileSync(new URL("./prod-baseline-20261114.json", import.meta.url), "utf8"));
+  const audit = JSON.parse(readFileSync(new URL("./audited-x904-payment-20261116.json", import.meta.url), "utf8"));
+  const baseline = withAuditedX904Payment(historical, audit);
+  const client = createClient({connectionString: url,
+    options: "-c default_transaction_read_only=on",
+    ssl: {rejectUnauthorized: false}});
+  try {
+    await client.connect();
+    const snapshot = await readSharedDevSnapshot(client);
+    const result = assessSharedDevIntegrity({baseline, ...snapshot});
+    log("[shared-dev-integrity] " + JSON.stringify(result));
+    recordSuccessfulResult(result, env);
+    return result;
+  } finally { await client.end().catch(() => {}); }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  verifySharedDevIntegrity().catch(error => {
+    console.error("[shared-dev-integrity]", error.message);
+    process.exitCode = 1;
+  });
+}

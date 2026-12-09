@@ -36,8 +36,9 @@
     "audit:production-integrity": "NODE_ENV=production-audit tsx ./audit/production-transaction-integrity-audit.ts",
     "test:uat-qris": "tsx ./src/uat-qris-harness.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "parity:dev:test": "node --test ./parity/check-dev-prod-parity.test.mjs",
-    "parity:dev:verify": "node ./parity/check-dev-prod-parity.mjs"
+    "parity:dev:test": "node --test ./parity/check-dev-prod-parity.test.mjs ./parity/check-shared-dev-integrity.test.mjs",
+    "parity:dev:verify": "node ./parity/check-dev-prod-parity.mjs",
+    "shared-dev:integrity:verify": "node ./parity/check-shared-dev-integrity.mjs"
   },
   "dependencies": {
     "@workspace/db": "workspace:*",

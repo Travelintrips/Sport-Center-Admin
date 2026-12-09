@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "purpose": "shared_dev_integrity_only",
+  "target": "DEV",
+  "project_ref": "xssrfshdrtdfupgqwfdw",
+  "object": {
+    "schema": "sport_center",
+    "function": "link_x904_nonmember_daily_payment",
+    "args": ""
+  },
+  "source": {
+    "repository": "Travelintrips/Sport-Center-Admin",
+    "pull_request": 905,
+    "commit": "631896532d08d45c401f3ea4dc84df3564c0efac",
+    "path": "artifacts/api-server/migrations/20261209122440_x904_admin_vis_gate_after_verified_pin.sql",
+    "git_blob_sha1": "8e214cec96c296f17d287bcb601c9a765da18cc6",
+    "sql_sha256": "393c22b4c3f802f664c45d34b83ae6f838c2c9f09c6f4b351ef3fd1264c5ef0e",
+    "sql_bytes": 1807
+  },
+  "migration": {
+    "version": "20261209123259",
+    "name": "x904_admin_vis_gate_after_verified_pin"
+  },
+  "baseline_md5": "aeb8d6099b6da69d8f691ada9a035f04",
+  "forward_md5": "79c0224dca5927044d5be763203479d7",
+  "forward_definition_sha256": "ed26de3009c686640aafec21632ee31da28cf08669cf4469b4640fbf1e09bd22",
+  "application_compatibility": "not_evaluated",
+  "application_deployment_authorized": false,
+  "prod_release_authorized": false
+}
