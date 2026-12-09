@@ -362,6 +362,28 @@ jobs:
           VIS_TEST_DATABASE_URL: postgresql://postgres:vis_ci_only@127.0.0.1:5432/vis_ci
         run: node --test scripts/test-posted-settlement-correction-registry-886-real-pg.mjs
 
+      - name: Test automatic re-enrollment staging with isolated PostgreSQL
+        env:
+          PGPASSWORD: vis_ci_only
+          X904_TEST_PSQL: psql
+          X904_TEST_PORT: "5432"
+          X904_TEST_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: |
+          command -v psql
+          psql -X -w -h 127.0.0.1 -p 5432 -U postgres -d vis_ci -v ON_ERROR_STOP=1 <<'SQL'
+          DO $fixture_roles$
+          BEGIN
+            IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='sport_center_app') THEN
+              CREATE ROLE sport_center_app NOLOGIN;
+            END IF;
+            IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='x904_stage_untrusted_test') THEN
+              CREATE ROLE x904_stage_untrusted_test NOLOGIN;
+            END IF;
+          END $fixture_roles$;
+          SQL
+          createdb -w -h 127.0.0.1 -p 5432 -U postgres x904_stage_reenrollment_isolated
+          node scripts/test-x904-auto-reenrollment-stage.real-pg.mjs
+
   # Runs the actual nonmember worker against disposable local PostgreSQL, never X904.
   vis-worker-real-postgres:
     name: VIS handover — actual worker isolated PostgreSQL

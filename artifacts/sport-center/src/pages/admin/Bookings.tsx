@@ -3179,7 +3179,9 @@ function BookingDetailDrawer({
                                 : "Setelah dikonfirmasi, sistem otomatis mengalokasikan satu kartu VIS001–VIS006 yang tersedia. Serahkan hanya kartu yang muncul di panel Akses Gym Mandiri."}
                             </div>
                           )}
-                          {!pmt.isCompanyInvoicePayment && (
+                          {!pmt.isCompanyInvoicePayment &&
+                            (pmt.status === "pending" || pmt.status === "waiting_confirmation" ||
+                              (pmt.isMembershipPayment && pmt.status === "pending_payment")) && (
                             <button
                               onClick={() =>
                                 pmt.isMembershipPayment
