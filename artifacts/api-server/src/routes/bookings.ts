@@ -3777,7 +3777,7 @@ router.delete("/bookings/:id", adminMiddleware, async (req, res) => {
       res.status(409).json({
         code: "BOOKING_HAS_POSTED_ACCOUNTING",
         error:
-          "Booking sudah memiliki jurnal keuangan dan tidak boleh dihapus permanen. Gunakan Batalkan Booking atau Kembalikan Dana agar jurnal pembalik tercatat.",
+          "Booking sudah memiliki jurnal keuangan dan tidak boleh dihapus permanen. Gunakan panel Pengembalian Dana pada detail booking untuk memproses refund.",
       });
       return;
     }
@@ -3977,6 +3977,12 @@ export async function handleBookingCancellation(
 
 
     const bookingIds = activeRows.map((row) => row.id);
+    const pendingRefund = await tx.execute(sql`SELECT r.id
+      FROM sport_center.booking_refund_requests r
+      JOIN sport_center.booking_refund_scope s ON s.request_id=r.id
+      WHERE r.status='pending' AND s.booking_id IN (${sql.join(bookingIds.map(value => sql`${value}`), sql`, `)})
+      LIMIT 1`);
+    if (pendingRefund.rows.length) return { kind: "refund_pending" as const };
     const paymentRows = await tx
       .select({ id: paymentsTable.id, bookingId: paymentsTable.bookingId, status: paymentsTable.status })
       .from(paymentsTable)
@@ -4097,6 +4103,13 @@ export async function handleBookingCancellation(
     res.status(409).json({ error: "Booking/grup sudah dibatalkan sebelumnya." });
     return;
   }
+  if (cancellation.kind === "refund_pending") {
+    res.status(409).json({
+      code: "BOOKING_REFUND_PENDING",
+      error: "Ada pengajuan pengembalian dana yang sedang diproses. Selesaikan atau batalkan pengajuan pada panel Pengembalian Dana terlebih dahulu.",
+    });
+    return;
+  }
   if (cancellation.kind === "terminal_status") {
     res.status(409).json({
       code: "BOOKING_CANCELLATION_REQUIRES_REFUND_OR_REVIEW",
@@ -4114,7 +4127,7 @@ export async function handleBookingCancellation(
   if (cancellation.kind === "payment_confirmed") {
     res.status(409).json({
       code: "BOOKING_CANCELLATION_REQUIRES_REFUND",
-      error: "Ada pembayaran atau grup berstatus paid. Gunakan proses Kembalikan Dana; pembatalan langsung tidak akan menghapus transaksi.",
+      error: "Ada pembayaran atau grup berstatus paid. Buka panel Pengembalian Dana pada detail booking untuk mengajukan refund dan mencocokkan mutasi keluar.",
     });
     return;
   }
@@ -4239,10 +4252,19 @@ router.patch("/bookings/:id", adminMiddleware, async (req, res) => {
 
     // Refund requires independent proof of money actually returned.
     // No direct status shortcut is allowed.
+    if (beforeUpdate.status === "refunded" && status !== undefined) {
+      // Same-status replays must not run the legacy best-effort reversal hooks.
+      // The verified refund workflow already posted its canonical money event.
+      res.status(409).json({
+        code: "BOOKING_REFUND_FINAL",
+        error: "Pengembalian dana booking ini sudah selesai. Riwayat refund tersedia pada panel Pengembalian Dana; status tidak dapat dibuka kembali.",
+      });
+      return;
+    }
     if (status === "refunded" && beforeUpdate.status !== "refunded") {
       res.status(409).json({
         code: "REFUND_REQUIRES_VERIFIED_FINANCIAL_WORKFLOW",
-        error: "Status Dikembalikan tidak boleh diatur manual. Verifikasi dana benar-benar dikembalikan melalui proses keuangan.",
+        error: "Status Dikembalikan mengikuti verifikasi mutasi keluar pada panel Pengembalian Dana di detail booking.",
       });
       return;
     }

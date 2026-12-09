@@ -80,6 +80,7 @@ import {
 import VerifyIdDialog from "@/components/admin/VerifyIdDialog";
 import CorporateDocUpload from "@/components/CorporateDocUpload";
 import { AdminQrisDetectionBanner } from "@/components/AdminQrisDetectionBanner";
+import BookingRefundPanel from "@/components/admin/BookingRefundPanel";
 
 /* ─── Status Config ────────────────────────────────────────────── */
 
@@ -1446,6 +1447,7 @@ function BookingDetailDrawer({
   onSaveAdminNotes,
   onConfirmPayment,
   onGymPaymentConfirmed,
+  onRefundChanged,
   onRejectPayment,
   onSyncCompanyInvoicePayment,
   onConfirmMembershipPayment,
@@ -1470,6 +1472,7 @@ function BookingDetailDrawer({
   onSaveAdminNotes: (notes: string) => void;
   onConfirmPayment: (paymentId: number) => void;
   onGymPaymentConfirmed: (bookingId: number, payment: any) => Promise<void>;
+  onRefundChanged: () => Promise<void>;
   onRejectPayment: (paymentId: number) => void;
   onSyncCompanyInvoicePayment: (bookingId: number) => void;
   onConfirmMembershipPayment: (membershipId: number, settlementProviderCode: string) => void;
@@ -3238,6 +3241,12 @@ function BookingDetailDrawer({
             </button>
           </div>
 
+          <BookingRefundPanel
+            key={booking.id}
+            bookingId={Number(booking.id)}
+            onChanged={onRefundChanged}
+          />
+
           {/* Admin Status Actions */}
           <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
             <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-700">
@@ -3321,12 +3330,6 @@ function BookingDetailDrawer({
               </div>
 
               <div className="border-t border-slate-100 dark:border-slate-800 pt-3 space-y-2">
-                {(booking.status === "completed" || booking.status === "confirmed" || booking.status === "cancelled") && (
-                  <p className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900">
-                    Pengembalian dana harus dibuktikan dan dibukukan melalui alur keuangan; mengubah status booking saja tidak melakukan refund.
-                  </p>
-                )}
-
                 {booking.status === "paid" && (
                   <ActionButton
                     action="completed"
@@ -6872,6 +6875,22 @@ export default function AdminBookings() {
               const latest = (refreshed.data?.items as any[] | undefined)?.find(row => row.id === bookingId) ?? current;
               return withGymPaymentOutcome(latest, payment);
             });
+          }}
+          onRefundChanged={async () => {
+            const bookingId = Number(selectedBooking.id);
+            await Promise.all([
+              queryClient.invalidateQueries({ queryKey: getListBookingsQueryKey() }),
+              queryClient.invalidateQueries({ queryKey: ["booking-groups"] }),
+              refetchBookings(),
+            ]);
+            const response = await fetch(`${API_BASE}/bookings/${bookingId}`, {
+              headers: { Authorization: `Bearer ${getToken() ?? ""}` },
+            });
+            const detail = await response.json();
+            if (!response.ok) throw new Error(detail?.error ?? "Detail booking belum dapat dimuat ulang.");
+            setSelectedBooking((current: any) =>
+              Number(current?.id) === bookingId ? { ...current, ...detail } : current,
+            );
           }}
           onRejectPayment={(paymentId) =>
             updatePaymentMutation.mutate({ id: paymentId, data: { status: "rejected" } })
