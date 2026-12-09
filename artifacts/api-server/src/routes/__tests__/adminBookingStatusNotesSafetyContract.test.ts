@@ -3,6 +3,9 @@ import { resolve } from "node:path";
 
 const route = readFileSync(resolve(process.cwd(), "src/routes/bookings.ts"), "utf8");
 const ui = readFileSync(resolve(process.cwd(), "../sport-center/src/pages/admin/Bookings.tsx"), "utf8");
+const refundPanel = readFileSync(resolve(process.cwd(), "../sport-center/src/components/admin/BookingRefundPanel.tsx"), "utf8");
+const refundQueue = readFileSync(resolve(process.cwd(), "../sport-center/src/components/admin/BookingRefundQueue.tsx"), "utf8");
+const refundHooks = readFileSync(resolve(process.cwd(), "../sport-center/src/hooks/use-booking-refunds.ts"), "utf8");
 
 describe("admin booking status and notes safety contract", () => {
   test("notes-only PATCH does not trigger booking status or finance workflows", () => {
@@ -26,10 +29,22 @@ describe("admin booking status and notes safety contract", () => {
     expect(route).toContain("BOOKING_CANCELLATION_REQUIRES_REFUND");
     expect(route).toContain("evaluateBookingCancellation({");
   });
-  test("refund requires independent financial workflow rather than a status dropdown", () => {
+  test("refund requires a dedicated request and verified bank evidence rather than a status dropdown", () => {
     expect(route).toContain("REFUND_REQUIRES_VERIFIED_FINANCIAL_WORKFLOW");
     expect(ui).not.toContain('action="refunded"');
-    expect(ui).toContain("Pengembalian dana harus dibuktikan");
+    // The booking detail now delegates to the refund panel. Check the live
+    // workflow and its evidence gates instead of the removed inline warning.
+    expect(ui).toMatch(/<BookingRefundPanel\b/);
+    expect(refundPanel).toContain("useRequestBookingRefund(bookingId)");
+    expect(refundHooks).toContain('`/bookings/${bookingId}/refunds`');
+    expect(refundQueue).toContain("useVerifyBookingRefund(request.id)");
+    expect(refundQueue).toMatch(/selected\s*&&\s*transferReference\.trim\(\)\s*&&\s*proofHref\s*&&\s*recipientConfirmed/);
+    expect(refundQueue).toMatch(/canVerify\s*&&\s*request\.canVerify\s*&&\s*request\.status === "pending"/);
+    expect(refundQueue).toContain("disabled={!verificationReady}");
+    expect(refundQueue).toContain("if (!verificationReady || !selected || !proofHref) return;");
+    expect(refundQueue).toContain("bankMutationId: selected.id");
+    expect(refundQueue).toContain("proofUrl: proofHref, recipientConfirmed: true");
+    expect(refundHooks).toContain('`/booking-refunds/${requestId}/verify`');
   });
   test("confirmed bookings cannot silently become unpaid", () => {
     expect(route).toContain("BOOKING_STATUS_DOWNGRADE_BLOCKED");

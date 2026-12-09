@@ -4,6 +4,7 @@ import type { Pool } from "pg";
  * PostgreSQL built-in function OIDs bypass an ordinary body replacement, so
  * preserve the stock now() under a temporary name and create a separate OID.
  * Only SQL now() is controlled; clock_timestamp/CURRENT_TIMESTAMP stay real.
+ * Financial cases may switch this wrapper to the real transaction clock.
  * No business trigger, policy, entitlement or receipt is replaced or relaxed.
  */
 export async function installIsolatedPostgresClock(pool: Pool, initial: Date) {
@@ -19,7 +20,7 @@ export async function installIsolatedPostgresClock(pool: Pool, initial: Date) {
   const guard = (await pool.query(`SELECT current_database() AS database,
     host(inet_server_addr()) AS host,inet_server_port() AS port,
     to_regnamespace('sport_center') IS NULL AS empty_application_schema,
-    md5(pg_get_functiondef('pg_catalog.now()'::regprocedure)) AS original_hash,
+    p.oid AS original_oid,md5(pg_get_functiondef('pg_catalog.now()'::regprocedure)) AS original_hash,
     l.lanname AS original_language,p.prosrc AS original_source,p.prosecdef
     FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang
     WHERE p.oid='pg_catalog.now()'::regprocedure`)).rows[0];
@@ -50,8 +51,12 @@ export async function installIsolatedPostgresClock(pool: Pool, initial: Date) {
     await client.query("ROLLBACK"); throw error;
   } finally { client.release(); }
   let moves = 1;
+  let transactionClock = false;
   const set = async (at: Date) => {
     if (!Number.isFinite(at.getTime())) throw new Error("INVALID_ISOLATED_CLOCK");
+    // Later financial cases deliberately model historical application events
+    // against the real SQL transaction clock, including its exact RLS equality.
+    if (transactionClock) return;
     await pool.query("UPDATE isolated_clock.value SET at=$1 WHERE singleton", [at]);
     const actual = (await pool.query("SELECT now() AS at")).rows[0].at as Date;
     if (actual.getTime() !== at.getTime()) throw new Error("ISOLATED_DATABASE_CLOCK_DIVERGED");
@@ -59,6 +64,24 @@ export async function installIsolatedPostgresClock(pool: Pool, initial: Date) {
   };
   return {
     set,
+    async useTransactionClock() {
+      const before = (await pool.query(`SELECT oid,proowner,prosecdef,proconfig
+        FROM pg_proc WHERE oid='pg_catalog.now()'::regprocedure`)).rows[0];
+      // Preserve this wrapper's OID and every dependent default/policy. A full
+      // restore uses CASCADE and is only safe after all fixture tests finish.
+      await pool.query(`CREATE OR REPLACE FUNCTION pg_catalog.now() RETURNS timestamptz
+        LANGUAGE sql STABLE SECURITY DEFINER PARALLEL UNSAFE SET search_path=pg_catalog
+        AS $clock$ SELECT pg_catalog.isolated_original_now() $clock$`);
+      const proof = (await pool.query(`SELECT oid,proowner,prosecdef,proconfig,
+        now()=transaction_timestamp() AS same_transaction_clock
+        FROM pg_proc WHERE oid='pg_catalog.now()'::regprocedure`)).rows[0];
+      if (proof.oid !== before.oid || proof.proowner !== before.proowner ||
+          proof.prosecdef !== before.prosecdef || JSON.stringify(proof.proconfig) !== JSON.stringify(before.proconfig) ||
+          proof.same_transaction_clock !== true)
+        throw new Error("ISOLATED_TRANSACTION_CLOCK_MODE_FAILED");
+      transactionClock = true;
+      return { oidPreserved: true, sameTransactionClock: true };
+    },
     async restore() {
       const restoreClient = await pool.connect();
       try {
@@ -69,15 +92,16 @@ export async function installIsolatedPostgresClock(pool: Pool, initial: Date) {
           ALTER FUNCTION pg_catalog.isolated_original_now() RENAME TO now;
           DROP SCHEMA isolated_clock CASCADE`);
         const restored = (await restoreClient.query(`SELECT
-          md5(pg_get_functiondef('pg_catalog.now()'::regprocedure)) AS restored_hash,
+          p.oid AS restored_oid,md5(pg_get_functiondef('pg_catalog.now()'::regprocedure)) AS restored_hash,
           l.lanname,p.prosrc,p.prosecdef
           FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang
           WHERE p.oid='pg_catalog.now()'::regprocedure`)).rows[0];
-        if (restored.restored_hash !== guard.original_hash || restored.lanname !== "internal" ||
+        if (restored.restored_oid !== guard.original_oid || restored.restored_hash !== guard.original_hash || restored.lanname !== "internal" ||
             restored.prosrc !== "now" || restored.prosecdef) throw new Error("STOCK_DATABASE_CLOCK_RESTORE_FAILED");
         await restoreClient.query("COMMIT");
         return { database:guard.database,host:guard.host,port:guard.port,moves,
-          originalHash:guard.original_hash,restoredHash:restored.restored_hash,restored:true };
+          originalOid:guard.original_oid,restoredOid:restored.restored_oid,
+          originalHash:guard.original_hash,restoredHash:restored.restored_hash,transactionClock,restored:true };
       } catch (error) {
         await restoreClient.query("ROLLBACK"); throw error;
       } finally { restoreClient.release(); }

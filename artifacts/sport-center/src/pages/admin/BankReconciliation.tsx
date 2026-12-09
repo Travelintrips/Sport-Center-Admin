@@ -15,7 +15,8 @@ import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
-import { getToken } from "@/lib/auth";
+import { getToken, getCurrentRole } from "@/lib/auth";
+import BookingRefundQueue from "@/components/admin/BookingRefundQueue";
 import {
   Upload, RefreshCw, CheckCircle2, XCircle, AlertTriangle, Search,
   ChevronDown, ChevronUp, Banknote, ArrowDownCircle, ArrowUpCircle,
@@ -2430,7 +2431,12 @@ export default function AdminBankReconciliation() {
   const qc = useQueryClient();
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const [activeTab, setActiveTab] = useState<"dashboard" | "audit_trail" | "mutasi" | "laporan" | "closing" | "coa_rules">("dashboard");
+  const canViewRefundQueue = ["owner", "admin", "super_admin", "finance"].includes(getCurrentRole() ?? "");
+  const [activeTab, setActiveTab] = useState<"dashboard" | "audit_trail" | "mutasi" | "laporan" | "closing" | "coa_rules" | "refunds">(() =>
+    canViewRefundQueue && new URLSearchParams(window.location.search).get("tab") === "refunds" ? "refunds" : "dashboard",
+  );
+  const linkedRefundId = Number(new URLSearchParams(window.location.search).get("refundId"));
+  const linkedRefundBookingId = Number(new URLSearchParams(window.location.search).get("bookingId"));
   const [filterStatus, setFilterStatus] = useState("all");
   const [filterDirection, setFilterDirection] = useState("all");
   const [search, setSearch] = useState("");
@@ -2627,13 +2633,19 @@ export default function AdminBankReconciliation() {
 
       {/* Tab switcher */}
       <div className="flex gap-1 p-1 bg-muted rounded-lg w-fit flex-wrap">
-        {(["dashboard", "audit_trail", "mutasi", "laporan", "closing", "coa_rules"] as const).map((t) => (
+        {(["dashboard", "audit_trail", "mutasi", "laporan", "closing", "coa_rules", ...(canViewRefundQueue ? ["refunds" as const] : [])] as const).map((t) => (
           <button
             key={t}
             className={`px-4 py-1.5 rounded-md text-sm font-medium transition-colors ${activeTab === t ? "bg-background shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"}`}
-            onClick={() => setActiveTab(t)}
+            onClick={() => {
+              setActiveTab(t);
+              const url = new URL(window.location.href);
+              if (t === "refunds") url.searchParams.set("tab", "refunds");
+              else { url.searchParams.delete("tab"); url.searchParams.delete("refundId"); url.searchParams.delete("bookingId"); }
+              window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+            }}
           >
-            {t === "dashboard" ? "🔍 Dashboard" : t === "audit_trail" ? "📋 Audit Trail" : t === "mutasi" ? "Mutasi" : t === "laporan" ? "Laporan" : t === "closing" ? "Closing Bank" : "Aturan COA"}
+            {t === "dashboard" ? "🔍 Dashboard" : t === "audit_trail" ? "📋 Audit Trail" : t === "mutasi" ? "Mutasi" : t === "laporan" ? "Laporan" : t === "closing" ? "Closing Bank" : t === "refunds" ? "Pengembalian Dana" : "Aturan COA"}
           </button>
         ))}
       </div>
@@ -2652,6 +2664,13 @@ export default function AdminBankReconciliation() {
 
       {/* Aturan COA tab */}
       {activeTab === "coa_rules" && <AturanCOATab />}
+
+      {activeTab === "refunds" && canViewRefundQueue && (
+        <BookingRefundQueue
+          initialRefundId={Number.isSafeInteger(linkedRefundId) && linkedRefundId > 0 ? linkedRefundId : null}
+          initialBookingId={Number.isSafeInteger(linkedRefundBookingId) && linkedRefundBookingId > 0 ? linkedRefundBookingId : null}
+        />
+      )}
 
       {/* Mutasi tab content */}
       <div className={activeTab === "mutasi" ? "space-y-6" : "hidden"}>

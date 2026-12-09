@@ -437,6 +437,7 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       p.status::text AS payment_status
     FROM sport_center.x904_nonmember_daily_access a
     LEFT JOIN sport_center.sport_payments p ON p.id=a.payment_id AND p.booking_id=a.booking_id
+    LEFT JOIN sport_center.sport_bookings booking ON booking.id=a.booking_id
     WHERE a.verification_state='verified'
       AND a.identity_type IN ('card','pin')
       AND ((a.payment_id IS NOT NULL AND a.confirmed_at IS NOT NULL AND a.expires_at IS NOT NULL
@@ -445,7 +446,7 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       AND (${testPin ?? null}::text IS NULL OR a.user_pin=${testPin ?? null})
       -- Verified paid grants cover both VIS cards and ordinary nonmember PINs.
       -- The card allowlist must not silently exclude verified PIN bookings.
-    AND (NOT ${expiryOnly} OR (a.activated_at IS NOT NULL AND (
+    AND (NOT ${expiryOnly} OR NOT COALESCE(booking.status::text IN ('confirmed','completed'),false) OR (a.activated_at IS NOT NULL AND (
       LEAST(a.expires_at,a.activated_at+interval '12 hours',
         ((a.activated_at AT TIME ZONE 'Asia/Jakarta')::date+time '23:00') AT TIME ZONE 'Asia/Jakarta') <= ${now}
       OR p.status::text IS DISTINCT FROM 'confirmed'
@@ -482,6 +483,53 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
           !/^[0-9]{1,8}$/.test(String(a.user_pin)) ||
           !Number.isSafeInteger(Number(a.device_uid)) || Number(a.device_uid) <= 0 ||
           !String(a.verified_name ?? "").trim()) return;
+
+      const bookingEligible = ["confirmed", "completed"].includes(String(a.booking_status));
+      const closingAccess = !bookingEligible || a.payment_status !== "confirmed";
+      if (closingAccess) {
+        // A refund preserves the original confirmed receipt. Revoke access from
+        // the booking state, including a queued activation that has not left the
+        // database. An already claimed command may be physically in flight; keep
+        // its ACK and close through the normal verified SUSPEND path below.
+        await tx.execute(sql`UPDATE sport_center.x904_user_commands
+          SET state='cancelled', completed_at=${now},
+              result=jsonb_build_object('errorCode','BOOKING_ACCESS_REVOKED','readBackConfirmed',false)
+          WHERE device_serial=${DEVICE} AND user_pin=${String(a.user_pin)}
+            AND command_type='ACTIVATE_USER' AND state='queued'
+            AND payload->>'source'='AUTO_NONMEMBER_GYM_12H'
+            AND payload->>'accessId'=${String(a.access_id)}
+            AND payload->>'expectedUid'=${String(a.device_uid)}`);
+        if (a.activated_at == null) {
+          // The refund can commit after device execution but before the worker
+          // has consumed its ACK. Recover only this grant's verified UID/group
+          // evidence; Group 1 by itself never proves who activated the device.
+          const lateActivation = await tx.execute(sql`SELECT completed_at
+            FROM sport_center.x904_user_commands
+            WHERE device_serial=${DEVICE} AND user_pin=${String(a.user_pin)}
+              AND command_type='ACTIVATE_USER' AND state='completed'
+              AND payload->>'source'='AUTO_NONMEMBER_GYM_12H'
+              AND payload->>'accessId'=${String(a.access_id)}
+              AND payload->>'expectedUid'=${String(a.device_uid)}
+              AND result->>'readBackConfirmed'='true'
+              AND result->>'deviceUid'=${String(a.device_uid)}
+              AND result->>'afterGroup'='1'
+              AND completed_at>=${a.confirmed_at}::timestamptz AND completed_at<=${now}
+            ORDER BY completed_at DESC LIMIT 1`);
+          if (lateActivation.rows.length) {
+            const ackAt = new Date(String((lateActivation.rows[0] as any).completed_at));
+            const closeAt = x904GymBookingDayClose(a.booking_date);
+            if (Number.isFinite(ackAt.getTime()) && closeAt) {
+              const expiresAt = new Date(Math.min(ackAt.getTime() + 12 * 3600000, closeAt.getTime()));
+              await tx.execute(sql`UPDATE sport_center.x904_nonmember_daily_access
+                SET activated_at=${ackAt}, expires_at=${expiresAt}, access_state='review_required'
+                WHERE access_id=${Number(a.access_id)} AND activated_at IS NULL`);
+              a.activated_at = ackAt;
+              a.expires_at = expiresAt;
+              a.access_state = 'review_required';
+            }
+          }
+        }
+      }
 
       // The one-click, paid self-service VIS flow may preauthorize its reserved
       // card without falsifying physical handover. A confirmed payment and
@@ -546,12 +594,12 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         a.identity_type === "card" && ["confirmed","completed"].includes(String(a.booking_status)) &&
         a.payment_status === "confirmed" && a.verification_state === "verified" &&
         a.access_state === "pending";
-      if (a.activated_at == null && now.getTime() < scheduledStart &&
+      if (!closingAccess && a.activated_at == null && now.getTime() < scheduledStart &&
           !immediatePaidGymPin && !immediatePaidGymVis && !immediatePaidGymAdmin && !immediatePaidGymWebCard) return;
       // A pending booking belongs to its scheduled WIB date. If activation
       // was missed, never activate it after the facility reopens next day.
       // Advance payments for future reservations may activate on that day.
-      if (a.activated_at == null && !x904NonmemberSameWibDate(now, new Date(scheduledStart))) {
+      if (!closingAccess && a.activated_at == null && !x904NonmemberSameWibDate(now, new Date(scheduledStart))) {
         await tx.execute(sql`UPDATE sport_center.x904_nonmember_daily_access
           SET access_state='review_required'
           WHERE access_id=${Number(a.access_id)} AND access_state IN ('pending','active')`);
@@ -594,7 +642,6 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       // A daily Gym booking may be marked completed when its displayed slot
       // ends; that does not revoke separately verified same-day paid access.
       // Cancelled/refunded/rejected bookings remain ineligible for activation.
-      const bookingEligible = ["confirmed","completed"].includes(String(a.booking_status));
       // Field operator does not self-confirm payment; require one full,
       // independently confirmed payment. Public/Admin paths unchanged.
       const adminPaymentEligible = a.booking_source !== "admin" ||
@@ -651,9 +698,11 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
           FROM sport_center.x904_nonmember_daily_access other
           JOIN sport_center.sport_payments pay
             ON pay.id=other.payment_id AND pay.booking_id=other.booking_id
+          JOIN sport_center.sport_bookings other_booking ON other_booking.id=other.booking_id
           WHERE other.device_serial=${DEVICE} AND other.user_pin=${pin}
             AND other.access_id<>${Number(a.access_id)}
             AND pay.status::text='confirmed'
+            AND other_booking.status::text IN ('confirmed','completed')
             AND other.confirmed_at<=${now}
             AND other.activated_at IS NOT NULL
             AND LEAST(other.expires_at, other.activated_at + interval '12 hours',
@@ -705,6 +754,7 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         WHERE device_serial=${DEVICE}
           AND payload->>'source' IN ('AUTO_NONMEMBER_GYM_12H','MANUAL_NONMEMBER_ACCESS_CLOSE')
           AND payload->>'accessId'=${String(a.access_id)}
+          AND NOT (state='cancelled' AND command_type='ACTIVATE_USER')
         ORDER BY created_at DESC LIMIT 1`);
       if (prior.rows.length) {
         const last = prior.rows[0] as any;
