@@ -4,8 +4,9 @@ import { releaseExpiredUnusedVisReservations } from "./x904VisUnusedReservationC
 import { auditPaidGymEntitlementConsistency } from "./x904PaidGymConsistencyAudit";
 import { processPaidVisRecoveryCycle } from "./x904PaidVisRecoveryCycle";
 import { sql } from "drizzle-orm";
-import { isX904AutoSuspendExempt, x904NonmemberOpeningHours, x904NonmemberEffectiveExpiry, x904NonmemberSameWibDate } from "./x904NonmemberAccessPolicy";
+import { isX904AutoSuspendExempt, x904NonmemberOpeningHours, x904NonmemberEffectiveExpiry, x904NonmemberSameWibDate, X904_GYM_OPEN_HOUR_WIB } from "./x904NonmemberAccessPolicy";
 import { x904AutomaticCommandKey } from "./x904AutomationDecision";
+import { expireUnusedAdminVisGrants } from "./x904AdminVisPendingExpiry";
 
 type Store = Pick<typeof db, "execute" | "transaction">;
 const DEVICE = "TDBD234200545";
@@ -244,6 +245,9 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       AND account_status='inactive' AND email IS NULL AND password_hash IS NULL`);
   if (identity.rows.length !== 1) return;
 
+  // Retire only unused, never-activated Admin Lapangan VIS with device safeguards.
+  await expireUnusedAdminVisGrants(store, now, testPin);
+
   if (!expiryOnly) {
   await recoverPaidPublicGymPin(store, now, actor).catch(error =>
     console.warn("[x904-web-pin] recovery deferred; existing worker continues",
@@ -460,7 +464,11 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       await tx.execute(sql`SELECT pg_advisory_xact_lock(904212)`);
       const locked = await tx.execute(sql`SELECT a.access_id,a.booking_id,a.user_pin,a.device_uid,a.verified_name,
           a.payment_id,a.confirmed_at,a.expires_at,a.activated_at,a.access_state,a.verification_state,
-          p.status::text AS payment_status,
+          p.status::text AS payment_status, p.amount AS payment_amount,
+          p.confirmed_at AS payment_confirmed_at,
+          COALESCE(booking.grand_total,booking.total_price) AS amount_due,
+          (SELECT count(*)::int FROM sport_center.sport_payments cp
+            WHERE cp.booking_id=a.booking_id AND cp.status::text='confirmed') AS confirmed_payment_count,
           booking.booking_date AS booking_date, booking.start_time AS booking_start_time,
           booking.source AS booking_source, booking.notes AS booking_notes,
           booking.status::text AS booking_status,
@@ -565,6 +573,14 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         console.warn("[x904-nonmember] booking schedule invalid; access held", JSON.stringify({accessId:Number(a.access_id)}));
         return;
       }
+      // Waiting for the booked day or its opening hour is not an authorization
+      // failure. Keep an unactivated pending grant eligible for a later tick;
+      // review-required grants are never promoted here. Revocations and already
+      // activated grants still take the ordinary guarded closing path.
+      const bookingOpensAt = x904NonmemberScheduledStart(a.booking_date,
+        `${String(X904_GYM_OPEN_HOUR_WIB).padStart(2, "0")}:00`);
+      if (!closingAccess && a.activated_at == null && a.access_state === "pending" &&
+          bookingOpensAt !== null && now.getTime() < bookingOpensAt) return;
       // A verified, paid Gym admission uses its booked WIB DATE rather than the
       // displayed one-hour slot. The slot remains useful for arrival planning,
       // but a later arrival on that date is not automatically denied.
@@ -631,9 +647,19 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         : null;
       // A web booking attached to a physical VIS must be confirmed to activate.
       // Cancellation/completion causes the ordinary verified SUSPEND path.
-      // `completed` can mean the *displayed one-hour slot* ended; on Gym
-      // it does not revoke an independently verified paid same-day grant.
-      const shouldBeActive = bookingEligible &&
+      // A daily Gym booking may be marked completed when its displayed slot
+      // ends; that does not revoke separately verified same-day paid access.
+      // Cancelled/refunded/rejected bookings remain ineligible for activation.
+      // Field operator does not self-confirm payment; require one full,
+      // independently confirmed payment. Public/Admin paths unchanged.
+      const adminPaymentEligible = a.booking_source !== "admin" ||
+        (Number(a.confirmed_payment_count) === 1 &&
+          a.payment_confirmed_at != null && a.amount_due != null &&
+          Number.isFinite(Number(a.payment_amount)) &&
+          Number.isFinite(Number(a.amount_due)) &&
+          Number(a.amount_due) > 0 &&
+          Number(a.payment_amount) >= Number(a.amount_due));
+      const shouldBeActive = bookingEligible && adminPaymentEligible &&
         a.payment_status === "confirmed" &&
         x904NonmemberOpeningHours(now) &&
         now.getTime() >= new Date(String(a.confirmed_at)).getTime() &&

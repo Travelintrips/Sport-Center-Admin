@@ -1,7 +1,8 @@
 import { Router } from "express";
 import { db, bookingReviewsTable, bookingsTable, facilitiesTable } from "@workspace/db";
 import { eq, and } from "drizzle-orm";
-import { adminMiddleware } from "../lib/auth";
+import { adminMiddleware, authMiddleware } from "../lib/auth";
+import { requireBookingActorAccess } from "../lib/bookingReadAccess";
 
 const router = Router();
 
@@ -63,7 +64,7 @@ router.get("/reviews/summary", async (req, res) => {
 });
 
 // POST /reviews — customer submits review for a completed booking
-router.post("/reviews", async (req, res) => {
+router.post("/reviews", authMiddleware, async (req, res) => {
   try {
     const { bookingId, rating, comment, reviewerName } = req.body;
 
@@ -78,6 +79,7 @@ router.post("/reviews", async (req, res) => {
 
     const [booking] = await db.select().from(bookingsTable).where(eq(bookingsTable.id, Number(bookingId))).limit(1);
     if (!booking) { res.status(404).json({ error: "Booking tidak ditemukan" }); return; }
+    if (!await requireBookingActorAccess(req, res, booking)) return;
     if (booking.status !== "completed") { res.status(400).json({ error: "Hanya booking selesai yang dapat dirating" }); return; }
 
     const [existing] = await db.select().from(bookingReviewsTable).where(eq(bookingReviewsTable.bookingId, Number(bookingId))).limit(1);

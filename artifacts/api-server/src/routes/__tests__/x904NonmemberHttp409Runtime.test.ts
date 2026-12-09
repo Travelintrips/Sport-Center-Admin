@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import express from "express";
 import supertest from "supertest";
-import { db } from "@workspace/db";
+import { db, usersTable } from "@workspace/db";
+import { createToken } from "../../lib/auth";
 
 // Real Express/WhatsApp booking route, isolated in-memory query responses.
 // The time 00:00 is outside Gym hours (06:00–23:00): no valid booking
@@ -38,7 +39,7 @@ function fixture(options: {
 }) {
   const queries: string[] = [];
   const reads = jest.spyOn(db, "select").mockImplementation((() => ({
-    from: () => ({ where: () => ({ limit: async () => [facility] }) }),
+    from: (table: unknown) => ({ where: () => ({ limit: async () => table === usersTable ? [{ role: "admin_booking", status: "active" }] : [facility] }) }),
   })) as any);
   const executes = jest.spyOn(db, "execute").mockImplementation((async (query: unknown) => {
     const text = sqlText(query);
@@ -73,7 +74,7 @@ describe("X904 booking registry actual HTTP handler (isolated no writes)", () =>
     { pin: "500", uid: 5, name: "X904_TEST_500" },
   ])("returns registry-specific HTTP 409 for unverified PIN $pin", async (identity) => {
     const evidence = fixture(identity); // role 0: must reach registry check
-    const response = await request.post("/api/wa/booking").send({
+    const response = await request.post("/api/wa/booking").set("Authorization", `Bearer ${createToken(39, "admin_booking")}`).send({
       ...payload, x904IdentityType: "pin", x904IdentityValue: identity.pin,
     });
     expect(response.status).toBe(409);
@@ -85,7 +86,7 @@ describe("X904 booking registry actual HTTP handler (isolated no writes)", () =>
 
   it("rejects device role 1 before reaching registry", async () => {
     const evidence = fixture({ pin: "500", uid: 5, name: "X904_TEST_500", role: 1 });
-    const response = await request.post("/api/wa/booking").send({
+    const response = await request.post("/api/wa/booking").set("Authorization", `Bearer ${createToken(39, "admin_booking")}`).send({
       ...payload, x904IdentityType: "pin", x904IdentityValue: "500",
     });
     expect(response.status).toBe(409);
@@ -95,7 +96,7 @@ describe("X904 booking registry actual HTTP handler (isolated no writes)", () =>
 
   it("allows verified YUDA past registry without booking outside hours", async () => {
     const evidence = fixture({ pin: "8", uid: 342, name: "YUDA", approved: true });
-    const response = await request.post("/api/wa/booking").send({
+    const response = await request.post("/api/wa/booking").set("Authorization", `Bearer ${createToken(39, "admin_booking")}`).send({
       ...payload, x904IdentityType: "pin", x904IdentityValue: "8",
     });
     expect(evidence.queries.some(q => q.includes("x904_verified_nonmember_identities"))).toBe(true);
@@ -106,7 +107,7 @@ describe("X904 booking registry actual HTTP handler (isolated no writes)", () =>
 
   it("keeps VIS001 card path outside ordinary PIN registry gate", async () => {
     const evidence = fixture({ pin: "78", uid: 338, name: "VIS 001" });
-    const response = await request.post("/api/wa/booking").send({
+    const response = await request.post("/api/wa/booking").set("Authorization", `Bearer ${createToken(39, "admin_booking")}`).send({
       ...payload, x904IdentityType: "card", x904IdentityValue: "VIS001",
     });
     expect(evidence.queries.some(q => q.includes("x904_verified_nonmember_identities"))).toBe(false);
@@ -117,7 +118,7 @@ describe("X904 booking registry actual HTTP handler (isolated no writes)", () =>
 
   it.each(["200", "500"])("rejects unverified PIN %s on read-only identity GET with HTTP 409", async pin => {
     const fixtureResult = fixture({ pin, uid: pin === "200" ? 337 : 5, name: pin === "200" ? "TEST SUSPEND X904" : "X904_TEST_500", role: 0 });
-    const response = await request.get("/api/wa/x904-identity").query({
+    const response = await request.get("/api/wa/x904-identity").set("Authorization", `Bearer ${createToken(39, "admin_booking")}`).query({
       type: "pin", value: pin,
     });
     expect(response.status).toBe(409);

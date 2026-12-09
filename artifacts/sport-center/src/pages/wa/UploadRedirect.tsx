@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useParams } from "wouter";
 import { MessageCircle } from "lucide-react";
+import { getToken } from "@/lib/auth";
 
 export default function WaUploadRedirect() {
   const { orderNumber } = useParams<{ orderNumber: string }>();
@@ -8,7 +9,12 @@ export default function WaUploadRedirect() {
 
   useEffect(() => {
     if (!orderNumber) return;
-    fetch(`/api/wa/get-proof-token/${orderNumber}`)
+    const token = getToken();
+    if (!token) {
+      setError("Buka tautan Upload Bukti yang diterima saat booking atau melalui WhatsApp. Tautan lama yang hanya berisi nomor order memerlukan akun pemilik booking; hubungi petugas bila tautan bukti tidak tersedia.");
+      return;
+    }
+    fetch(`/api/wa/get-proof-token/${encodeURIComponent(orderNumber)}`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" })
       .then((r) => r.json())
       .then((data) => {
         if (data.token) {

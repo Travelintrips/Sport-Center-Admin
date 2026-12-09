@@ -15,6 +15,7 @@
  */
 
 import { db, bookingsTable, facilitiesTable } from "@workspace/db";
+import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { generatePdfBufferFromUrl } from "./pdfGenerator";
 import { uploadFile } from "./storage";
@@ -22,6 +23,7 @@ import { getInternalPdfToken } from "./internalPdfToken";
 import { logAudit } from "./auditLog";
 import { logger } from "./logger";
 import { getBaseUrl } from "./appUrl";
+import { bookingInvoiceUrl } from "./bookingTicket";
 import { allowWhatsAppProviderSend } from "./whatsappSafety";
 import { getFonnteConfig } from "./fonnteConfig";
 
@@ -236,6 +238,7 @@ export interface AuditContext {
 export async function sendInvoiceToCustomer(
   orderNumber: string,
   audit?: AuditContext,
+  options?: { notifyCustomer?: boolean },
 ): Promise<InvoiceDeliveryResult> {
   const errors: string[] = [];
   let emailSent = false;
@@ -266,7 +269,7 @@ export async function sendInvoiceToCustomer(
   }
 
   // ── 3. Upload ke storage ─────────────────────────────────────────────────
-  const safeFilename = `invoice-${orderNumber.replace(/[^a-zA-Z0-9-]/g, "-")}.pdf`;
+  const safeFilename = `invoice-${randomUUID()}.pdf`;
   logger.info({ orderNumber, sizeBytes: pdfBuffer.length }, "[InvoiceDelivery] Upload PDF ke storage");
   const pdfStorageUrl = await uploadFile("invoice-pdfs", safeFilename, pdfBuffer, "application/pdf");
 
@@ -276,9 +279,17 @@ export async function sendInvoiceToCustomer(
     .set({ invoicePdfUrl: pdfStorageUrl, updatedAt: new Date() })
     .where(eq(bookingsTable.orderNumber, orderNumber));
 
+  // An authorized invoice read may prepare the PDF, but never mint a new ticket or send a message.
+  if (options?.notifyCustomer === false) {
+    await logAudit({ userId: audit?.userId, userName: audit?.userName ?? "authorized-invoice-read",
+      action: "INVOICE_PDF_GENERATED", entity: "booking", after: { orderNumber, pdfStorageUrl },
+      ipAddress: audit?.ipAddress, userAgent: audit?.userAgent });
+    return { pdfUrl: pdfStorageUrl, emailSent: false, waSent: false, errors: [] };
+  }
+
   // URL publik untuk customer — melalui endpoint publik server (bukan Supabase langsung)
   const appBase = await getBaseUrl();
-  const publicPdfLink = `${appBase}/api/public/invoices/${orderNumber}/pdf`;
+  const publicPdfLink = bookingInvoiceUrl(appBase, orderNumber);
 
   // Ambil data booking + nama fasilitas untuk email/WA params
   const rows = await db
@@ -409,6 +420,7 @@ export async function sendInvoiceToCustomer(
 export async function sendGroupInvoiceToCustomer(
   groupRef: string,
   audit?: AuditContext,
+  options?: { notifyCustomer?: boolean },
 ): Promise<InvoiceDeliveryResult> {
   const errors: string[] = [];
   let emailSent = false;
@@ -437,7 +449,7 @@ export async function sendGroupInvoiceToCustomer(
   }
 
   // ── 3. Upload ke storage ─────────────────────────────────────────────────
-  const safeFilename = `invoice-group-${groupRef.replace(/[^a-zA-Z0-9-]/g, "-")}.pdf`;
+  const safeFilename = `invoice-group-${randomUUID()}.pdf`;
   logger.info({ groupRef, sizeBytes: pdfBuffer.length }, "[InvoiceDelivery] Upload group PDF ke storage");
   const pdfStorageUrl = await uploadFile("invoice-pdfs", safeFilename, pdfBuffer, "application/pdf");
 
@@ -465,6 +477,13 @@ export async function sendGroupInvoiceToCustomer(
     await db.update(bookingsTable).set({ invoicePdfUrl: pdfStorageUrl, updatedAt: new Date() }).where(eq(bookingsTable.id, b.id));
   }
 
+  if (options?.notifyCustomer === false) {
+    await logAudit({ userId: audit?.userId, userName: audit?.userName ?? "authorized-invoice-read",
+      action: "INVOICE_PDF_GENERATED", entity: "booking_group", after: { groupRef, pdfStorageUrl, bookingCount: groupBookings.length },
+      ipAddress: audit?.ipAddress, userAgent: audit?.userAgent });
+    return { pdfUrl: pdfStorageUrl, emailSent: false, waSent: false, errors: [] };
+  }
+
   const sorted = [...groupBookings].sort((a, b) => a.bookingDate.localeCompare(b.bookingDate));
   const firstBooking = sorted[0]!;
   const customerName = firstBooking.customerName;
@@ -483,7 +502,7 @@ export async function sendGroupInvoiceToCustomer(
   }, 0);
 
   const appBase = await getBaseUrl();
-  const publicPdfLink = `${appBase}/api/public/invoices/group/${groupRef}/pdf`;
+  const publicPdfLink = bookingInvoiceUrl(appBase, groupRef, true);
 
   await logAudit({
     userId: audit?.userId,

@@ -585,12 +585,12 @@ export async function resolveRequiredPaymentEnrichment(
   };
 }
 
-export async function ensurePaymentBankAccount(
+export async function preparePaymentBankAccountUpdate(
   payment: Payment,
   booking: Pick<Booking, "payerType" | "companyCustomerId" | "companyInvoiceId"> & { facilityId?: number | null },
   provider: SettlementProvider = payment.paymentProvider ?? "unknown",
   paidAt: Date | null = payment.paidAt ?? payment.confirmedAt ?? null,
-): Promise<Payment> {
+): Promise<Partial<Payment> | null> {
   const normalizedProvider = provider;
   const providerId = payment.providerId?.trim()
     || createPaymentProviderId(normalizedProvider, payment.providerTradeNo ?? payment.providerReference ?? payment.merchantTradeNo);
@@ -611,28 +611,36 @@ export async function ensurePaymentBankAccount(
     payment.providerName?.trim() &&
     payment.providerName.trim().toLowerCase() !== "unknown" &&
     payment.providerOrderId?.trim()
-  ) return payment;
+  ) return null;
 
   const enrichment = await resolveRequiredPaymentEnrichment(booking, provider, paidAt, {
     sourcePaymentCompanyId: payment.companyId,
     explicitCompanyId: payment.companyId,
     effectiveDate: paidAt ? paymentEffectiveDate(paidAt) : null,
   });
-  const [updated] = await db
-    .update(paymentsTable)
-    .set({
-      companyId: payment.companyId ?? enrichment.companyId,
-      bankAccountId: enrichment.bankAccountId,
-      paymentProvider: normalizedProvider,
-      providerName,
-      providerId,
-      providerOrderId,
-      expectedSettlementDate: payment.expectedSettlementDate ?? enrichment.expectedSettlementDate,
-      paidAt: payment.paidAt ?? enrichment.paidAt,
-      updatedAt: new Date(),
-    })
-    .where(eq(paymentsTable.id, payment.id))
-    .returning();
+  return {
+    companyId: payment.companyId ?? enrichment.companyId,
+    bankAccountId: enrichment.bankAccountId,
+    paymentProvider: normalizedProvider,
+    providerName,
+    providerId,
+    providerOrderId,
+    expectedSettlementDate: payment.expectedSettlementDate ?? enrichment.expectedSettlementDate,
+    paidAt: payment.paidAt ?? enrichment.paidAt,
+    updatedAt: new Date(),
+  };
+}
+
+export async function ensurePaymentBankAccount(
+  payment: Payment,
+  booking: Pick<Booking, "payerType" | "companyCustomerId" | "companyInvoiceId"> & { facilityId?: number | null },
+  provider: SettlementProvider = payment.paymentProvider ?? "unknown",
+  paidAt: Date | null = payment.paidAt ?? payment.confirmedAt ?? null,
+): Promise<Payment> {
+  const update = await preparePaymentBankAccountUpdate(payment, booking, provider, paidAt);
+  if (!update) return payment;
+  const [updated] = await db.update(paymentsTable).set(update)
+    .where(eq(paymentsTable.id, payment.id)).returning();
   if (!updated?.bankAccountId?.trim()) {
     throw new Error(`PAYMENT_BANK_ACCOUNT_REQUIRED:${payment.id}`);
   }

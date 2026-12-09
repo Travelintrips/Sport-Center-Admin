@@ -2,6 +2,7 @@ import { Router } from "express";
 import { db, bookingsTable, facilitiesTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { adminMiddleware } from "../lib/auth";
+import { hasBookingReadCredential, requireBookingReadAccess } from "../lib/bookingReadAccess";
 import { getUserFromReq } from "../lib/auditLog";
 import { checkInBooking } from "../lib/bookingLifecycle";
 
@@ -10,6 +11,7 @@ const router = Router();
 // GET /bookings/qr/:orderNumber — get QR data for booking (used to generate QR on frontend)
 router.get("/bookings/qr/:orderNumber", async (req, res) => {
   try {
+    if (!hasBookingReadCredential(req, res)) return;
     const [booking] = await db
       .select()
       .from(bookingsTable)
@@ -17,6 +19,7 @@ router.get("/bookings/qr/:orderNumber", async (req, res) => {
       .limit(1);
 
     if (!booking) { res.status(404).json({ error: "Not found" }); return; }
+    if (!await requireBookingReadAccess(req, res, booking)) return;
 
     const [facility] = await db.select({ name: facilitiesTable.name }).from(facilitiesTable)
       .where(eq(facilitiesTable.id, booking.facilityId)).limit(1);

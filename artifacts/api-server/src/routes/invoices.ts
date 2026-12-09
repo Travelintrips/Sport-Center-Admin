@@ -2,6 +2,7 @@ import { Router } from "express";
 import { db, bookingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { adminMiddleware } from "../lib/auth";
+import { hasBookingReadCredential, requireBookingReadAccess, requireGroupInvoiceReadAccess } from "../lib/bookingReadAccess";
 import { logAudit, getClientInfo, getUserFromReq } from "../lib/auditLog";
 import { buildInvoiceHtml } from "../lib/invoiceTemplate";
 import { resolveInvoiceData, resolveGroupInvoiceData } from "../lib/invoiceResolver";
@@ -206,19 +207,24 @@ router.post("/invoices/booking/:orderNumber/generate-pdf", adminMiddleware, asyn
 });
 
 // ─── GET /public/invoices/:orderNumber/pdf — akses publik PDF invoice ─────────
-// Tidak memerlukan auth — digunakan dari link WA / email ke customer.
-// Mengembalikan redirect ke URL PDF yang tersimpan, atau 404 jika belum ada.
+// Accepts a scoped ticket from WA/email, or a current authorized account.
+// PDF generation for an authorized read never sends customer notifications.
 
 router.get("/public/invoices/:orderNumber/pdf", async (req, res) => {
   try {
+    if (!hasBookingReadCredential(req, res)) return;
     const orderNumber = String(req.params.orderNumber);
     const [booking] = await db
-      .select({ invoicePdfUrl: bookingsTable.invoicePdfUrl, status: bookingsTable.status })
+      .select({ invoicePdfUrl: bookingsTable.invoicePdfUrl, status: bookingsTable.status, orderNumber: bookingsTable.orderNumber, customerId: bookingsTable.customerId, bookedByUserId: bookingsTable.bookedByUserId, groupRef: bookingsTable.groupRef })
       .from(bookingsTable)
       .where(eq(bookingsTable.orderNumber, orderNumber))
       .limit(1);
 
     if (!booking) { res.status(404).json({ error: "Booking tidak ditemukan" }); return; }
+    if (booking.groupRef) {
+      const groupBookings = await db.select().from(bookingsTable).where(eq(bookingsTable.groupRef, booking.groupRef));
+      if (!await requireGroupInvoiceReadAccess(req, res, booking.groupRef, groupBookings)) return;
+    } else if (!await requireBookingReadAccess(req, res, booking)) return;
 
     if (booking.invoicePdfUrl) {
       // Jika URL sudah ada di storage: redirect ke URL tersebut
@@ -232,10 +238,10 @@ router.get("/public/invoices/:orderNumber/pdf", async (req, res) => {
       return;
     }
 
-    logger.info({ orderNumber }, "[InvoiceDelivery] PDF belum ada, generate on-demand");
-    const result = await sendInvoiceToCustomer(orderNumber, { userName: "system-on-demand" });
-
-    redirectToStoredInvoice(res, result.pdfUrl);
+    const generated = booking.groupRef
+      ? await sendGroupInvoiceToCustomer(booking.groupRef, { userName: "authorized-invoice-read" }, { notifyCustomer: false })
+      : await sendInvoiceToCustomer(orderNumber, { userName: "authorized-invoice-read" }, { notifyCustomer: false });
+    redirectToStoredInvoice(res, generated.pdfUrl);
   } catch (err) {
     logger.error({ err }, "Public invoice PDF error");
     res.status(500).json({ error: "Gagal mengambil invoice PDF" });
@@ -243,21 +249,21 @@ router.get("/public/invoices/:orderNumber/pdf", async (req, res) => {
 });
 
 // ─── GET /public/invoices/group/:groupRef/pdf — akses publik PDF invoice gabungan ─
-// Tidak memerlukan auth — digunakan dari link WA / email ke customer.
-// Mengembalikan redirect ke URL PDF yang tersimpan, atau generate on-demand.
+// Group scope is independent from one booking ticket. No notifications are sent on read.
 
 router.get("/public/invoices/group/:groupRef/pdf", async (req, res) => {
   try {
+    if (!hasBookingReadCredential(req, res)) return;
     const groupRef = String(req.params.groupRef);
 
-    // Ambil salah satu booking dari grup (semua booking dalam grup berbagi invoicePdfUrl yang sama)
-    const [booking] = await db
-      .select({ invoicePdfUrl: bookingsTable.invoicePdfUrl, status: bookingsTable.status })
+    // Authorize the complete group, never infer it from one booking ticket.
+    const groupBookings = await db
+      .select({ invoicePdfUrl: bookingsTable.invoicePdfUrl, status: bookingsTable.status, orderNumber: bookingsTable.orderNumber, customerId: bookingsTable.customerId, bookedByUserId: bookingsTable.bookedByUserId, groupRef: bookingsTable.groupRef })
       .from(bookingsTable)
-      .where(eq(bookingsTable.groupRef, groupRef))
-      .limit(1);
-
+      .where(eq(bookingsTable.groupRef, groupRef));
+    const booking = groupBookings[0];
     if (!booking) { res.status(404).json({ error: "Grup booking tidak ditemukan" }); return; }
+    if (!await requireGroupInvoiceReadAccess(req, res, groupRef, groupBookings)) return;
 
     if (booking.invoicePdfUrl) {
       redirectToStoredInvoice(res, booking.invoicePdfUrl);
@@ -270,9 +276,8 @@ router.get("/public/invoices/group/:groupRef/pdf", async (req, res) => {
       return;
     }
 
-    logger.info({ groupRef }, "[InvoiceDelivery] PDF grup belum ada, generate on-demand");
-    const result = await sendGroupInvoiceToCustomer(groupRef, { userName: "system-on-demand" });
-    redirectToStoredInvoice(res, result.pdfUrl);
+    const generated = await sendGroupInvoiceToCustomer(groupRef, { userName: "authorized-invoice-read" }, { notifyCustomer: false });
+    redirectToStoredInvoice(res, generated.pdfUrl);
   } catch (err) {
     logger.error({ err }, "Public group invoice PDF error");
     res.status(500).json({ error: "Gagal mengambil invoice PDF gabungan" });

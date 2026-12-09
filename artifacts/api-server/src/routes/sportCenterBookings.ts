@@ -49,6 +49,18 @@ router.post("/sport-center/bookings", adminMiddleware, async (req, res) => {
       return;
     }
 
+    // This legacy route has no identity/handover contract for daily Gym access.
+    // Use the canonical form before creating any personal Gym charge.
+    if (customer.accountType !== "company" && /gym|fitness/i.test(`${facility.name} ${facility.category}`)) {
+      const query = new URLSearchParams({ facilityId: String(facility.id), date: String(startTime).split("T")[0] });
+      res.status(422).json({
+        code: "GYM_IDENTITY_REQUIRED",
+        error: "Booking Gym harian memerlukan PIN atau kartu VIS. Gunakan formulir booking Gym.",
+        bookingUrl: `/admin/checkout?${query.toString()}`,
+      });
+      return;
+    }
+
     // Parse datetime-local ("2026-06-11T09:00") → bookingDate + startTime (HH:MM)
     const dt = new Date(startTime);
     const bookingDate = startTime.split("T")[0];

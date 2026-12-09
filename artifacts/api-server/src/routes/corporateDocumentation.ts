@@ -4,7 +4,8 @@ import path from "path";
 import { randomUUID } from "crypto";
 import { db, bookingsTable, corporateBookingDocumentationTable } from "@workspace/db";
 import { eq, and } from "drizzle-orm";
-import { adminMiddleware } from "../lib/auth";
+import { adminMiddleware, authMiddleware } from "../lib/auth";
+import { hasBookingReadCredential, requireBookingReadAccess, requireBookingActorAccess } from "../lib/bookingReadAccess";
 import { uploadFile, BUCKETS } from "../lib/storage";
 import { logAudit, getClientInfo, getUserFromReq } from "../lib/auditLog";
 import { logger } from "../lib/logger";
@@ -31,11 +32,16 @@ const upload = multer({
 // Ambil semua dokumentasi untuk booking tertentu
 router.get("/bookings/:id/documentation", async (req, res) => {
   try {
+    if (!hasBookingReadCredential(req, res)) return;
     const bookingId = parseInt(String(req.params["id"]), 10);
     if (isNaN(bookingId)) {
       res.status(400).json({ error: "ID booking tidak valid" });
       return;
     }
+
+    const [booking] = await db.select().from(bookingsTable).where(eq(bookingsTable.id, bookingId)).limit(1);
+    if (!booking) { res.status(404).json({ error: "Booking tidak ditemukan" }); return; }
+    if (!await requireBookingReadAccess(req, res, booking)) return;
 
     const docs = await db
       .select()
@@ -54,6 +60,7 @@ router.get("/bookings/:id/documentation", async (req, res) => {
 // Upload dokumentasi untuk corporate booking
 router.post(
   "/bookings/:id/documentation",
+  authMiddleware,
   upload.single("file"),
   async (req, res) => {
     try {
@@ -79,6 +86,8 @@ router.post(
         res.status(404).json({ error: "Booking tidak ditemukan" });
         return;
       }
+
+      if (!await requireBookingActorAccess(req, res, booking)) return;
 
       if (booking.payerType !== "company") {
         res.status(403).json({

@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { AlertCircle, ArrowRight, ArrowLeft, Building2, CalendarDays, CheckCircle, Clock, CreditCard, Download, MapPin, Phone, QrCode, ShieldCheck, Upload, ZoomIn } from "lucide-react";
 import buildingImg from "@assets/1780087062_1780089778393.png";
+import { getToken } from "@/lib/auth";
 
 interface Facility {
   id: number;
@@ -208,7 +209,7 @@ export default function WaBookingForm() {
       setX904Verifying(true);
       try {
         const query = new URLSearchParams({ type: x904IdentityType, value: x904IdentityValue.trim() });
-        const response = await fetch("/api/wa/x904-identity?" + query, { signal: controller.signal });
+        const response = await fetch("/api/wa/x904-identity?" + query, { signal: controller.signal, headers: { Authorization: `Bearer ${getToken() ?? ""}` } });
         const data = await response.json();
         if (!response.ok || !data.valid || !data.displayName) throw new Error(data.error || "Identitas tidak valid.");
         setX904VerifiedName(data.displayName);
@@ -598,6 +599,9 @@ export default function WaBookingForm() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
           };
+      if (!publicGymGuest && getToken()) {
+        requestOptions.headers = { ...requestOptions.headers, Authorization: `Bearer ${getToken()}` };
+      }
       const resp = await fetch("/api/wa/booking", requestOptions);
       const data = await resp.json();
       if (!resp.ok) { setError(data.error ?? "Bukti dan booking belum tersimpan. Coba lagi tanpa membayar ulang."); return; }

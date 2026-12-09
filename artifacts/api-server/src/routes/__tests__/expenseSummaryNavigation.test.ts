@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const ui = readFileSync(resolve(process.cwd(), "../sport-center/src/pages/admin/Expenses.tsx"), "utf8");
+const ui = readFileSync(resolve(process.cwd(), "../sport-center/src/pages/admin/Expenses.tsx"), "utf8").replace(/\r\n/g, "\n");
 const sidebar = readFileSync(resolve(process.cwd(), "../sport-center/src/components/layout/AdminLayout.tsx"), "utf8");
 const api = readFileSync(resolve(process.cwd(), "src/routes/expenses.ts"), "utf8");
 

@@ -44,10 +44,11 @@ export async function insertGroupPaymentAllocations(
   bookings: GroupBookingAmount[],
   paymentAmount: number,
   paymentType?: string,
+  executor: Pick<typeof db, "select" | "insert"> = db,
 ): Promise<void> {
   let allocations = calculateGroupPaymentAllocations(bookings, paymentAmount);
   if (paymentType === "pelunasan" && bookings.length > 0) {
-    const previousConfirmed = await db
+    const previousConfirmed = await executor
       .select({
         bookingId: paymentAllocationsTable.bookingId,
         amount: paymentAllocationsTable.amount,
@@ -63,7 +64,7 @@ export async function insertGroupPaymentAllocations(
     if (exact) allocations = exact;
   }
   if (allocations.length === 0) return;
-  await db.insert(paymentAllocationsTable).values(
+  await executor.insert(paymentAllocationsTable).values(
     allocations.map((allocation) => ({
       paymentId,
       bookingId: allocation.bookingId,

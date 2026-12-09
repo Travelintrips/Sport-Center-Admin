@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
-import { useParams } from "wouter";
+import { useParams, useSearch } from "wouter";
+import { getToken } from "@/lib/auth";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -36,6 +37,9 @@ interface BookingStatus {
     status: string;
     proofUrl: string | null;
     confirmedAt: string | null;
+    confirmedAmount?: number;
+    remainingAmount?: number;
+    confirmedReceiptCount?: number;
   } | null;
   uploadProofUrl: string | null;
   invoicePdfUrl: string | null;
@@ -94,6 +98,8 @@ function formatDateTime(dtStr: string): string {
 
 export default function WaBookingStatus() {
   const params = useParams<{ orderNumber: string }>();
+  const search = useSearch();
+  const ticket = new URLSearchParams(search).get("ticket");
   const [booking, setBooking] = useState<BookingStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -102,7 +108,11 @@ export default function WaBookingStatus() {
   async function reloadStatus(initial = false) {
     if (!initial) setRefreshing(true);
     try {
-      const response = await fetch(`/api/wa/status/${encodeURIComponent(params.orderNumber)}`, { cache: "no-store" });
+      const token = getToken();
+      const response = await fetch(`/api/wa/status/${encodeURIComponent(params.orderNumber)}`, {
+        cache: "no-store",
+        headers: { ...(ticket ? { "X-Booking-Ticket": ticket } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      });
       const data = await response.json();
       if (!response.ok || data.error) throw new Error(data.error || "Gagal memuat status booking");
       setBooking(data);
@@ -117,7 +127,7 @@ export default function WaBookingStatus() {
 
   useEffect(() => {
     void reloadStatus(true);
-  }, [params.orderNumber]);
+  }, [params.orderNumber, ticket]);
 
   if (loading) {
     return (
@@ -146,12 +156,13 @@ export default function WaBookingStatus() {
   // A proof that is already waiting for admin review must not be replaced
   // before the review decision. Rejected proofs return to pending_payment and
   // receive a fresh upload link.
-  const canUploadProof = booking.status === "pending_payment" && booking.uploadProofUrl;
+  const paymentConfirmed = booking.payment?.status === "confirmed";
+  const bookingConfirmed = ["confirmed", "completed"].includes(booking.status);
+  const canUploadProof = !paymentConfirmed && booking.status === "pending_payment" && booking.uploadProofUrl;
   const grossAmount = booking.grandTotal ?? booking.totalPrice;
   const publicGymGuest = booking.source === "gym_public_guest";
-  const paymentConfirmed = ["confirmed", "completed"].includes(booking.status) && booking.payment?.status === "confirmed";
   const bookingCancelled = ["cancelled", "rejected", "expired", "refunded"].includes(booking.status);
-  const paymentDescription = paymentConfirmed ? "Lunas" : bookingCancelled ? "Tidak Aktif" : booking.status === "pending_payment" ? "Menunggu Pembayaran" : "Menunggu Verifikasi Admin";
+  const paymentDescription = paymentConfirmed ? "Lunas" : bookingCancelled ? "Tidak Aktif" : booking.payment?.status === "partially_paid" ? "Dibayar Sebagian — Menunggu Pelunasan" : booking.status === "pending_payment" ? "Menunggu Pembayaran" : "Menunggu Verifikasi Admin";
   const gymAccessDescription = booking.gymAccessStatus === "active" ? "Aktif — Silakan Scan" : booking.gymAccessStatus === "needs_resolution" ? "Perlu Penyelesaian Admin" : booking.gymAccessStatus === "expired" ? "Masa Akses Berakhir" : booking.gymAccessStatus === "pending" ? "Menunggu Aktivasi X904" : "Belum Aktif";
   const hasWithholding = Number(booking.pphAmount ?? 0) > 0 && booking.netAmount != null;
 
@@ -206,7 +217,7 @@ export default function WaBookingStatus() {
             <CardContent className="space-y-3 text-sm">
               <div className="flex items-center justify-between gap-3"><span>Booking</span><strong>{bookingCancelled ? "Tidak Aktif" : "Berhasil Dibuat"}</strong></div>
               <div className="flex items-center justify-between gap-3"><span>Pembayaran</span><strong className={paymentConfirmed ? "text-green-700" : "text-amber-700"}>{paymentDescription}</strong></div>
-              <div className="flex items-center justify-between gap-3"><span>Akses X904</span><strong className={booking.gymAccessStatus === "active" && paymentConfirmed ? "text-green-700" : "text-slate-700"}>{paymentConfirmed && booking.gymAccessStatus === "active" ? "Aktif — Silakan Scan" : gymAccessDescription}</strong></div>
+              <div className="flex items-center justify-between gap-3"><span>Akses X904</span><strong className={booking.gymAccessStatus === "active" && paymentConfirmed ? "text-green-700" : "text-slate-700"}>{bookingConfirmed && paymentConfirmed && booking.gymAccessStatus === "active" ? "Aktif — Silakan Scan" : bookingConfirmed ? gymAccessDescription : "Menunggu Penyelesaian Booking"}</strong></div>
               {paymentConfirmed && booking.gymAccessStatus === "needs_resolution" && (
                 <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900" role="status">
                   {booking.gymAccessProblem === "missing_grant"
@@ -283,10 +294,13 @@ export default function WaBookingStatus() {
                 label="Status"
                 value={
                   booking.payment.status === "confirmed" ? "✅ Dikonfirmasi" :
+                  booking.payment.status === "partially_paid" ? "Dibayar Sebagian — Menunggu Pelunasan" :
                   booking.payment.status === "rejected" ? "❌ Ditolak" :
                   "⏳ Menunggu verifikasi"
                 }
               />
+              {booking.payment.confirmedAmount != null && <Row label="Pembayaran Dikonfirmasi" value={`Rp ${booking.payment.confirmedAmount.toLocaleString("id-ID")}`} />}
+              {Number(booking.payment.remainingAmount ?? 0) > 0 && <Row label="Sisa Pembayaran" value={`Rp ${Number(booking.payment.remainingAmount).toLocaleString("id-ID")}`} />}
               {booking.payment.confirmedAt && (
                 <Row label="Dikonfirmasi" value={formatDateTime(booking.payment.confirmedAt)} />
               )}
@@ -318,6 +332,16 @@ export default function WaBookingStatus() {
 
         {/* Action buttons */}
         <div className="space-y-3">
+          {paymentConfirmed && !bookingConfirmed && (
+            <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+              Pembayaran sudah dikonfirmasi, tetapi status booking masih perlu diselesaikan petugas. Jangan membayar ulang. Hubungi petugas dengan nomor booking ini.
+            </p>
+          )}
+          {!paymentConfirmed && booking.status === "pending_payment" && !booking.uploadProofUrl && (
+            <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+              Untuk mengirim bukti pembayaran, buka tautan Upload Bukti yang diterima saat booking atau melalui WhatsApp. Jika tautan tidak tersedia, hubungi petugas dengan nomor booking ini.
+            </p>
+          )}
           {canUploadProof && (
             <a href={booking.uploadProofUrl!}
               className="flex items-center justify-center gap-2 w-full bg-orange-500 hover:bg-orange-600 text-white font-bold py-4 px-4 rounded-xl text-sm transition-colors">

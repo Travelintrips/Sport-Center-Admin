@@ -4,6 +4,7 @@ import { useListMemberships } from "@workspace/api-client-react";
 import { Link } from "wouter";
 import { Activity, ArrowRight, Download, Fingerprint, RefreshCw, Search, ShieldCheck, Users, Link2, DoorOpen, ScrollText, LayoutDashboard, Cpu } from "lucide-react";
 import { getToken } from "@/lib/auth";
+import { directoryMembership, directoryAccess, type DirectoryMapping, type DirectoryReconciliation } from "@/lib/x904DirectoryState";
 import GymX904UserControl from "./GymX904UserControl";
 import X904NonmemberRegistryReview from "./X904NonmemberRegistryReview";
 
@@ -17,7 +18,7 @@ interface LanLogsResult { source: string; events: LanLog[]; }
 interface AdmsDiagnostic { lastRejectedAttendanceAt?: string | null; rejectedUntrustedAttendance?: number; rejectedUnparseableAttendance?: number; attendanceStorageFailures?: number; refusedRequests?: {unsupported:number;unknownSerial:number}; rejectedReasons?: {invalid_url:number;serial_invalid:number;unsupported:number}; rejectedOperations?: Record<string,number>; rejectedTables?: Record<string,number>; rejectedPostShapes?: Record<string,number>; recentContacts?: Array<{kind:string;receivedAt:string;sourceTag:string;method:string;clientHint?:string;sourceTagIsAuthentication?:boolean}>; releaseFingerprint?: string; enabled: boolean; hardwareVerified: boolean; ingesting: boolean; lastContact: null | {kind:string;receivedAt:string;method:string;contentType:string;bytes:number}; lastAttlogShape?: null | {receivedAt:string;rows:number;columnCounts:number[];bodyBytes:number;parseable:boolean}; }
 interface AdmsAuditEvent { id:string; received_at:string; kind:string; outcome:string; method:string; client_hint:string; body_bytes:number; row_count:number; connector_authorized:boolean; device_identity_verified:boolean; attlog_parseable:boolean|null; attlog_min_columns:number|null; }
 interface AdmsAuditResult { ready:boolean; hardwareVerified:false; sourceIdentity:"unverified"; eventCount:number; events:AdmsAuditEvent[]; }
-interface DeviceMapping { device_serial:string; user_pin:string; membership_id:number|null; status:string; review_reason:string|null; verified_at:string|null; }
+interface DeviceMapping extends DirectoryMapping { device_serial:string; user_pin:string; review_reason:string|null; verified_at:string|null; }
 interface DeviceEvent { event_id: string; user_pin: string; device_time: string; attendance_status: number; verification_type: number; received_at: string; }
 interface DeviceEventResult { enabled: boolean; events: DeviceEvent[]; }
 interface ObservedPin { user_pin: string; event_count: number; last_device_time: string | null; last_received_at: string | null; }
@@ -64,7 +65,7 @@ export default function GymX904() {
   },[selectedMachineUser]);
 
   const queryClient = useQueryClient();
-  const {data:userCommandCapabilities}=useQuery<{allowed:boolean;enabled:boolean;manualAccessAllEnabled?:boolean;nonmemberWorkerReadiness?:{configured:boolean;scope:string;vis002Included:boolean;workerStarted:boolean;lastCycleAt:string|null;lastSuccessfulCycleAt:string|null;reasons:string[];readyForVis002Processing:boolean}|null;newUserSuspendConfiguration?:{configured:boolean;reasons:string[];verifiedDeviceReadback:boolean;note:string}|null;operations:Array<"CREATE_USER"|"UPDATE_USER"|"DELETE_USER"|"SUSPEND_USER"|"ACTIVATE_USER">}>({
+  const {data:userCommandCapabilities}=useQuery<{allowed:boolean;enabled:boolean;accessSnapshotReadable?:boolean;manualAccessAllEnabled?:boolean;nonmemberWorkerReadiness?:{configured:boolean;scope:string;vis002Included:boolean;workerStarted:boolean;lastCycleAt:string|null;lastSuccessfulCycleAt:string|null;reasons:string[];readyForVis002Processing:boolean}|null;newUserSuspendConfiguration?:{configured:boolean;reasons:string[];verifiedDeviceReadback:boolean;note:string}|null;operations:Array<"CREATE_USER"|"UPDATE_USER"|"DELETE_USER"|"SUSPEND_USER"|"ACTIVATE_USER">}>({
     queryKey:["gym-x904-user-capabilities"],
     queryFn:async()=>{
       const token=getToken();if(!token)throw new Error("Sesi admin tidak tersedia");
@@ -83,8 +84,8 @@ export default function GymX904() {
     },enabled:tab==="users"&&!!userCommandCapabilities?.allowed,retry:false,refetchInterval:30000
   });
   const accessFor=(user:LanUser)=>verifiedAccess?.users.find(x=>x.user_pin===user.user_pin&&x.device_uid===user.device_uid);
-  const {data:machineAccess,isError:machineAccessError}=useQuery<{
-    available:boolean;source:string;observedAt:string|null;machineCount:number|null;appCount:number;
+  const {data:machineAccess,isError:machineAccessError,isLoading:machineAccessLoading}=useQuery<{
+    available:boolean;source:string;observedAt:string|null;machineCount:number|null;appCount:number;reason?:string;
     missingInMachine?:number;unmatchedIdentity?:number;
     users:Array<{user_pin:string;display_name:string;device_group:number;enabled:boolean;device_role:number;device_uid:number|null;identityMatched:boolean}>
   }>({
@@ -95,7 +96,7 @@ export default function GymX904() {
       if(!response.ok)throw new Error("Snapshot mesin belum tersedia");
       return response.json();
     },
-    enabled:tab==="users"&&!!userCommandCapabilities?.allowed,retry:false,refetchInterval:30000
+    enabled:tab==="users",retry:false,refetchInterval:30000
   });
   const {data:pendingLedger,isError:pendingLedgerError}=useQuery<{commands:Array<{
     command_id:string;user_pin:string;command_type:string;state:string;verified:boolean;blocked:boolean;
@@ -404,7 +405,7 @@ export default function GymX904() {
     enabled:tab==="users" || tab==="mapping" || tab==="audit",
     refetchInterval:30000,
   });
-  const {data:reconciliationData}=useQuery<{rows:Array<{user_pin:string;device_uid:number;device_role:number;match_count:number;membership_status:string|null;start_date:string|null;end_date:string|null;verified_mapping_status:string|null;mapped_membership_id:number|null;reconciliation_category:string}>}>({
+  const {data:reconciliationData,isError:reconciliationError,isLoading:reconciliationLoading}=useQuery<{rows:Array<DirectoryReconciliation & {user_pin:string;device_uid:number;device_role:number;start_date:string|null;end_date:string|null;reconciliation_category:string}>}>({
     queryKey:["gym-x904-cross-system-reconciliation"],
     queryFn:async()=>{
       const token=getToken();if(!token)throw new Error("Sesi admin tidak tersedia");
@@ -415,19 +416,9 @@ export default function GymX904() {
   });
   const reconciliationFor=(u:LanUser)=>reconciliationData?.rows.find(r=>r.user_pin===u.user_pin&&Number(r.device_uid)===u.device_uid);
   const mappingRows=mappingData?.rows ?? [];
-  // Classification is display-only. Never use it to authorize machine access.
-  const machineIdentity=(u:LanUser):"member"|"nonmember"|"unknown"=>{
-    if(u.device_role!==0)return "unknown";
-    const mapped=mappingRows.find(m=>m.user_pin===u.user_pin);
-    const reconciled=reconciliationFor(u);
-    if(mapped?.membership_id!=null&&mapped.status==="verified")return "member";
-    if(reconciled?.mapped_membership_id!=null&&reconciled.verified_mapping_status==="verified")return "member";
-    if(mapped?.membership_id!=null||reconciled?.mapped_membership_id!=null)return "unknown";
-    if(/^VIS\s*00[1-6]$/i.test(u.display_name.trim()))return "nonmember";
-    // No name-matched membership in the database is only an indicative nonmember label.
-    if(reconciled&&Number(reconciled.match_count)===0)return "nonmember";
-    return "unknown";
-  };
+  // Classification uses only membership links verified in this environment.
+  const membershipFor=(u:LanUser)=>directoryMembership(u,mappingRows.find(m=>m.user_pin===u.user_pin),reconciliationFor(u));
+  const machineIdentity=(u:LanUser)=>membershipFor(u).kind;
   const identityDisplay = (kind:"member"|"nonmember"|"unknown") => ({
     member: {label:"Member terverifikasi",style:"border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300",dot:"bg-emerald-500"},
     nonmember: {label:"Nonmember (indikatif)",style:"border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300",dot:"bg-amber-500"},
@@ -438,35 +429,12 @@ export default function GymX904() {
     acc[machineIdentity(u)]++;
     return acc;
   },{member:0,nonmember:0,unknown:0});
-  const machineMembershipStatus=(u:LanUser):string=>{
-    if(u.device_role!==0)return "Akun perangkat / pengecualian";
-    const mapped=mappingRows.find(m=>m.user_pin===u.user_pin);
-    const reconciled=reconciliationFor(u);
-    if(mapped?.membership_id!=null&&mapped.status!=="verified")return "Mapping perlu verifikasi";
-    if(reconciled?.mapped_membership_id!=null&&reconciled.verified_mapping_status!=="verified")return "Mapping perlu verifikasi";
-    const membershipId=mapped?.membership_id??reconciled?.mapped_membership_id;
-    const membership=membershipId!=null&&Array.isArray(memberships)?memberships.find(m=>Number(m.id)===Number(membershipId)):undefined;
-    if(membership){
-      if(membership.status==="active")return "Member aktif";
-      if(membership.status==="expired")return "Member expired";
-      return "Member "+String(membership.status??"tidak diketahui");
-    }
-    if(reconciled){
-      if(Number(reconciled.match_count)>1)return "Nama cocok lebih dari satu member";
-      if(Number(reconciled.match_count)===1)return "Kandidat member: "+String(reconciled.membership_status??"perlu verifikasi");
-      if(Number(reconciled.match_count)===0)return "Tidak ditemukan membership cocok";
-    }
-    if(/^VIS\s*00[1-6]$/i.test(u.display_name.trim()))return "Kartu pengunjung";
-    return "Belum terverifikasi";
-  };
-  const machineAccessState=(u:LanUser):"allowed"|"suspended"|"pending"|"unknown"=>{
-    if(pendingLedger?.commands.some(c=>c.user_pin===u.user_pin&&c.blocked)) return "pending";
-    const m=machineFor(u);
-    if(machineAccessError||!machineAccess?.available||!machineSnapshotFresh||!m||!m.identityMatched||m.device_uid!==u.device_uid) return "unknown";
-    if(m.device_group===1&&m.enabled) return "allowed";
-    if(m.device_group===2) return "suspended";
-    return "unknown";
-  };
+  const machineMembershipStatus=(u:LanUser)=>membershipFor(u).label;
+  const accessDisplay=(u:LanUser)=>directoryAccess(u,machineAccess,{
+    failed:machineAccessError,loading:machineAccessLoading,
+    pending:pendingLedger?.commands.some(c=>c.user_pin===u.user_pin&&c.blocked),
+  });
+  const machineAccessState=(u:LanUser)=>accessDisplay(u).state;
   const observedRows = Array.isArray(observedPins?.users) ? observedPins.users : [];
   const deviceRows = deviceData?.enabled && Array.isArray(deviceData.events) ? deviceData.events : [];
   const tabs: { id: GymTab; label: string; icon: typeof Activity }[] = [
@@ -746,9 +714,15 @@ export default function GymX904() {
               <p>PASS hanya setelah ada perintah suspend, ACK, dan snapshot X904 Grup 2 terbaru.</p>
             </div>
           ) : <p className="mt-1">Status konfigurasi otomatis hanya tersedia bagi Owner/Super Admin.</p>}
-          <p className="mt-1">Status mesin hanya sah setelah perintah di-ACK dan grup dibaca ulang dari X904; Grup 2 berarti akses tetap ditahan.</p>
+          <p className="mt-1">Perubahan akses baru dinyatakan berhasil setelah perintah di-ACK dan grup dibaca ulang dari X904; Grup 2 berarti akses tetap ditahan.</p>
         </div>
-        <p className="text-xs text-muted-foreground">Hanya snapshot terautentikasi yang selesai disimpan. Status aktivasi akun dan template biometrik tidak dibaca. PIN mesin belum otomatis dipetakan ke member Gym.</p>
+        <div className="rounded-lg border border-border/70 bg-muted/20 p-3 text-xs text-muted-foreground space-y-1" aria-label="Sumber status direktori">
+          <p>Daftar pengguna, pemetaan membership, dan grup akses dibaca secara terpisah. Pemetaan membership mengikuti data lingkungan yang sedang dibuka.</p>
+          <p>Pembacaan grup akses terakhir: {machineAccess?.observedAt ? new Date(machineAccess.observedAt).toLocaleString("id-ID",{timeZone:"Asia/Jakarta"})+" WIB" : machineAccessError ? "gagal dibaca" : machineAccessLoading ? "sedang diperiksa" : "belum tersedia"}. Waktu daftar pengguna tercantum pada setiap baris.</p>
+          {(mappingLoading||reconciliationLoading) ? <p>Memuat hubungan PIN dengan membership...</p> : reconciliationError ? <p role="alert">Sebagian hubungan PIN dan membership gagal dibaca. Klasifikasi pengguna belum lengkap.</p> : <p>Label member terverifikasi memerlukan mapping yang sah dan membership yang tersedia di lingkungan ini.</p>}
+          {userCommandCapabilities && !userCommandCapabilities.allowed && <p>Mode baca saja untuk akun ini. Tindakan Aktifkan, Suspend, Edit, dan Hapus memerlukan hak kontrol perangkat.</p>}
+          {userCommandCapabilities?.allowed && !userCommandCapabilities.enabled && <p>Kontrol perangkat belum diaktifkan pada lingkungan ini.</p>}
+        </div>
         <div className="grid gap-3 sm:grid-cols-3" aria-label="Ringkasan jenis pengguna mesin">
           {(["member","nonmember","unknown"] as const).map(kind=>{
             const badge=identityDisplay(kind);
@@ -806,7 +780,7 @@ export default function GymX904() {
             <tbody>{(lanUsers?.users ?? []).filter(u=>(!machineUserSearch.trim() || String(u.display_name ?? "").toLowerCase().includes(machineUserSearch.trim().toLowerCase()) || String(u.user_pin).includes(machineUserSearch.trim())) && (machineRoleFilter==="all" || (machineRoleFilter==="regular" ? u.device_role===0 : u.device_role!==0)) && (machineIdentityFilter==="all" || machineIdentity(u)===machineIdentityFilter) && (machineAccessFilter==="all" || machineAccessState(u)===machineAccessFilter)).map((u) => <tr key={u.user_pin} className="group bg-card transition-colors hover:bg-slate-50/90 dark:hover:bg-slate-900/30">
               <td className="whitespace-nowrap border-b border-border/40 px-4 py-3.5 font-mono text-xs font-semibold tabular-nums text-slate-600 dark:text-slate-300">{u.user_pin}</td><td className="border-b border-border/40 px-4 py-3.5 text-sm font-semibold tracking-tight text-foreground">{u.display_name || "—"}</td><td className="border-b border-border/40 px-4 py-3 font-mono tabular-nums text-muted-foreground">{u.device_uid}</td>
               <td className="border-b border-border/40 px-4 py-3 tabular-nums">{u.device_role}</td><td className="whitespace-nowrap border-b border-border/40 px-4 py-3 text-muted-foreground">{new Date(u.last_seen_at).toLocaleString("id-ID", {timeZone:"Asia/Jakarta"})} WIB</td><td className="border-b border-border/40 px-4 py-3">{(()=>{const badge=identityDisplay(machineIdentity(u));return <span className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-medium ${badge.style}`}><span className={`h-2 w-2 rounded-full ${badge.dot}`} aria-hidden="true" />{badge.label}</span>;})()}</td><td className="border-b border-border/40 px-4 py-3.5 text-xs leading-relaxed text-foreground/80">{machineMembershipStatus(u)}</td><td className="border-b border-border/40 px-4 py-3.5 text-muted-foreground">{(()=>{const m=machineFor(u);
-  const detail=machineAccessError?"Status mesin tidak tersedia":!machineAccess?.available?"Belum ada snapshot SDK":!machineSnapshotFresh?"Snapshot mesin kedaluwarsa":!m?"Tidak ditemukan di mesin":!m.identityMatched?"Identitas mesin tidak cocok":null;
+  const detail=accessDisplay(u).detail;
   if(detail)return <span className="text-xs text-muted-foreground">{detail}</span>;
   const groupLabel=m!.device_group===1?"Grup 1 · akses diperbolehkan":m!.device_group===2?"Grup 2 · akses ditahan":"Grup "+m!.device_group+" · akses tidak diketahui";
   return <div className="flex min-w-[205px] flex-col gap-0.5"><span className="text-xs font-medium text-foreground/85">{groupLabel}</span><span className="text-[11px] text-muted-foreground">Akun {m!.enabled?"Enabled":"Disabled"} (SDK)</span></div>;
@@ -824,13 +798,13 @@ export default function GymX904() {
           </table></div>{(lanUsers?.users ?? []).length === 0 && <p className="p-5 text-sm text-muted-foreground">Belum ada roster terverifikasi tersimpan.</p>}</div>}
       </section>}
       {tab === "users" && <><div className="mb-3 flex flex-wrap items-center gap-3">
-        <button type="button" onClick={()=>void queryClient.invalidateQueries({queryKey:["gym-x904-lan-users"]})} className="inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm"><RefreshCw size={14}/> Muat ulang daftar tersimpan</button>
+        <button type="button" onClick={()=>void Promise.all(["gym-x904-lan-users","gym-x904-lan-status","gym-x904-member-mapping","gym-x904-cross-system-reconciliation","gym-x904-live-access-status","gym-x904-user-capabilities"].map(key=>queryClient.invalidateQueries({queryKey:[key]})))} className="inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm"><RefreshCw size={14}/> Muat ulang daftar tersimpan</button>
         <span className="text-xs text-muted-foreground">Memuat data database, bukan memerintahkan mesin untuk sinkronisasi baru.</span>
       </div><GymX904UserControl key={selectedMachineUser?`${selectedMachineUser.user.device_uid}-${selectedMachineUser.action}-${selectedMachineUser.request}`:"default"} users={lanUsers?.users ?? []} initialSelection={selectedMachineUser?{user:selectedMachineUser.user,action:selectedMachineUser.action}:undefined}/></>}
       {tab === "users" && <section className="rounded-xl border bg-card p-5 space-y-4">
         <div><h2 className="font-semibold flex items-center gap-2"><Users size={18} />PIN yang tercatat pada log ADMS X904</h2>
         <p className="text-sm text-muted-foreground mt-1">Data nyata dari log yang sudah tersimpan di database, bukan daftar lengkap user terdaftar, bukan bukti identitas mesin. Nama, kartu, dan status enrollment memerlukan pembacaan master user dari perangkat.</p></div>
-        {observedError ? <p role="alert" className="text-sm">Data log X904 belum dapat dibaca dari database PROD.</p> :
+        {observedError ? <p role="alert" className="text-sm">Data log ADMS X904 belum tersedia atau belum dapat dibaca di lingkungan ini.</p> :
         observedLoading ? <p className="text-sm">Memuat data log X904...</p> :
         <div className="overflow-x-auto"><table className="min-w-[720px] w-full text-sm text-left">
           <thead className="border-b"><tr><th className="p-3">PIN / User ID pada log</th><th className="p-3">Jumlah event</th><th className="p-3">Waktu event terakhir</th><th className="p-3">Terakhir diterima server</th><th className="p-3">Status</th></tr></thead>

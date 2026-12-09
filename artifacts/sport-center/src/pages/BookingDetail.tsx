@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import QRCode from "react-qr-code";
-import { useRoute } from "wouter";
+import { useRoute, useSearch } from "wouter";
 import {
   useGetBookingByOrder,
   getGetBookingByOrderQueryKey,
@@ -238,6 +238,8 @@ function RecurringPaymentFields({ selection }: { selection: RecurringPaymentSele
 export default function BookingDetail() {
   const [, params] = useRoute("/booking/:orderNumber");
   const orderNumber = params?.orderNumber || "";
+  const search = useSearch();
+  const bookingTicket = new URLSearchParams(search).get("ticket");
   const preferredPaymentMethod =
     typeof window !== "undefined"
       ? new URLSearchParams(window.location.search).get("paymentMethod")
@@ -252,8 +254,10 @@ export default function BookingDetail() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const { data: booking, isLoading } = useGetBookingByOrder(orderNumber, {
-    query: { enabled: !!orderNumber, queryKey: getGetBookingByOrderQueryKey(orderNumber) },
+    query: { enabled: !!orderNumber, queryKey: [...getGetBookingByOrderQueryKey(orderNumber), bookingTicket] },
+    request: { headers: bookingTicket ? { "X-Booking-Ticket": bookingTicket } : {} },
   });
+  const bookingAccess = booking as (typeof booking & { bookingTicket?: string; invoicePdfUrl?: string | null }) | undefined;
   const { data: settings } = useGetSettings();
   const { data: existingReviews } = useGetReviews(undefined, {
     query: { enabled: !!booking?.id, queryKey: ["getReviews"] },
@@ -1521,7 +1525,7 @@ export default function BookingDetail() {
                 {/* Download Invoice PDF */}
                 <div className="border-t border-green-200 pt-4 mt-2">
                   <a
-                    href={`/api/public/invoices/${booking.orderNumber}/pdf`}
+                    href={bookingAccess?.invoicePdfUrl ?? `/api/public/invoices/${encodeURIComponent(booking.orderNumber)}/pdf?ticket=${encodeURIComponent(bookingAccess?.bookingTicket ?? bookingTicket ?? "")}`}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="flex items-center justify-center gap-2 w-full bg-green-600 hover:bg-green-700 text-white font-semibold py-3 px-4 rounded-xl text-sm transition-colors"

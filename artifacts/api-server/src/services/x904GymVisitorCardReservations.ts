@@ -3,6 +3,7 @@ import { logAudit } from "../lib/auditLog";
 import { sql } from "drizzle-orm";
 import { notifyGymVisitorCardReserved } from "../lib/notifications";
 import { getBaseUrl } from "../lib/appUrl";
+import { bookingStatusUrl } from "../lib/bookingTicket";
 
 // Assignment is a physical-card reservation, NOT an X904 door entitlement.
 // Physical handover and X904 activation remain independently verified.
@@ -336,7 +337,7 @@ export async function recoverUnallocatedPaidGymVis(now = new Date()): Promise<nu
         if (process.env.NODE_ENV === "production" && String(row.customer_phone ?? "").trim()) {
           // A recovered VIS must also reach its customer. Fire only for the
           // newly inserted reservation (never on idempotent retries).
-          const statusUrl = `${await getBaseUrl()}/status/${String(row.order_number)}`;
+          const statusUrl = bookingStatusUrl(await getBaseUrl(), String(row.order_number));
           void notifyGymVisitorCardReserved({
             bookingId: Number(row.booking_id),
             orderNumber: String(row.order_number),

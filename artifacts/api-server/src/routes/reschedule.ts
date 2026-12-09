@@ -1,7 +1,8 @@
 import { Router } from "express";
 import { db, bookingsTable, rescheduleRequestsTable, bookingHistoryTable, facilitiesTable, usersTable, blockedSchedulesTable } from "@workspace/db";
 import { eq, and, gte, lte } from "drizzle-orm";
-import { adminMiddleware } from "../lib/auth";
+import { adminMiddleware, authMiddleware } from "../lib/auth";
+import { requireBookingActorAccess } from "../lib/bookingReadAccess";
 import { checkSlotAvailable, closeTimeToMinutes, getEffectiveCloseTime, timeToMinutes } from "../lib/availability";
 import { logAudit, getClientInfo, getUserFromReq } from "../lib/auditLog";
 import { notifyRescheduleApproved, notifyRescheduleRejected } from "../lib/notifications";
@@ -9,7 +10,7 @@ import { notifyRescheduleApproved, notifyRescheduleRejected } from "../lib/notif
 const router = Router();
 
 // POST /bookings/:id/reschedule — customer requests reschedule
-router.post("/bookings/:id/reschedule", async (req, res) => {
+router.post("/bookings/:id/reschedule", authMiddleware, async (req, res) => {
   try {
     const bookingId = parseInt(String(req.params.id));
     const { newDate, newStartTime, newEndTime, reason } = req.body;
@@ -22,6 +23,7 @@ router.post("/bookings/:id/reschedule", async (req, res) => {
     const [booking] = await db.select().from(bookingsTable).where(eq(bookingsTable.id, bookingId)).limit(1);
     if (!booking) { res.status(404).json({ error: "Booking tidak ditemukan" }); return; }
 
+    if (!await requireBookingActorAccess(req, res, booking)) return;
     if (!["pending_payment", "paid", "confirmed", "waiting_confirmation"].includes(booking.status)) {
       res.status(400).json({ error: `Booking berstatus '${booking.status}' tidak dapat direschedule` });
       return;

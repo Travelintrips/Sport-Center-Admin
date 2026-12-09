@@ -6,7 +6,7 @@ import {
 
 const source=readFileSync(resolve(process.cwd(),"src/lib/scFinanceTestSheet.ts"),"utf8");
 const route=readFileSync(resolve(process.cwd(),"src/routes/scFinanceTest.ts"),"utf8");
-const ui=readFileSync(resolve(process.cwd(),"../sport-center/src/pages/admin/Expenses.tsx"),"utf8");
+const ui=readFileSync(resolve(process.cwd(),"../sport-center/src/pages/admin/Expenses.tsx"),"utf8").replace(/\r\n/g, "\n");
 const migration=readFileSync(resolve(process.cwd(),"../../migrations/20261110_sc_finance_test_ledger.sql"),"utf8");
 
 const sample=(direction:"IN"|"OUT",amount:number,id:number)=>({

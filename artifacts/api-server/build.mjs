@@ -9,13 +9,14 @@ import { rm, writeFile } from "node:fs/promises";
 globalThis.require = createRequire(import.meta.url);
 
 const artifactDir = path.dirname(fileURLToPath(import.meta.url));
+const devStaging = process.argv.includes("--dev-staging");
 
 async function buildAll() {
-  const distDir = path.resolve(artifactDir, "dist");
+  const distDir = path.resolve(artifactDir, devStaging ? "dev-staging-dist" : "dist");
   await rm(distDir, { recursive: true, force: true });
 
   await esbuild({
-    entryPoints: [path.resolve(artifactDir, "src/bootstrap.ts")],
+    entryPoints: [path.resolve(artifactDir, devStaging ? "src/devStaging.ts" : "src/bootstrap.ts")],
     platform: "node",
     bundle: true,
     format: "esm",
@@ -142,7 +143,9 @@ globalThis.__dirname = __bannerPath.dirname(globalThis.__filename);
   // read production configuration. Keep a tiny compatibility launcher for
   // the registered artifact command and the explicit bootstrap artifact used
   // by the workspace deployment configuration.
-  await writeFile(path.join(distDir, "index.mjs"), 'import "./bootstrap.mjs";\n');
+  await writeFile(path.join(distDir, "index.mjs"), devStaging
+    ? 'import "./devStaging.mjs";\n'
+    : 'import "./bootstrap.mjs";\n');
 }
 
 buildAll().catch((err) => {

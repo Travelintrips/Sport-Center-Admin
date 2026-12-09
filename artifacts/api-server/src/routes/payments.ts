@@ -12,7 +12,7 @@ import {
   usersTable,
 } from "@workspace/db";
 import { eq, and, ne, inArray, or, sql } from "drizzle-orm";
-import { adminMiddleware, verifyToken } from "../lib/auth";
+import { adminMiddleware, authMiddleware, verifyToken } from "../lib/auth";
 import { isSessionCurrent } from "../lib/roleAuthorization";
 import multer from "multer";
 import path from "path";
@@ -20,6 +20,7 @@ import { randomUUID } from "crypto";
 import { notifyPaymentConfirmed, notifyPaymentProofUploaded, notifyAdminPaymentProofRecorded, notifyAdminBookingReport, notifyGymVisitorCardReserved, notifyGymGuestPaymentVerified } from "../lib/notifications";
 import { isAuthorizedAdminProofUploader } from "../lib/adminPaymentProofReport";
 import { canRecordConfirmedBookingOutstandingPayment } from "../lib/confirmedBookingOutstandingPayment";
+import { lockValidatedPaymentSubmission, PaymentSubmissionConflict } from "../services/paymentSubmission";
 import { reserveVisAfterAdminPaymentConfirmation, VisReservationError } from "../services/x904GymVisitorCardReservations";
 import { wakeX904PaidGymAfterConfirmation } from "../services/x904PaidGymFastWake";
 import { getConfirmedGymAccessOutcome } from "../services/x904PaidGymAccessOutcome";
@@ -38,6 +39,7 @@ import {
 import { createWaToken } from "../lib/waTokens";
 import { logger } from "../lib/logger";
 import { getBaseUrl } from "../lib/appUrl";
+import { bookingStatusUrl } from "../lib/bookingTicket";
 import { sendRekapPemakaianToAdmin } from "../lib/rekapPemakaian";
 import { sendInvoiceToCustomer, sendGroupInvoiceToCustomer } from "../lib/invoiceDelivery";
 import { normalizePaymentProvider, resolveManualPaymentPaidAt } from "../lib/paymentProvider";
@@ -104,7 +106,7 @@ async function reserveVisitorCardAfterPaymentConfirmation(
           paymentId: payment.id, payment: "manual_admin_confirmed",
           fundsReferenceType: "internal_payment_key_not_bank_receipt" },
       }).catch(err => logger.error({ err, orderNumber: booking.orderNumber }, "[gym-vis] reservation audit failed"));
-      const statusUrl = `${await getBaseUrl()}/status/${booking.orderNumber}`;
+      const statusUrl = bookingStatusUrl(await getBaseUrl(), booking.orderNumber);
       notifyGymVisitorCardReserved({
         bookingId: booking.id, orderNumber: booking.orderNumber,
         customerName: booking.customerName, customerPhone: booking.customerPhone,
@@ -460,7 +462,8 @@ router.get("/payments/grouped", adminMiddleware, async (req, res) => {
   }
 });
 
-router.post("/payments", async (req, res) => {
+// Anonymous guests submit through their scoped WA upload_proof capability.
+router.post("/payments", authMiddleware, async (req, res) => {
   try {
     const { bookingId, amount, proofUrl, notes } = req.body;
 
@@ -553,36 +556,8 @@ router.post("/payments", async (req, res) => {
     }
 
     const groupBookings = booking.groupRef
-      ? await db.select({
-          id: bookingsTable.id,
-          downPayment: bookingsTable.downPayment,
-          isDpPaid: bookingsTable.isDpPaid,
-          totalPrice: bookingsTable.totalPrice,
-          grandTotal: bookingsTable.grandTotal,
-           companyCustomerId: bookingsTable.companyCustomerId,
-          dpp: bookingsTable.dpp,
-          ppnAmount: bookingsTable.ppnAmount,
-          pphAmount: bookingsTable.pphAmount,
-          pphRate: bookingsTable.pphRate,
-          ppnTreatment: bookingsTable.ppnTreatment,
-          ppnCollectedByCustomer: bookingsTable.ppnCollectedByCustomer,
-          netAmount: bookingsTable.netAmount,
-        }).from(bookingsTable).where(eq(bookingsTable.groupRef, booking.groupRef))
-      : [{
-          id: booking.id,
-          downPayment: booking.downPayment,
-          isDpPaid: booking.isDpPaid,
-          totalPrice: booking.totalPrice,
-          grandTotal: booking.grandTotal,
-           companyCustomerId: booking.companyCustomerId,
-          dpp: booking.dpp,
-          ppnAmount: booking.ppnAmount,
-          ppnTreatment: booking.ppnTreatment,
-          ppnCollectedByCustomer: booking.ppnCollectedByCustomer,
-          netAmount: booking.netAmount,
-          pphRate: booking.pphRate,
-          pphAmount: booking.pphAmount,
-        }];
+      ? await db.select().from(bookingsTable).where(eq(bookingsTable.groupRef, booking.groupRef))
+      : [booking];
     const groupBookingIds = groupBookings.map((b) => b.id);
     const existingPayments = await db.select().from(paymentsTable)
       .where(eq(paymentsTable.bookingId, Number(bookingId)));
@@ -827,94 +802,98 @@ router.post("/payments", async (req, res) => {
     const paymentMdrAmount = mdrSnapshot.mdrAmount;
     const paymentNetAmount = mdrSnapshot.netAmount;
 
-    // Insert payment record baru (no upsert)
-    const [payment] = await db.insert(paymentsTable)
-      .values({
-        bookingId: Number(bookingId),
-        amount: String(amount),
-        proofUrl,
-        paymentMethod,
-        paymentProvider: paymentProvider ?? "unknown",
-        providerName,
-        providerId,
-        providerOrderId,
-        companyId: paymentEnrichment.companyId ?? null,
-        bankAccountId: paymentEnrichment.bankAccountId,
-        expectedSettlementDate: paymentEnrichment.expectedSettlementDate ?? null,
-        settlementRuleVersion: paymentEnrichment.settlementRuleVersion ?? null,
-        mdrRate: String(paymentMdrRate),
-        mdrAmount: String(paymentMdrAmount),
-        netAmount: String(paymentNetAmount),
-        paidAt: paymentEnrichment.paidAt ?? null,
-        notes,
-        ocrName: proofOcr?.name ?? null,
-        ocrAmount: proofOcr?.amount == null ? null : String(proofOcr.amount),
-        ocrDate: proofOcr?.date ?? null,
-        ocrRaw: proofOcr?.rawText ?? null,
-        ocrData: proofOcr ? {
-          paymentMethod: proofOcr.paymentMethod,
-          confidence: proofOcr.confidence,
-          signals: proofOcr.signals,
-          engine: proofOcr.engine,
-          scannedAt: proofOcr.scannedAt,
-          methodMatch: ocrMethodMatch,
-        } : null,
-        paymentType: paymentType as "dp" | "pelunasan" | "full_payment",
-      })
-      .returning();
+    const { payment, siblings } = await db.transaction(async (tx) => {
+      const lockedBookings = await lockValidatedPaymentSubmission(tx, {
+        booking, bookings: groupBookings, payments: groupPayments,
+        groupTotals: bookingGroup ?? null,
+      });
+      // Insert payment record baru (no upsert)
+      const [payment] = await tx.insert(paymentsTable)
+        .values({
+          bookingId: Number(bookingId),
+          amount: String(amount),
+          proofUrl,
+          paymentMethod,
+          paymentProvider: paymentProvider ?? "unknown",
+          providerName,
+          providerId,
+          providerOrderId,
+          companyId: paymentEnrichment.companyId ?? null,
+          bankAccountId: paymentEnrichment.bankAccountId,
+          expectedSettlementDate: paymentEnrichment.expectedSettlementDate ?? null,
+          settlementRuleVersion: paymentEnrichment.settlementRuleVersion ?? null,
+          mdrRate: String(paymentMdrRate),
+          mdrAmount: String(paymentMdrAmount),
+          netAmount: String(paymentNetAmount),
+          paidAt: paymentEnrichment.paidAt ?? null,
+          notes,
+          ocrName: proofOcr?.name ?? null,
+          ocrAmount: proofOcr?.amount == null ? null : String(proofOcr.amount),
+          ocrDate: proofOcr?.date ?? null,
+          ocrRaw: proofOcr?.rawText ?? null,
+          ocrData: proofOcr ? {
+            paymentMethod: proofOcr.paymentMethod,
+            confidence: proofOcr.confidence,
+            signals: proofOcr.signals,
+            engine: proofOcr.engine,
+            scannedAt: proofOcr.scannedAt,
+            methodMatch: ocrMethodMatch,
+          } : null,
+          paymentType: paymentType as "dp" | "pelunasan" | "full_payment",
+        })
+        .returning();
 
-    if (booking.groupRef) {
-      // One transfer/invoice means one financial payment. Session-level
-      // amounts are stored separately as display-only allocations.
-      await insertGroupPaymentAllocations(payment.id, groupBookings, amountNum, paymentType);
-    }
-
-    const prevStatus = booking.status;
-    await db.update(bookingsTable)
-      .set({ status: "waiting_confirmation", updatedAt: new Date() })
-      .where(eq(bookingsTable.id, Number(bookingId)));
-
-    const historyNote = prevStatus === "expired"
-      ? "Booking expired direaktivasi; bukti transfer diupload"
-      : paymentType === "dp"
-      ? "Bukti DP diupload"
-      : paymentType === "pelunasan"
-      ? "Bukti pelunasan diupload"
-      : "Bukti transfer diupload";
-
-    await db.insert(bookingHistoryTable).values({
-      bookingId: Number(bookingId),
-      fromStatus: prevStatus,
-      toStatus: "waiting_confirmation",
-      changedByName: booking.customerName,
-      note: historyNote,
-    });
-
-    // Grup repeat booking: propagate only booking lifecycle state. Do not copy
-    // the payment row to siblings: that would create duplicate mirrors,
-    // journals, tax ledgers, and bank-reconciliation candidates.
-    if (booking.groupRef) {
-      const siblings = await db.select().from(bookingsTable).where(
-        and(
-          eq(bookingsTable.groupRef, booking.groupRef),
-          ne(bookingsTable.id, Number(bookingId)),
-        )
-      );
-      for (const sib of siblings) {
-        const sibPrev = sib.status;
-        await db.update(bookingsTable)
-          .set({ status: "waiting_confirmation", updatedAt: new Date() })
-          .where(eq(bookingsTable.id, sib.id));
-        await db.insert(bookingHistoryTable).values({
-          bookingId: sib.id,
-          fromStatus: sibPrev,
-          toStatus: "waiting_confirmation",
-          changedByName: booking.customerName,
-          note: `${historyNote} (grup ${booking.groupRef})`,
-        });
-        // Sync sibling ke BizPortal
-        syncStatusToBizportal(sib.orderNumber, "waiting_confirmation", proofUrl, null, sib).catch(() => {});
+      if (booking.groupRef) {
+        // One transfer/invoice means one financial payment. Session-level
+        // amounts are stored separately as display-only allocations.
+        await insertGroupPaymentAllocations(payment.id, groupBookings, amountNum, paymentType, tx);
       }
+
+      const prevStatus = booking.status;
+      await tx.update(bookingsTable)
+        .set({ status: "waiting_confirmation", updatedAt: new Date() })
+        .where(eq(bookingsTable.id, Number(bookingId)));
+
+      const historyNote = prevStatus === "expired"
+        ? "Booking expired direaktivasi; bukti transfer diupload"
+        : paymentType === "dp"
+        ? "Bukti DP diupload"
+        : paymentType === "pelunasan"
+        ? "Bukti pelunasan diupload"
+        : "Bukti transfer diupload";
+
+      await tx.insert(bookingHistoryTable).values({
+        bookingId: Number(bookingId),
+        fromStatus: prevStatus,
+        toStatus: "waiting_confirmation",
+        changedByName: booking.customerName,
+        note: historyNote,
+      });
+
+      // Grup repeat booking: propagate only booking lifecycle state. Do not copy
+      // the payment row to siblings: that would create duplicate mirrors,
+      // journals, tax ledgers, and bank-reconciliation candidates.
+      if (booking.groupRef) {
+        const siblings = lockedBookings.filter(row => row.id !== booking.id);
+        for (const sib of siblings) {
+          const sibPrev = sib.status;
+          await tx.update(bookingsTable)
+            .set({ status: "waiting_confirmation", updatedAt: new Date() })
+            .where(eq(bookingsTable.id, sib.id));
+          await tx.insert(bookingHistoryTable).values({
+            bookingId: sib.id,
+            fromStatus: sibPrev,
+            toStatus: "waiting_confirmation",
+            changedByName: booking.customerName,
+            note: `${historyNote} (grup ${booking.groupRef})`,
+          });
+        }
+      }
+
+      return { payment, siblings: lockedBookings.filter(row => row.id !== booking.id) };
+    });
+    for (const sibling of siblings) {
+      syncStatusToBizportal(sibling.orderNumber, "waiting_confirmation", proofUrl, null, sibling).catch(() => {});
     }
 
     const [facility] = await db
@@ -1058,6 +1037,10 @@ router.post("/payments", async (req, res) => {
 
     res.status(201).json({ ...payment, amount: Number(payment.amount) });
   } catch (err) {
+    if (err instanceof PaymentSubmissionConflict) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      return;
+    }
     req.log.error({ err }, "Create payment error");
     const message = String((err as { message?: unknown })?.message ?? err);
     if (message === "PAYMENT_COMPANY_ID_REQUIRED") {
@@ -2771,7 +2754,7 @@ async function updatePaymentStatus(req: Request, res: Response,
         orderNumber: booking.orderNumber,
         customerName: booking.customerName,
         customerPhone: booking.customerPhone,
-        statusUrl: `${await getBaseUrl()}/status/${booking.orderNumber}`,
+        statusUrl: bookingStatusUrl(await getBaseUrl(), booking.orderNumber),
       }).catch((err) => logger.error({ err, orderNumber: booking.orderNumber }, "[gym-guest] verified payment notice failed"));
     }
     res.json(await paymentWithGymAccess(booking, payment, visReservation));

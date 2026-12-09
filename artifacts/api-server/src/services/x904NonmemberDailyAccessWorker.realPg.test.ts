@@ -792,7 +792,20 @@ test("registered PIN checkout row lock works under production-like RLS, registry
   await run(`INSERT INTO sport_center.x904_verified_nonmember_identities
     (device_serial,user_pin,device_uid,display_name,verification_state,verified_by,verified_at)
     VALUES('TDBD234200545',$1,$2,$3,'verified','ci-operator',now())`,[pin,uid,name]);
-  await run("CREATE ROLE sport_center_app");
+  // Roles are cluster-wide: another isolated DB may already use this backend
+  // role. Reuse only its unprivileged RLS semantics; never alter shared roles.
+  // LOGIN is immaterial here because the fixture uses SET LOCAL ROLE.
+  await run(`DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='sport_center_app') THEN
+      CREATE ROLE sport_center_app NOSUPERUSER NOBYPASSRLS NOCREATEDB
+        NOCREATEROLE NOREPLICATION INHERIT;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='sport_center_app'
+      AND (rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole
+           OR rolreplication OR NOT rolinherit)) THEN
+      RAISE EXCEPTION 'UNSAFE_ISOLATED_APP_ROLE';
+    END IF;
+  END $$`);
   await run("GRANT USAGE ON SCHEMA sport_center TO sport_center_app");
   await run("GRANT SELECT,UPDATE ON sport_center.x904_verified_nonmember_identities TO sport_center_app");
   await run(`CREATE POLICY gym_nonmember_registry_backend_read
@@ -1513,4 +1526,237 @@ test("expired UNUSED VIS frees its reservation only with fresh Group 2, no activ
   await run("INSERT INTO sport_center.gym_x904_lan_logs(event_id,user_pin,received_at) VALUES('CI-SCAN-UNUSED-9891','11',now())");
   expect(await releaseExpiredUnusedVisReservations(db as any)).toBe(0);
   expect((await run("SELECT state FROM sport_center.gym_vis_card_reservations WHERE booking_id=9891")).rows[0].state).toBe("reserved");
+});
+
+
+describe("advance-paid Gym clock transitions (F06)", () => {
+  const paidAt = new Date("2026-11-19T01:00:00Z"); // Previous day, 08:00 WIB.
+  const previousDay = new Date("2026-11-19T02:00:00Z");
+  const preopening = new Date("2026-11-19T22:59:59Z");
+  const opening = new Date("2026-11-19T23:00:00Z"); // Booked day, 06:00 WIB.
+  let serial = 0;
+  let priorOnlyPin: string | undefined;
+  type AdvanceGrant = {
+    bookingId: number; paymentId: number; accessId: number;
+    pin: string; uid: number; name: string;
+  };
+  let current: AdvanceGrant | undefined;
+
+  beforeEach(() => {
+    priorOnlyPin = process.env.GYM_X904_NONMEMBER_ONLY_PIN;
+    current = undefined;
+  });
+  afterEach(async () => {
+    if (priorOnlyPin === undefined) delete process.env.GYM_X904_NONMEMBER_ONLY_PIN;
+    else process.env.GYM_X904_NONMEMBER_ONLY_PIN = priorOnlyPin;
+    if (!current) return;
+    await run("DELETE FROM sport_center.x904_user_commands WHERE payload->>'accessId'=$1", [String(current.accessId)]);
+    await run("DELETE FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1", [current.bookingId]);
+    await run("DELETE FROM sport_center.x904_nonmember_daily_access WHERE booking_id=$1", [current.bookingId]);
+    await run("DELETE FROM sport_center.sport_payments WHERE booking_id=$1", [current.bookingId]);
+    await run("DELETE FROM sport_center.sport_bookings WHERE id=$1", [current.bookingId]);
+    await run("DELETE FROM sport_center.gym_x904_member_mapping WHERE device_serial='TDBD234200545' AND user_pin=$1", [current.pin]);
+  });
+
+  async function advanceGrant(input: {
+    source?: "admin" | "gym_public_guest" | "web";
+    identity?: "pin" | "card";
+    verification?: "verified" | "pending" | "review_required";
+    state?: "pending" | "review_required";
+    reservation?: "reserved" | "collected";
+  } = {}): Promise<AdvanceGrant> {
+    const n = ++serial;
+    const source = input.source ?? "admin";
+    const identity = input.identity ?? "pin";
+    const bookingId = 260000 + n, paymentId = 270000 + n;
+    const pin = identity === "card" ? "15" : String(9200 + n);
+    const uid = Number(pin), name = identity === "card" ? "VIS 006" : "CI ADVANCE " + pin;
+    process.env.GYM_X904_NONMEMBER_ONLY_PIN = pin;
+    // These are synthetic rows in this suite's guarded localhost database.
+    // Reuse the real VIS006 alias only after clearing earlier disposable cases.
+    if (identity === "card") {
+      await run("DELETE FROM sport_center.gym_vis_card_reservations WHERE user_pin=$1", [pin]);
+      await run("DELETE FROM sport_center.x904_user_commands WHERE user_pin=$1", [pin]);
+      await run("DELETE FROM sport_center.x904_nonmember_daily_access WHERE user_pin=$1", [pin]);
+      await run("DELETE FROM sport_center.gym_x904_member_mapping WHERE user_pin=$1", [pin]);
+    }
+    await run("DELETE FROM sport_center.gym_x904_access_snapshots");
+    await run("DELETE FROM sport_center.gym_x904_lan_users WHERE device_serial='TDBD234200545' AND user_pin=$1", [pin]);
+    await run("INSERT INTO sport_center.gym_x904_lan_users VALUES('TDBD234200545',$1,$2,$3,0)", [pin, uid, name]);
+    const notes = source === "gym_public_guest" && identity === "card"
+      ? "Kartu VIS001–VIS006 menunggu pilihan"
+      : "CI independently authorized advance booking";
+    await run(`INSERT INTO sport_center.sport_bookings
+      (id,booking_date,start_time,source,notes,status,customer_name,total_price,grand_total)
+      VALUES($1,'2026-11-20','17:00',$2,$3,'confirmed',$4,30000,30000)`,
+      [bookingId, source, notes, name]);
+    await run(`INSERT INTO sport_center.sport_payments
+      (id,booking_id,status,confirmed_at,amount,proof_url)
+      VALUES($1,$2,'confirmed',$3,30000,'ci://advance-paid-proof')`, [paymentId, bookingId, paidAt]);
+    const inserted = await run(`INSERT INTO sport_center.x904_nonmember_daily_access
+      (device_serial,identity_type,identity_label,user_pin,device_uid,verified_name,
+       booking_id,payment_id,confirmed_at,expires_at,verification_state,access_state)
+      VALUES('TDBD234200545',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+      RETURNING access_id`, [
+      identity, identity === "card" ? "VIS006" : "PIN:" + pin, pin, uid, name,
+      bookingId, paymentId, paidAt, new Date(paidAt.getTime() + 12 * 3600000),
+      input.verification ?? "verified", input.state ?? "pending",
+    ]);
+    current = {bookingId, paymentId, accessId: Number(inserted.rows[0].access_id), pin, uid, name};
+    if (identity === "card") {
+      const reservation = input.reservation ?? (source === "admin" ? "collected" : "reserved");
+      await run(`INSERT INTO sport_center.gym_vis_card_reservations
+        (booking_id,payment_id,device_serial,card_code,user_pin,device_uid,state,
+         funds_reference,funds_verified_by,funds_verified_at,reserved_at,collected_at)
+        VALUES($1,$2,'TDBD234200545','VIS006',$3,$4,$5,$6,'CI ADVANCE',$7,$7,$8)`, [
+        bookingId, paymentId, pin, uid, reservation, "CI-ADVANCE-" + bookingId, paidAt,
+        reservation === "collected" ? paidAt : null,
+      ]);
+    }
+    return current;
+  }
+  async function grantState(a: AdvanceGrant) {
+    return (await run(`SELECT verification_state,access_state,activated_at,expires_at
+      FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1`, [a.accessId])).rows[0];
+  }
+  async function grantCommands(a: AdvanceGrant) {
+    return (await run(`SELECT command_id,command_type,state,payload
+      FROM sport_center.x904_user_commands WHERE payload->>'accessId'=$1
+      ORDER BY created_at,command_id`, [String(a.accessId)])).rows;
+  }
+  async function tickWithSnapshot(a: AdvanceGrant, at: Date, group = 2) {
+    await addSnapshot(new Date(at.getTime() - 1000), a.pin, a.name, group);
+    await processX904NonmemberDailyAccess(db as any, at);
+  }
+  async function waitUntilOpening(a: AdvanceGrant) {
+    for (const at of [previousDay, preopening]) {
+      await tickWithSnapshot(a, at);
+      await processX904NonmemberDailyAccess(db as any, at); // Repeat tick is harmless.
+      expect(await grantState(a)).toMatchObject({
+        verification_state: "verified", access_state: "pending", activated_at: null,
+      });
+      expect(await grantCommands(a)).toHaveLength(0);
+    }
+  }
+
+  test.each([
+    {source: "admin" as const, identity: "pin" as const},
+    {source: "admin" as const, identity: "card" as const},
+    {source: "gym_public_guest" as const, identity: "pin" as const},
+    {source: "gym_public_guest" as const, identity: "card" as const},
+  ])("$source $identity remains pending before its day/opening, then ACT ACK and expiry SUSP occur exactly once", async scenario => {
+    const a = await advanceGrant(scenario);
+    await waitUntilOpening(a);
+    // The provisional payment+12h timestamp is already past. It cannot start or
+    // exhaust a visit whose physical activation has not happened.
+    expect(new Date((await grantState(a)).expires_at).getTime()).toBeLessThan(opening.getTime());
+    await tickWithSnapshot(a, opening);
+    const commands = await grantCommands(a);
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatchObject({
+      command_type: "ACTIVATE_USER", state: "queued",
+      payload: {accessId: a.accessId, expectedUid: a.uid, source: "AUTO_NONMEMBER_GYM_12H"},
+    });
+    expect(await grantState(a)).toMatchObject({access_state: "pending", activated_at: null});
+    await processX904NonmemberDailyAccess(db as any, new Date(opening.getTime() + 1000));
+    expect(await grantCommands(a)).toHaveLength(1);
+
+    const activated = new Date(opening.getTime() + 2000);
+    await ack(commands[0].command_id, activated, a.pin, a.name, a.uid, 1);
+    await processX904NonmemberDailyAccess(db as any, new Date(activated.getTime() + 2000));
+    const active = await grantState(a);
+    expect(active.access_state).toBe("active");
+    expect(new Date(active.activated_at).getTime()).toBe(activated.getTime());
+    const expiry = new Date(activated.getTime() + 12 * 3600000);
+    expect(new Date(active.expires_at).getTime()).toBe(expiry.getTime());
+
+    await tickWithSnapshot(a, new Date(expiry.getTime() - 1), 1);
+    expect(await commandFor("SUSPEND_USER", a.accessId)).toBeUndefined();
+    await tickWithSnapshot(a, expiry, 1);
+    await processX904NonmemberDailyAccess(db as any, expiry);
+    const suspend = await commandFor("SUSPEND_USER", a.accessId);
+    expect(suspend?.payload).toMatchObject({accessId: a.accessId, expectedUid: a.uid, attempt: 1});
+    expect(await grantCommands(a)).toHaveLength(2);
+    const suspended = new Date(expiry.getTime() + 2000);
+    await ack(suspend.command_id, suspended, a.pin, a.name, a.uid, 2);
+    await processX904NonmemberDailyAccess(db as any, new Date(suspended.getTime() + 2000));
+    expect((await grantState(a)).access_state).toBe("expired");
+    await tickWithSnapshot(a, new Date("2026-11-20T23:00:00Z"));
+    expect((await grantState(a)).access_state).toBe("expired");
+    expect(await grantCommands(a)).toHaveLength(2);
+    expect((await run("SELECT count(*)::int n FROM sport_center.sport_payments WHERE booking_id=$1", [a.bookingId])).rows[0].n).toBe(1);
+    if (scenario.identity === "card") {
+      const custody = (await run("SELECT state,collected_at,returned_at FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1", [a.bookingId])).rows[0];
+      expect(custody.state).toBe(scenario.source === "admin" ? "collected" : "reserved");
+      expect(custody.returned_at).toBeNull();
+      if (scenario.source === "gym_public_guest") expect(custody.collected_at).toBeNull();
+    }
+  });
+
+  test.each([
+    {label: "manual review", source: "admin" as const, identity: "pin" as const, verification: "verified" as const, state: "review_required" as const},
+    {label: "unverified public identity", source: "gym_public_guest" as const, identity: "pin" as const, verification: "review_required" as const, state: "review_required" as const},
+    {label: "Admin VIS awaiting genuine handover", source: "admin" as const, identity: "card" as const, verification: "pending" as const, state: "pending" as const},
+    {label: "legacy web VIS without collection", source: "web" as const, identity: "card" as const, verification: "verified" as const, state: "pending" as const},
+  ])("the clock transition does not promote $label", async scenario => {
+    const a = await advanceGrant({...scenario, reservation: "reserved"});
+    for (const at of [previousDay, preopening, opening]) await tickWithSnapshot(a, at);
+    expect(await grantCommands(a)).toHaveLength(0);
+    expect(await grantState(a)).toMatchObject({
+      verification_state: scenario.verification, access_state: scenario.state, activated_at: null,
+    });
+    if (scenario.identity === "card") {
+      expect((await run("SELECT state,collected_at,returned_at FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1", [a.bookingId])).rows[0])
+        .toMatchObject({state: "reserved", collected_at: null, returned_at: null});
+    }
+  });
+
+  test.each([
+    {target: "payment", status: "rejected"},
+    {target: "booking", status: "cancelled"},
+    {target: "booking", status: "refunded"},
+  ])("$target $status during the wait cannot activate or suspend an unactivated identity", async change => {
+    const a = await advanceGrant();
+    await waitUntilOpening(a);
+    if (change.target === "payment") await run("UPDATE sport_center.sport_payments SET status=$1 WHERE id=$2", [change.status, a.paymentId]);
+    else await run("UPDATE sport_center.sport_bookings SET status=$1 WHERE id=$2", [change.status, a.bookingId]);
+    // Group1 alone must not authorize a suspension for this never-activated grant.
+    await tickWithSnapshot(a, opening, 1);
+    expect(await grantCommands(a)).toHaveLength(0);
+    expect((await grantState(a)).activated_at).toBeNull();
+    expect((await grantState(a)).access_state).not.toBe("active");
+  });
+
+  test("membership ownership acquired during the wait still blocks activation", async () => {
+    const a = await advanceGrant();
+    await waitUntilOpening(a);
+    await run("INSERT INTO sport_center.gym_x904_member_mapping VALUES(260001,$1,'TDBD234200545','active')", [a.pin]);
+    await tickWithSnapshot(a, opening);
+    expect(await grantCommands(a)).toHaveLength(0);
+    expect(await grantState(a)).toMatchObject({access_state: "review_required", activated_at: null});
+  });
+
+  test("a matching manual close during the wait stays closed at opening", async () => {
+    const a = await advanceGrant();
+    await waitUntilOpening(a);
+    const closedAt = new Date(opening.getTime() - 10000);
+    await run(`INSERT INTO sport_center.x904_user_commands
+      (device_serial,command_type,user_pin,payload,requested_by,idempotency_key,state,result,created_at,completed_at)
+      VALUES('TDBD234200545','SUSPEND_USER',$1,$2,301,$3,'completed',$4,$5,$5)`, [
+      a.pin, JSON.stringify({source: "MANUAL_NONMEMBER_ACCESS_CLOSE", accessId: a.accessId, expectedUid: a.uid}),
+      "CI-ADVANCE-MANUAL-" + a.accessId,
+      JSON.stringify({readBackConfirmed: true, deviceUid: a.uid, afterGroup: 2}), closedAt,
+    ]);
+    await tickWithSnapshot(a, opening);
+    expect((await grantState(a)).access_state).toBe("expired");
+    expect((await grantCommands(a)).map(c => c.command_type)).toEqual(["SUSPEND_USER"]);
+  });
+
+  test("missing the booked day never reopens the pending grant on the following morning", async () => {
+    const a = await advanceGrant();
+    await waitUntilOpening(a);
+    await tickWithSnapshot(a, new Date("2026-11-20T23:00:00Z")); // Nov21 06:00 WIB.
+    expect(await grantCommands(a)).toHaveLength(0);
+    expect(await grantState(a)).toMatchObject({access_state: "review_required", activated_at: null});
+  });
 });
