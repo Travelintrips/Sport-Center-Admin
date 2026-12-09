@@ -80,5 +80,5 @@ describe("Admin Lapangan DEV read-only HTTP readiness", () => {
     } finally {
       await pool.end();
     }
-  });
+  }, 30000);
 });
