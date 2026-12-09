@@ -1,0 +1,76 @@
+.admin-booking-page .booking-module {
+  overflow-wrap: anywhere;
+}
+
+.admin-booking-page :where(input, textarea, button[role="combobox"]) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Scope touch sizing to this page; shared controls and other admin pages keep
+   their existing styles. No fixed footer can cover fields or the keyboard. */
+@media (max-width: 639px) {
+  /* Radix renders dropdowns in a portal, outside the page container. */
+  .admin-booking-select {
+    width: var(--radix-select-trigger-width);
+    max-width: calc(100vw - 24px);
+  }
+
+  .admin-booking-select [data-radix-select-viewport] {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .admin-booking-select [role="option"] {
+    min-height: 44px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .admin-booking-select [role="option"] > span:last-child {
+    min-width: 0;
+  }
+
+  .admin-booking-page :where(button:not([role="checkbox"]):not([role="radio"]), input:not([type="checkbox"]):not([type="radio"]), select) {
+    min-height: 44px;
+  }
+
+  .admin-booking-page :where(button:not([role="checkbox"]):not([role="radio"])) {
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .admin-booking-page :where(input, textarea, button[role="combobox"]),
+  .admin-booking-picker input {
+    font-size: 16px;
+  }
+
+  .admin-booking-page button[role="combobox"] {
+    text-align: left;
+  }
+
+  .admin-booking-page button[role="combobox"] > span {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    -webkit-line-clamp: unset;
+  }
+
+  .admin-booking-picker [cmdk-item] {
+    min-height: 44px;
+  }
+
+  .admin-booking-page input[type="file"] {
+    font-size: 14px;
+  }
+
+  .admin-booking-page .booking-summary .flex.justify-between {
+    flex-wrap: wrap;
+  }
+
+  .admin-booking-page .booking-summary .flex.justify-between > strong {
+    margin-left: auto;
+    text-align: right;
+  }
+}
