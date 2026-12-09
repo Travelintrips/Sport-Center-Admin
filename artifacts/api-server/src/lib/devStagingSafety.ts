@@ -86,6 +86,9 @@ export function isAllowedDevStagingRequest(method: string, rawUrl: string): bool
       // These authenticated handlers only SELECT the designated DEV database.
       "/api/admin/gym-x904/lan-status", "/api/admin/gym-x904/lan-users",
       "/api/admin/gym-x904/lan-logs",
+      "/api/admin/gym-x904/member-mapping", "/api/admin/gym-x904/cross-system-reconciliation",
+      "/api/admin/gym-x904/user-command/capabilities", "/api/admin/gym-x904/live-access-status",
+      "/api/admin/gym-x904/observed-pins",
       "/api/admin/bookings/wa-unnotified", "/api/admin/sync-bizportal-payments/pending",
       "/api/admin/wa-bookings", "/api/settings", "/api/admin/paylabs/settings",
     ]);
