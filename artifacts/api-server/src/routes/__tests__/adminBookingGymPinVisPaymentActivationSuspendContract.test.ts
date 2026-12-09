@@ -55,7 +55,7 @@ describe("Admin Lapangan direct Gym booking: payment -> PIN/VIS -> X904 -> suspe
     expect(worker).toContain("a.payment_id IS NOT NULL");
     expect(worker).toContain("a.payment_status === \"confirmed\"");
     expect(worker).toContain('a.booking_source === "admin"');
-    expect(worker).toContain('const bookingEligible = ["confirmed","completed"].includes(String(a.booking_status))');
+    expect(worker).toMatch(/const bookingEligible = \["confirmed",\s*"completed"\]\.includes\(String\(a\.booking_status\)\)/);
     expect(worker).toContain('const adminPaymentEligible = a.booking_source !== "admin" ||');
     expect(worker).toContain('const commandType = shouldBeActive ? "ACTIVATE_USER" : "SUSPEND_USER"');
     expect(worker).toContain("readBackConfirmed");
