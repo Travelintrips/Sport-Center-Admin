@@ -403,6 +403,18 @@ export async function verifyBookingRefund(requestId: number, input: unknown, con
       WHERE a.booking_id=ANY($1::int[]) AND c.device_serial=a.device_serial AND c.user_pin=a.user_pin
         AND c.payload->>'accessId'=a.access_id::text AND c.payload->>'expectedUid'=a.device_uid::text
         AND c.payload->>'source'='AUTO_NONMEMBER_GYM_12H' AND c.command_type='ACTIVATE_USER' AND c.state='queued'`, [scope.bookingIds, id]);
+    // A missing UPDATE policy can silently leave a queued activation in place.
+    // Read without a row lock: FOR UPDATE would apply that same UPDATE policy.
+    const queuedActivation = await client.query(`SELECT c.command_id
+      FROM sport_center.x904_user_commands c
+      JOIN sport_center.x904_nonmember_daily_access a
+        ON c.device_serial=a.device_serial AND c.user_pin=a.user_pin
+      WHERE a.booking_id=ANY($1::int[])
+        AND c.payload->>'accessId'=a.access_id::text AND c.payload->>'expectedUid'=a.device_uid::text
+        AND c.payload->>'source'='AUTO_NONMEMBER_GYM_12H' AND c.command_type='ACTIVATE_USER' AND c.state='queued'
+      LIMIT 1`, [scope.bookingIds]);
+    if (queuedActivation.rows.length) return fail(409, "REFUND_ACCESS_QUEUE_NOT_CANCELLED",
+      "Antrian aktivasi akses belum berhasil dibatalkan. Refund belum dapat diselesaikan; periksa akses perangkat sebelum mencoba kembali.");
     for (const booking of scope.rows) {
       const note = `[REFUND ${receipt.refundNumber}] ${request.reason}`;
       await client.query(`UPDATE sport_center.sport_bookings SET status='refunded',updated_at=now(),

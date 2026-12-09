@@ -2515,7 +2515,20 @@ suite(
         let savedMatrixDay = "";
         let financialDay = "";
         let savedMatrixStart: Date;
+        const commandCancellationMigration = "migrations/20261209_verified_booking_refunds_command_cancellation.sql";
         beforeAll(async () => {
+          // Match production SELECT visibility and its lack of a general UPDATE
+          // policy. INSERT keeps this suite's historical snapshot-clock boundary;
+          // the refund cancellation policy and restricted app role are real.
+          await pool.query(`ALTER TABLE sport_center.x904_user_commands ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY x904_ci_command_read ON sport_center.x904_user_commands FOR SELECT TO sport_center_app
+              USING(device_serial='TDBD234200545');
+            CREATE POLICY x904_ci_command_insert ON sport_center.x904_user_commands FOR INSERT TO sport_center_app
+              WITH CHECK(device_serial='TDBD234200545' AND state='queued' AND attempts=0
+                AND lease_token IS NULL AND leased_until IS NULL AND requested_by=301
+                AND command_type IN ('ACTIVATE_USER','SUSPEND_USER')
+                AND payload->>'source'='AUTO_NONMEMBER_GYM_12H');`);
+          await pool.query(readFileSync(commandCancellationMigration, "utf8"));
           // Model another application writer with existing source/mirror access,
           // but no access to private refund requests or recipient account data.
           await pool.query("CREATE ROLE isolated_refund_legacy_writer NOLOGIN NOSUPERUSER NOBYPASSRLS");
@@ -3055,16 +3068,131 @@ suite(
           expect((await payment(id)).status).toBe("confirmed");
         });
 
-        test("refund cancels queued activation but never invents a physical suspension or VIS return", async () => {
-          const { id, refund, evidence } = await prepared(0, variants[3]);
+        test("command RLS exposes no general update authority and needs a posted refund receipt", async () => {
+          const policies = await pool.query(`SELECT policyname,cmd,qual,with_check FROM pg_policies
+            WHERE schemaname='sport_center' AND tablename='x904_user_commands'
+              AND 'sport_center_app'=ANY(roles) AND cmd IN ('ALL','UPDATE')`);
+          expect(policies.rows).toEqual([expect.objectContaining({
+            policyname: "booking_refund_cancel_queued_activation", cmd: "UPDATE",
+          })]);
+          expect(policies.rows[0].qual).not.toBe("true");
+          expect(policies.rows[0].with_check).not.toBe("true");
+          const role = (await appPool.query("SELECT current_user,rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user")).rows[0];
+          expect(role).toEqual({ current_user: "sport_center_app", rolsuper: false, rolbypassrls: false });
+          const { refund } = await prepared();
           await tick(new Date(matrixStart.getTime() + 2000));
-          expect(await commands()).toEqual([expect.objectContaining({ command_type: "ACTIVATE_USER", state: "queued" })]);
-          const result = await verifyRefund(refund.id, evidence);
-          expect(result.status).toBe(200); expect(result.body.request.access.state).toBe("not_activated");
-          expect(await commands()).toEqual([expect.objectContaining({ command_type: "ACTIVATE_USER", state: "cancelled", result: expect.objectContaining({ readBackConfirmed: false }) })]);
-          const reservation = (await pool.query("SELECT returned_at FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1", [id])).rows[0];
-          expect(reservation.returned_at).toBeNull();
-          expect((await payment(id)).status).toBe("confirmed");
+          const activate = (await commands())[0];
+          const before = await financeState();
+          const denied = await appPool.query(`UPDATE sport_center.x904_user_commands
+            SET state='cancelled',completed_at=now(),
+              result=jsonb_build_object('readBackConfirmed',false,'errorCode','BOOKING_REFUNDED','refundRequestId',$2::int)
+            WHERE command_id=$1`, [activate.command_id, refund.id]);
+          expect(denied.rowCount).toBe(0);
+          expect(await financeState()).toEqual(before);
+        });
+
+        test("missing command UPDATE policy fails closed and rolls back all refund effects", async () => {
+          const { refund, evidence } = await prepared();
+          await tick(new Date(matrixStart.getTime() + 2000));
+          const activate = (await commands())[0];
+          expect(activate).toMatchObject({ command_type: "ACTIVATE_USER", state: "queued" });
+          const before = await financeState();
+          await pool.query("DROP POLICY booking_refund_cancel_queued_activation ON sport_center.x904_user_commands");
+          try {
+            // SELECT must keep seeing this row even when UPDATE silently sees none.
+            expect((await appPool.query("SELECT command_id,state FROM sport_center.x904_user_commands WHERE command_id=$1", [activate.command_id])).rows)
+              .toEqual([{ command_id: activate.command_id, state: "queued" }]);
+            const response = await verifyRefund(refund.id, evidence);
+            expect(response.status).toBe(409);
+            expect(response.body.code).toBe("REFUND_ACCESS_QUEUE_NOT_CANCELLED");
+            expect(await financeState()).toEqual(before);
+          } finally {
+            await pool.query(readFileSync(commandCancellationMigration, "utf8"));
+          }
+        });
+
+        test.each([
+          ["result", `NEW.result=NEW.result || '{"unverifiedExtra":true}'::jsonb;`],
+          ["timestamp", "NEW.completed_at=NEW.completed_at-interval '1 second';"],
+          ["identity payload", `NEW.payload=jsonb_set(NEW.payload,'{expectedUid}','999'::jsonb);`],
+          ["attempt counter", "NEW.attempts=OLD.attempts+1;"],
+        ])("command cancellation rejects altered %s inside the real refund transaction", async (_field, mutate) => {
+          const { refund, evidence } = await prepared();
+          await tick(new Date(matrixStart.getTime() + 2000));
+          const before = await financeState();
+          // Inject only an unintended NEW-row change at the command boundary.
+          // The normal HTTP transaction creates its genuine receipt authority.
+          await pool.query(`CREATE FUNCTION sport_center.test_refund_command_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+              IF NEW.result->>'errorCode'='BOOKING_REFUNDED' THEN ${mutate} END IF;
+              RETURN NEW;
+            END $$;
+            CREATE TRIGGER aaa_test_refund_command_fault BEFORE UPDATE ON sport_center.x904_user_commands
+              FOR EACH ROW EXECUTE FUNCTION sport_center.test_refund_command_fault();`);
+          try {
+            const response = await verifyRefund(refund.id, evidence);
+            expect(response.status).toBe(503);
+            expect(response.body.code).toBe("REFUND_UNAVAILABLE");
+            expect(await financeState()).toEqual(before);
+          } finally {
+            await pool.query(`DROP TRIGGER aaa_test_refund_command_fault ON sport_center.x904_user_commands;
+              DROP FUNCTION sport_center.test_refund_command_fault();`);
+          }
+        });
+
+        test.each([
+          ["source", "MANUAL_OPERATOR"],
+          ["accessId", "another-access"],
+          ["expectedUid", "999"],
+        ])("refund preserves an unrelated queued command with different %s", async (key, value) => {
+          const { refund, evidence } = await prepared();
+          await tick(new Date(matrixStart.getTime() + 2000));
+          const activate = (await commands())[0];
+          await pool.query("UPDATE sport_center.x904_user_commands SET payload=jsonb_set(payload,ARRAY[$2::text],to_jsonb($3::text)) WHERE command_id=$1",
+            [activate.command_id, key, value]);
+          const unrelated = await commands();
+          const response = await verifyRefund(refund.id, evidence);
+          expect(response.status).toBe(200);
+          expect(await commands()).toEqual(unrelated);
+        });
+
+        test.each(["DEV column grants", "PROD table grants"])("refund cancels queued activation under %s without inventing a physical transition", async grantProfile => {
+          if (grantProfile === "DEV column grants") {
+            // Table-level REVOKE also removes grants on its columns. Recreate
+            // DEV's actual profile: only the migration's three UPDATE columns.
+            await pool.query("REVOKE UPDATE ON sport_center.x904_user_commands FROM sport_center_app");
+            await pool.query("GRANT UPDATE(state,completed_at,result) ON sport_center.x904_user_commands TO sport_center_app");
+          }
+          try {
+            const privileges = (await appPool.query(`SELECT
+              has_table_privilege(current_user,'sport_center.x904_user_commands','UPDATE') AS table_update,
+              has_column_privilege(current_user,'sport_center.x904_user_commands','state','UPDATE') AS state_update,
+              has_column_privilege(current_user,'sport_center.x904_user_commands','payload','UPDATE') AS payload_update`)).rows[0];
+            expect(privileges).toEqual({
+              table_update: grantProfile === "PROD table grants", state_update: true,
+              payload_update: grantProfile === "PROD table grants",
+            });
+            const { id, refund, evidence } = await prepared(0, variants[3]);
+            await tick(new Date(matrixStart.getTime() + 2000));
+            const activate = (await commands())[0];
+            expect(activate).toMatchObject({ command_type: "ACTIVATE_USER", state: "queued" });
+            const result = await verifyRefund(refund.id, evidence);
+            expect(result.status).toBe(200); expect(result.body.request.access.state).toBe("not_activated");
+            expect(await commands()).toEqual([{
+              ...activate, state: "cancelled", completed_at: expect.any(Date),
+              result: { readBackConfirmed: false, errorCode: "BOOKING_REFUNDED", refundRequestId: refund.id },
+            }]);
+            const reservation = (await pool.query("SELECT returned_at FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1", [id])).rows[0];
+            expect(reservation.returned_at).toBeNull();
+            expect((await payment(id)).status).toBe("confirmed");
+            const completed = await financeState();
+            expect((await appPool.query("UPDATE sport_center.x904_user_commands SET state='queued' WHERE command_id=$1", [activate.command_id])).rowCount).toBe(0);
+            const replay = await verifyRefund(refund.id, evidence);
+            expect(replay.status).toBe(200); expect(replay.body.alreadyCompleted).toBe(true);
+            expect(await financeState()).toEqual(completed);
+          } finally {
+            await pool.query("GRANT UPDATE ON sport_center.x904_user_commands TO sport_center_app");
+          }
         });
       });
     });
