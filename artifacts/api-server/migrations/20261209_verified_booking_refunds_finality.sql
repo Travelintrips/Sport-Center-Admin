@@ -1,5 +1,9 @@
 -- Apply after 20261209_verified_booking_refunds.sql. These guards preserve the
 -- verified refund across legacy confirmation, reconciliation and retry paths.
+-- Read-only guard lookups run as the trusted migration owner: legacy writers
+-- must neither fail on unrelated rows nor evade finality through refund RLS.
+-- Keep every lookup schema-qualified, the fixed search_path, and PUBLIC EXECUTE
+-- revoked. No writer receives access to refund recipient data through these guards.
 BEGIN;
 
 CREATE OR REPLACE FUNCTION sport_center.guard_refunded_booking_status()
@@ -17,7 +21,7 @@ ON sport_center.sport_bookings FOR EACH ROW
 EXECUTE FUNCTION sport_center.guard_refunded_booking_status();
 
 CREATE OR REPLACE FUNCTION sport_center.guard_refunded_payment_source()
-RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, sport_center AS $$
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sport_center AS $$
 DECLARE v_refunded boolean; v_booking_status text;
 BEGIN
   IF TG_OP IN ('UPDATE','DELETE') THEN
@@ -65,7 +69,7 @@ ON sport_center.sport_payments FOR EACH ROW
 EXECUTE FUNCTION sport_center.guard_refunded_payment_source();
 
 CREATE OR REPLACE FUNCTION sport_center.guard_refund_bank_evidence()
-RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, sport_center AS $$
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sport_center AS $$
 BEGIN
   IF EXISTS(SELECT 1 FROM sport_center.booking_refund_requests
             WHERE bank_mutation_id=OLD.id AND status='completed') THEN
@@ -87,7 +91,7 @@ EXECUTE FUNCTION sport_center.guard_refund_bank_evidence();
 
 -- A delayed legacy mirror sync must not reopen an already refunded booking.
 CREATE OR REPLACE FUNCTION sport_center.guard_refunded_booking_mirror()
-RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, sport_center, public AS $$
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sport_center, public AS $$
 BEGIN
   IF EXISTS(SELECT 1 FROM sport_center.booking_refund_scope s
             JOIN sport_center.booking_refund_requests r ON r.id=s.request_id
@@ -110,7 +114,7 @@ ON public.sport_bookings FOR EACH ROW
 EXECUTE FUNCTION sport_center.guard_refunded_booking_mirror();
 
 CREATE OR REPLACE FUNCTION sport_center.guard_refunded_payment_mirror()
-RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, sport_center, public AS $$
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sport_center, public AS $$
 BEGIN
   IF EXISTS(SELECT 1 FROM sport_center.booking_refund_payments p
             JOIN sport_center.booking_refund_requests r ON r.id=p.request_id
@@ -137,7 +141,7 @@ EXECUTE FUNCTION sport_center.guard_refunded_payment_mirror();
 -- Legacy group editing/merge routes must preserve the canonical scope that was
 -- refunded. Notes may still be maintained without changing its financial facts.
 CREATE OR REPLACE FUNCTION sport_center.guard_completed_refund_group_header()
-RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, sport_center AS $$
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sport_center AS $$
 BEGIN
   IF EXISTS(SELECT 1 FROM sport_center.booking_refund_requests
             WHERE group_ref=OLD.group_ref AND status='completed') THEN
@@ -159,7 +163,7 @@ ON sport_center.booking_groups FOR EACH ROW
 EXECUTE FUNCTION sport_center.guard_completed_refund_group_header();
 
 CREATE OR REPLACE FUNCTION sport_center.guard_completed_refund_group_membership()
-RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, sport_center AS $$
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, sport_center AS $$
 BEGIN
   IF TG_OP='UPDATE' THEN
     IF NEW.group_ref IS NOT DISTINCT FROM OLD.group_ref THEN RETURN NEW; END IF;

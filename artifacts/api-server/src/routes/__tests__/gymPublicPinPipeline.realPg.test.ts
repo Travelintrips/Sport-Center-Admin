@@ -2515,6 +2515,30 @@ suite(
         let savedMatrixDay = "";
         let financialDay = "";
         let savedMatrixStart: Date;
+        beforeAll(async () => {
+          // Model another application writer with existing source/mirror access,
+          // but no access to private refund requests or recipient account data.
+          await pool.query("CREATE ROLE isolated_refund_legacy_writer NOLOGIN NOSUPERUSER NOBYPASSRLS");
+          await pool.query("GRANT USAGE ON SCHEMA sport_center,public TO isolated_refund_legacy_writer");
+          for (const table of ["sport_center.sport_bookings", "sport_center.sport_payments", "sport_center.bank_mutations",
+            "sport_center.booking_groups", "public.sport_bookings", "public.sport_payments"]) {
+            await pool.query(`GRANT SELECT,INSERT,UPDATE,DELETE ON ${table} TO isolated_refund_legacy_writer`);
+            await pool.query(`CREATE POLICY isolated_refund_legacy_writer ON ${table} FOR ALL TO isolated_refund_legacy_writer USING(true) WITH CHECK(true)`);
+          }
+          await pool.query("GRANT USAGE,SELECT ON SEQUENCE sport_center.sport_bookings_id_seq,sport_center.sport_payments_id_seq TO isolated_refund_legacy_writer");
+        });
+        async function legacyWrite(statement: string, args: unknown[] = [], hiddenByRls = false) {
+          const client = await pool.connect();
+          try {
+            await client.query("BEGIN");
+            if (hiddenByRls) await client.query("GRANT SELECT ON sport_center.booking_refund_requests,sport_center.booking_refund_scope,sport_center.booking_refund_payments TO isolated_refund_legacy_writer");
+            await client.query("SET LOCAL ROLE isolated_refund_legacy_writer");
+            return await client.query(statement, args);
+          } finally {
+            await client.query("ROLLBACK");
+            client.release();
+          }
+        }
         beforeEach(async () => {
           savedMatrixDay = matrixDay; savedMatrixStart = matrixStart;
           const now = (await pool.query("SELECT (now() AT TIME ZONE 'Asia/Jakarta')::date::text AS day,((now() AT TIME ZONE 'Asia/Jakarta')::date-1)::text AS booking_day")).rows[0];
@@ -2692,6 +2716,27 @@ suite(
           }
         });
 
+        test.each(["need_review", "auto_matched"])("import matcher state %s remains selectable and completes exactly one refund", async status => {
+          const { id, p, refund, evidence } = await prepared();
+          await pool.query("UPDATE sport_center.bank_mutations SET status=$2,transaction_type='REFUND' WHERE id=$1", [evidence.id, status]);
+          const candidates = await request.get(`/api/booking-refunds/${refund.id}/bank-candidates`).set("Authorization", "Bearer " + adminToken);
+          expect(candidates.status).toBe(200);
+          expect(candidates.body.candidates).toContainEqual(expect.objectContaining({ id: evidence.id, status, approvedAt: null }));
+          const result = await verifyRefund(refund.id, evidence);
+          expect({ status: result.status, code: result.body.code, error: result.body.error }).toEqual({ status: 200, code: undefined, error: undefined });
+          expect(result.body.request).toMatchObject({ status: "completed", bankMutationId: evidence.id });
+          expect((await matrixBooking(id)).status).toBe("refunded");
+          expect((await pool.query("SELECT status FROM sport_center.sport_payments WHERE id=$1", [p.id])).rows[0].status).toBe("confirmed");
+          expect((await pool.query("SELECT status,accounting_posted FROM sport_center.bank_mutations WHERE id=$1", [evidence.id])).rows[0])
+            .toEqual({ status: "approved", accounting_posted: true });
+          expect((await pool.query("SELECT count(*)::int AS n FROM public.sport_refunds WHERE bank_mutation_id=$1", [evidence.id])).rows[0].n).toBe(1);
+          expect((await pool.query("SELECT count(*)::int AS n FROM sport_center.bank_journal_entries WHERE mutation_id=$1", [evidence.id])).rows[0].n).toBe(1);
+          expect(Number((await pool.query("SELECT current_balance FROM sport_center.bank_account_balances WHERE bank_account_id='TEST-ACCOUNT' AND company_id=5")).rows[0].current_balance)).toBe(-30000);
+          const completed = await financeState();
+          expect((await verifyRefund(refund.id, evidence)).status).toBe(200);
+          expect(await financeState()).toEqual(completed);
+        });
+
         test.each([
           ["wrong amount", { amount: "29999.00", debit_amount: "29999.00" }],
           ["incoming money", { direction: "IN", debit_amount: "0.00", credit_amount: "30000.00" }],
@@ -2699,6 +2744,7 @@ suite(
           ["other bank", { bank_account_id: "WRONG-ACCOUNT" }],
           ["synthetic evidence", { source_classification: "synthetic", uat_marker: "fixture" }],
           ["already rejected", { status: "rejected" }],
+          ["possible duplicate", { status: "duplicate_need_review" }],
         ] as const)("%s is rejected with no financial, booking, audit or bank approval change", async (_name, override) => {
           const id = await matrixCheckout(variants[0]); await original(id); const refund = await makeRefund(id);
           const evidence = await bankOut("30000.00", override); const before = await financeState();
@@ -2736,8 +2782,21 @@ suite(
           expect((await verifyRefund(refund.id, evidence)).status).toBe(409); expect(await financeState()).toEqual(before);
         });
 
-        test("missing original canonical journals cannot silently return money", async () => {
-          const id = await matrixCheckout(variants[0]); const refund = await makeRefund(id); const evidence = await bankOut();
+        test.each(["need_review", "auto_matched"])("matcher state %s cannot reuse an OUT already approved for another transaction", async status => {
+          const { refund, evidence } = await prepared();
+          await pool.query("UPDATE sport_center.bank_mutations SET status=$2 WHERE id=$1", [evidence.id, status]);
+          await pool.query("INSERT INTO sport_center.bank_reconciliation_matches(mutation_id,candidate_type,candidate_id,status) VALUES($1,'expense',777777,'approved')", [evidence.id]);
+          const before = await financeState();
+          const candidates = await request.get(`/api/booking-refunds/${refund.id}/bank-candidates`).set("Authorization", "Bearer " + adminToken);
+          expect(candidates.status).toBe(200);
+          expect(candidates.body.candidates).not.toContainEqual(expect.objectContaining({ id: evidence.id }));
+          const result = await verifyRefund(refund.id, evidence);
+          expect(result.status).toBe(409); expect(result.body.code).toBe("REFUND_BANK_MATCH_CONFLICT");
+          expect(await financeState()).toEqual(before);
+        });
+
+        test.each(["unmatched", "need_review", "auto_matched"])("missing original journals roll back %s evidence approval", async status => {
+          const id = await matrixCheckout(variants[0]); const refund = await makeRefund(id); const evidence = await bankOut("30000.00", { status });
           const before = await financeState();
           expect((await verifyRefund(refund.id, evidence)).status).toBe(409); expect(await financeState()).toEqual(before);
         });
@@ -2886,6 +2945,58 @@ suite(
             ["UPDATE public.sport_refunds SET refund_amount=1 WHERE sc_refund_request_id=$1", [refund.id]],
           ] as const) await expect(appPool.query(sql, [...args])).rejects.toThrow();
           await expect(pool.query("DELETE FROM sport_center.sport_payments WHERE id=$1", [p.id])).rejects.toHaveProperty("code", "23514");
+          expect(await financeState()).toEqual(before);
+        });
+
+        test.each([false, true])("legacy writer preserves refund finality without refund visibility (SELECT granted: %s)", async hiddenByRls => {
+          const { id, p, refund, evidence } = await prepared();
+          const ordinary = [
+            ["UPDATE sport_center.sport_payments SET amount=amount WHERE id=$1 RETURNING id", [p.id]],
+            ["UPDATE public.sport_bookings SET status=status WHERE sc_booking_id=$1 RETURNING id", [id]],
+            ["UPDATE public.sport_payments SET amount=amount WHERE source_payment_id=$1 RETURNING id", [p.id]],
+            ["UPDATE sport_center.bank_mutations SET description=description WHERE id=$1 RETURNING id", [evidence.id]],
+          ] as const;
+          for (const [statement, args] of ordinary) expect((await legacyWrite(statement, [...args], hiddenByRls)).rowCount).toBe(1);
+          expect((await verifyRefund(refund.id, evidence)).status).toBe(200);
+          const before = await financeState();
+          for (const [statement, args] of [
+            ["UPDATE sport_center.sport_payments SET amount=1 WHERE id=$1", [p.id]],
+            ["DELETE FROM sport_center.sport_payments WHERE id=$1", [p.id]],
+            ["UPDATE public.sport_bookings SET status='confirmed' WHERE sc_booking_id=$1", [id]],
+            ["UPDATE public.sport_payments SET amount=1 WHERE source_payment_id=$1", [p.id]],
+            ["UPDATE sport_center.bank_mutations SET amount=1 WHERE id=$1", [evidence.id]],
+          ] as const) await expect(legacyWrite(statement, [...args], hiddenByRls)).rejects.toHaveProperty("code", "23514");
+          // These are guard-only privileges; recipient data stays inaccessible.
+          if (hiddenByRls) expect((await legacyWrite("SELECT id FROM sport_center.booking_refund_requests", [], true)).rows).toEqual([]);
+          else await expect(legacyWrite("SELECT id FROM sport_center.booking_refund_requests")).rejects.toHaveProperty("code", "42501");
+          expect(await financeState()).toEqual(before);
+        });
+
+        test("legacy writer cannot reopen a refunded group or attach another booking", async () => {
+          const id = await matrixCheckout(variants[0]); const groupRef = "LEGACY-REFUND-GROUP-" + id;
+          await pool.query("INSERT INTO sport_center.booking_groups(group_ref,customer_phone,customer_name,total_payment,down_payment,is_dp_paid,status) VALUES($1,'628111222333','TEST REFUND CUSTOMER',30000,0,true,'paid')", [groupRef]);
+          await pool.query("UPDATE sport_center.sport_bookings SET group_ref=$2 WHERE id=$1", [id, groupRef]);
+          await original(id); const refund = await makeRefund(id), evidence = await bankOut();
+          expect((await legacyWrite("UPDATE sport_center.booking_groups SET notes='FOLLOW UP' WHERE group_ref=$1", [groupRef])).rowCount).toBe(1);
+          expect((await verifyRefund(refund.id, evidence)).status).toBe(200);
+          expect((await legacyWrite("UPDATE sport_center.booking_groups SET notes='FOLLOW UP' WHERE group_ref=$1", [groupRef])).rowCount).toBe(1);
+          const outside = await matrixCreateUnpaidBooking(variants[1]);
+          const before = await financeState();
+          for (const [statement, args] of [
+            ["UPDATE sport_center.booking_groups SET total_payment=1 WHERE group_ref=$1", [groupRef]],
+            ["DELETE FROM sport_center.booking_groups WHERE group_ref=$1", [groupRef]],
+            ["UPDATE sport_center.sport_bookings SET group_ref=NULL WHERE id=$1", [id]],
+            ["UPDATE sport_center.sport_bookings SET group_ref=$2 WHERE id=$1", [outside, groupRef]],
+          ] as const) await expect(legacyWrite(statement, [...args])).rejects.toHaveProperty("code", "23514");
+          const cfg = getTableConfig(bookingsTable), source = await matrixBooking(outside);
+          const columns = cfg.columns.map(column => column.name).filter(name => name !== "id");
+          const clone = { ...source, group_ref: groupRef, order_number: source.order_number + "-LEGACY-INSERT" };
+          await expect(legacyWrite(`INSERT INTO sport_center.sport_bookings (${columns.map(ident).join(",")}) VALUES (${columns.map((_, i) => "$" + (i + 1)).join(",")})`, columns.map(name => clone[name]))).rejects.toHaveProperty("code", "23514");
+          const p = await payment(id), paymentCfg = getTableConfig(paymentsTable);
+          const receipt = (await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [p.id])).rows[0];
+          const paymentColumns = paymentCfg.columns.map(column => column.name).filter(name => name !== "id");
+          const newReceipt = { ...receipt, provider_id: "LEGACY-AFTER-REFUND", provider_order_id: "LEGACY-AFTER-REFUND" };
+          await expect(legacyWrite(`INSERT INTO sport_center.sport_payments (${paymentColumns.map(ident).join(",")}) VALUES (${paymentColumns.map((_, i) => "$" + (i + 1)).join(",")})`, paymentColumns.map(name => newReceipt[name]))).rejects.toHaveProperty("code", "23514");
           expect(await financeState()).toEqual(before);
         });
 

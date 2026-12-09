@@ -314,7 +314,7 @@ export async function getRefundBankCandidates(requestId: number, context: Refund
     const companies = (await client.query(`SELECT DISTINCT p.company_id FROM sport_center.booking_refund_payments rp
       JOIN sport_center.sport_payments p ON p.id=rp.payment_id WHERE rp.request_id=$1 AND p.company_id IS NOT NULL`, [requestId])).rows.map(row => Number(row.company_id));
     const rows = (await client.query(`SELECT m.* FROM sport_center.bank_mutations m
-      WHERE m.direction='OUT' AND m.amount=$1::numeric AND m.status::text IN ('unmatched','matched','approved')
+      WHERE m.direction='OUT' AND m.amount=$1::numeric AND m.status::text IN ('unmatched','matched','need_review','auto_matched','approved')
         AND (m.transaction_type IS NULL OR m.transaction_type='REFUND')
         AND m.matched_payment_id IS NULL AND (m.matched_order_id IS NULL OR m.matched_order_id=ANY($2::int[]))
         AND (m.company_id IS NULL OR m.company_id=ANY($3::int[]))
@@ -363,7 +363,7 @@ export async function verifyBookingRefund(requestId: number, input: unknown, con
           Number(payment.id) !== Number(savedPayments[index]?.payment_id) || sha(paymentSnapshot(payment)) !== savedPayments[index]?.payment_fingerprint || !savedPayments[index]?.reserved))
       return fail(409, "REFUND_SCOPE_CHANGED", "Pembayaran atau cakupan booking berubah sejak permintaan dibuat. Batalkan permintaan dan periksa ulang sebelum membuat yang baru.");
     const bankBefore = (await client.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1 FOR UPDATE", [bankMutationId])).rows[0];
-    if (!bankBefore || bankBefore.direction !== "OUT" || !["unmatched", "matched", "approved"].includes(bankBefore.status) ||
+    if (!bankBefore || bankBefore.direction !== "OUT" || !["unmatched", "matched", "need_review", "auto_matched", "approved"].includes(bankBefore.status) ||
         (bankBefore.transaction_type != null && bankBefore.transaction_type !== "REFUND") ||
         bankBefore.matched_payment_id != null || (bankBefore.matched_order_id != null && !scope.bookingIds.includes(Number(bankBefore.matched_order_id))) ||
         minor(bankBefore.amount) !== minor(request.amount))
@@ -378,7 +378,7 @@ export async function verifyBookingRefund(requestId: number, input: unknown, con
     // original journals, exact evidence and unique consumption. Any failure rolls this back.
     if (bankBefore.status !== "approved") await client.query(`UPDATE sport_center.bank_mutations
       SET status='approved',transaction_type='REFUND',approved_by=$2,approved_at=now(),updated_at=now()
-      WHERE id=$1 AND status::text IN ('unmatched','matched')`, [bankMutationId, actor.name]);
+      WHERE id=$1 AND status::text IN ('unmatched','matched','need_review','auto_matched')`, [bankMutationId, actor.name]);
     else if (bankBefore.transaction_type !== "REFUND") await client.query("UPDATE sport_center.bank_mutations SET transaction_type='REFUND',updated_at=now() WHERE id=$1", [bankMutationId]);
     // The statement date is the financial occurrence date. Verification time is
     // recorded separately; yesterday's genuine transfer may be verified today.

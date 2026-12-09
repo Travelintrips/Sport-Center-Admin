@@ -222,8 +222,8 @@ export function useVoidBookingRefund(requestId: number) {
 
 export async function uploadBookingRefundProof(file: File): Promise<string> {
   const form = new FormData();
-  form.append("proof", file);
-  const response = await fetch(`${API_BASE}/payments/proof-upload`, {
+  form.append("file", file);
+  const response = await fetch(`${API_BASE}/storage/upload-proof`, {
     method: "POST", headers: { Authorization: `Bearer ${getToken() ?? ""}` }, body: form,
   });
   const data = await response.json().catch(() => null);

@@ -169,7 +169,7 @@ test("paid VIS creates held grant atomically and retains independently witnessed
 test("cancelled active visitor access still suspends, but cancelled pending access never activates",()=>{
  const worker=grantWorker;
  assert.match(worker,/a\.activated_at == null\) return/);
- assert.match(worker,/const bookingEligible = \["confirmed","completed"\]\.includes\(String\(a\.booking_status\)\)/);
+ assert.match(worker,/const bookingEligible = \["confirmed",\s*"completed"\]\.includes\(String\(a\.booking_status\)\)/);
  assert.match(worker,/a\.payment_status === "confirmed"/);
  assert.match(worker,/a\.activated_at == null/);
  assert.match(worker,/a\.payment_status === "confirmed"/);
