@@ -830,7 +830,7 @@ export default function GymX904() {
       {tab === "users" && <section className="rounded-xl border bg-card p-5 space-y-4">
         <div><h2 className="font-semibold flex items-center gap-2"><Users size={18} />PIN yang tercatat pada log ADMS X904</h2>
         <p className="text-sm text-muted-foreground mt-1">Data nyata dari log yang sudah tersimpan di database, bukan daftar lengkap user terdaftar, bukan bukti identitas mesin. Nama, kartu, dan status enrollment memerlukan pembacaan master user dari perangkat.</p></div>
-        {observedError ? <p role="alert" className="text-sm">Data log X904 belum dapat dibaca dari database PROD.</p> :
+        {observedError ? <p role="alert" className="text-sm">Data log ADMS X904 belum tersedia atau belum dapat dibaca di lingkungan ini.</p> :
         observedLoading ? <p className="text-sm">Memuat data log X904...</p> :
         <div className="overflow-x-auto"><table className="min-w-[720px] w-full text-sm text-left">
           <thead className="border-b"><tr><th className="p-3">PIN / User ID pada log</th><th className="p-3">Jumlah event</th><th className="p-3">Waktu event terakhir</th><th className="p-3">Terakhir diterima server</th><th className="p-3">Status</th></tr></thead>
