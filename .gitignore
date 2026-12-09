@@ -53,3 +53,5 @@ Thumbs.db
 /artifacts/api-server/uploads/
 /attached_assets/proof-*
 /attached_assets/wa-proof-*
+
+/artifacts/api-server/dev-staging-dist/
