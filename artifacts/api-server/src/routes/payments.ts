@@ -1846,7 +1846,8 @@ async function updatePaymentStatus(req: Request, res: Response,
       ? { status: automatic.status, paymentMethod: undefined, paymentProvider: undefined, notes: undefined }
       : req.body;
     const requesterRole = String((req as any).user?.role ?? "");
-    if (status === "confirmed" && !["owner", "super_admin", "admin", "finance"].includes(requesterRole)) {
+    if ((status === "confirmed" || status === "rejected") &&
+        !["owner", "super_admin", "admin", "finance"].includes(requesterRole)) {
       res.status(403).json({ error: "Admin Lapangan/Staff hanya dapat mengirim bukti untuk verifikasi oleh Admin yang berwenang." });
       return;
     }
@@ -1872,6 +1873,22 @@ async function updatePaymentStatus(req: Request, res: Response,
     }
     const [before] = await db.select().from(paymentsTable).where(eq(paymentsTable.id, id)).limit(1);
     if (!before) { res.status(404).json({ error: "Not found" }); return; }
+    if (status === "rejected" && before.status === "rejected") {
+      // A retry must not repeat booking/grant transitions or overwrite the
+      // original rejection evidence, even when the client resends notes.
+      const [bookingForReplay] = await db.select().from(bookingsTable)
+        .where(eq(bookingsTable.id, before.bookingId)).limit(1);
+      res.json(await paymentWithGymAccess(bookingForReplay, before));
+      return;
+    }
+    if (status === "rejected" &&
+        !["pending", "waiting_confirmation"].includes(before.status)) {
+      res.status(409).json({
+        code: "PAYMENT_REJECTION_REQUIRES_PENDING",
+        error: "Pembayaran yang sudah diproses tidak dapat ditolak. Gunakan alur koreksi atau pengembalian dana yang terverifikasi.",
+      });
+      return;
+    }
     // A repeated confirmation callback must be a no-op. Besides avoiding
     // duplicate notifications, this prevents a second accounting post for the
     // same payment when an admin or provider retries the request.
@@ -2161,14 +2178,12 @@ async function updatePaymentStatus(req: Request, res: Response,
         const [claimed] = await tx
           .update(paymentsTable)
           .set(updateData)
-          .where(
-            status === "confirmed"
-              ? and(
-                  eq(paymentsTable.id, id),
-                  inArray(paymentsTable.status, ["pending", "waiting_confirmation"] as any[]),
-                )
-              : eq(paymentsTable.id, id),
-          )
+          .where(and(
+            eq(paymentsTable.id, id),
+            // Both decisions claim only an unresolved payment. PostgreSQL
+            // rechecks this predicate after a concurrent row lock is released.
+            inArray(paymentsTable.status, ["pending", "waiting_confirmation"] as any[]),
+          ))
           .returning();
 
         if (!claimed) return undefined;
@@ -2425,6 +2440,19 @@ async function updatePaymentStatus(req: Request, res: Response,
                 userInfo.userName || String((req as any).user?.email ?? "ADMIN"))
             : null;
           res.json(await paymentWithGymAccess(booking, current, visReservation));
+          return;
+        }
+        if (status === "rejected") {
+          if (current.status === "rejected") {
+            const [bookingForReplay] = await db.select().from(bookingsTable)
+              .where(eq(bookingsTable.id, current.bookingId)).limit(1);
+            res.json(await paymentWithGymAccess(bookingForReplay, current));
+            return;
+          }
+          res.status(409).json({
+            code: "PAYMENT_REJECTION_REQUIRES_PENDING",
+            error: "Pembayaran yang sudah diproses tidak dapat ditolak. Gunakan alur koreksi atau pengembalian dana yang terverifikasi.",
+          });
           return;
         }
         res.status(409).json({ error: "Pembayaran tidak lagi menunggu konfirmasi" });
