@@ -260,10 +260,13 @@ router.get("/admin/gym-x904/member-mapping", adminMiddleware, async (_req,res) =
   if (!["development","dev"].includes(process.env.APP_ENV ?? process.env.NODE_ENV ?? "")) return res.status(404).json({error:"Not found"});
   if (!process.env.GYM_X904_DEVICE_SERIAL) return res.status(503).json({error:"Device serial not configured"});
   try {
-    const result = await db.execute(sql`SELECT device_serial,user_pin,membership_id,status,review_reason,verified_at,updated_at
-      FROM sport_center.gym_x904_member_mapping
-      WHERE device_serial = ${process.env.GYM_X904_DEVICE_SERIAL}
-      ORDER BY user_pin LIMIT 500`);
+    const result = await db.execute(sql`SELECT mp.device_serial,mp.user_pin,mp.membership_id,mp.status,
+      mp.review_reason,mp.verified_at,mp.updated_at,
+      (m.id IS NOT NULL) AS membership_exists,m.status AS membership_status
+      FROM sport_center.gym_x904_member_mapping mp
+      LEFT JOIN sport_center.sport_memberships m ON m.id=mp.membership_id
+      WHERE mp.device_serial = ${process.env.GYM_X904_DEVICE_SERIAL}
+      ORDER BY mp.user_pin LIMIT 500`);
     return res.json({source:"database-mapping",readOnly:true,rows:result.rows});
   } catch {
     return res.status(503).json({error:"Mapping X904 unavailable"});
@@ -292,8 +295,12 @@ router.get("/admin/gym-x904/cross-system-reconciliation", adminMiddleware, async
           COALESCE(bookings.today_booking_count,0) AS today_booking_count,
           COALESCE(bookings.today_paid_booking_count,0) AS today_paid_booking_count,
           verified_map.status AS verified_mapping_status,
-          verified_map.membership_id AS mapped_membership_id
+          verified_map.membership_id AS mapped_membership_id,
+          (mapped_member.id IS NOT NULL) AS mapped_membership_exists,
+          mapped_member.status AS mapped_membership_status
         FROM sport_center.gym_x904_lan_users u
+        JOIN sport_center.gym_x904_lan_state roster ON roster.device_serial=u.device_serial
+          AND roster.last_snapshot_id=u.last_seen_snapshot
         CROSS JOIN local_day d
         LEFT JOIN LATERAL (
           SELECT count(*)::int AS match_count, min(m.id)::int AS membership_id,
@@ -320,11 +327,12 @@ router.get("/admin/gym-x904/cross-system-reconciliation", adminMiddleware, async
         ) bookings ON true
         LEFT JOIN sport_center.gym_x904_member_mapping verified_map
           ON verified_map.device_serial=u.device_serial AND verified_map.user_pin=u.user_pin
+        LEFT JOIN sport_center.sport_memberships mapped_member ON mapped_member.id=verified_map.membership_id
         WHERE u.device_serial=${serial}
       )
       SELECT user_pin, display_name,device_uid,device_role,match_count,membership_id,
         membership_status,start_date,end_date,has_confirmed_payment,booking_count,today_booking_count,today_paid_booking_count,
-        verified_mapping_status,mapped_membership_id,
+        verified_mapping_status,mapped_membership_id,mapped_membership_exists,mapped_membership_status,
         CASE
           WHEN device_role <> 0 THEN 'device_admin_not_member'
           WHEN match_count > 1 THEN 'ambiguous_identity_review'

@@ -22,11 +22,13 @@ let startupPromise: Promise<void> | null = null;
  * separate from the best-effort legacy startup migration queue: accepting a
  * confirmation with an older trigger is less safe than returning a retryable
  * service-unavailable response until the trigger has been verified.
+ * Pre-provisioned DEV runtimes can request verifyOnly to run the same complete
+ * verification as production without applying migrations or backfills.
  */
-export function startPaymentMirrorMigration(): Promise<void> {
+export function startPaymentMirrorMigration(options: { verifyOnly?: boolean } = {}): Promise<void> {
   if (startupPromise) return startupPromise;
 
-  startupPromise = (process.env.NODE_ENV === "production" || isIsolatedPaymentEventE2E()
+  startupPromise = (options.verifyOnly === true || process.env.NODE_ENV === "production" || isIsolatedPaymentEventE2E()
     ? db.transaction(async (tx) => {
         // Production schema provisioning remains external, but these two
         // replace-in-place functions can drift back to an older definition

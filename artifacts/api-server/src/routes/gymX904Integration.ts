@@ -768,27 +768,38 @@ router.get("/admin/gym-x904/user-command/capabilities",adminMiddleware,async(req
       nonmemberWorkerReadiness.readyForVis002Processing=false;
     }
   }
-  return res.json({allowed,nonmemberWorkerReadiness,newUserSuspendConfiguration,enabled:allowed && process.env.GYM_X904_USER_WRITE_ENABLED==="true",
+  return res.json({allowed,accessSnapshotReadable:["owner","admin","super_admin"].includes(role),nonmemberWorkerReadiness,newUserSuspendConfiguration,enabled:allowed && process.env.GYM_X904_USER_WRITE_ENABLED==="true",
     deviceSerial:"TDBD234200545",manualAccessEnabled:allowed && process.env.GYM_X904_MANUAL_ACCESS_ENABLED==="true" && process.env.GYM_X904_USER_WRITE_ENABLED==="true",manualAccessReason:process.env.GYM_X904_MANUAL_ACCESS_ENABLED==="true" ? null : "VMSC_GROUP_EXECUTOR_NOT_READY",manualAccessAllEnabled:allowed && process.env.GYM_X904_MANUAL_ACCESS_ALL_ENABLED==="true" && process.env.GYM_X904_MANUAL_ACCESS_ENABLED==="true" && process.env.GYM_X904_USER_WRITE_ENABLED==="true",durableBulkEnabled:allowed && process.env.GYM_X904_DURABLE_BULK_ENABLED==="true" && process.env.GYM_X904_USER_WRITE_ENABLED==="true" && process.env.GYM_X904_USER_DELETE_ENABLED==="true",operations:(allowed && process.env.GYM_X904_MANUAL_ACCESS_ENABLED==="true" && process.env.GYM_X904_USER_WRITE_ENABLED==="true" ? ["SUSPEND_USER","ACTIVATE_USER"] : []).concat(process.env.GYM_X904_NAME_EDIT_ALL_ENABLED==="true" ? (process.env.GYM_X904_USER_DELETE_ENABLED==="true" ? ["UPDATE_USER","DELETE_USER"] : ["UPDATE_USER"]) : process.env.GYM_X904_USER_WRITE_TEST_PIN ? ["UPDATE_USER","DELETE_USER"] : ["CREATE_USER","UPDATE_USER","DELETE_USER"]),testPin:process.env.GYM_X904_USER_WRITE_TEST_PIN||null});
 });
 
-// Read-only census from authenticated VMSC SDK; never infer state from old command ACK.
+// Persisted census can be read by administrators without granting device-control rights.
+// Owner-only command and ACK endpoints below retain their independent authorization.
 router.get("/admin/gym-x904/live-access-status",adminMiddleware,async(req,res)=>{
   res.setHeader("Cache-Control","no-store");
   const actor=(req as any).user;
-  if(!actor||!["owner","super_admin"].includes(actor.role))
-    return res.status(403).json({error:"OWNER_OR_SUPER_ADMIN_REQUIRED"});
+  if(!actor||!["owner","admin","super_admin"].includes(actor.role))
+    return res.status(403).json({error:"ADMIN_SNAPSHOT_READ_REQUIRED"});
   try{
     const snapshots=await db.execute(sql`SELECT snapshot_id,observed_at,user_count,users
       FROM sport_center.gym_x904_access_snapshots
       WHERE device_serial='TDBD234200545'
       ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1`);
-    const lan=await db.execute(sql`SELECT user_pin,device_uid,display_name,device_role
-      FROM sport_center.gym_x904_lan_users WHERE device_serial='TDBD234200545'`);
+    const lan=await db.execute(sql`SELECT u.user_pin,u.device_uid,u.display_name,u.device_role
+      FROM sport_center.gym_x904_lan_users u
+      JOIN sport_center.gym_x904_lan_state s ON s.device_serial=u.device_serial
+        AND s.last_snapshot_id=u.last_seen_snapshot
+      WHERE u.device_serial='TDBD234200545'`);
     if(!snapshots.rows.length)
       return res.json({source:"device_sdk_snapshot",available:false,machineCount:null,appCount:lan.rows.length,observedAt:null,users:[]});
     const snap=snapshots.rows[0];
     const raw=Array.isArray(snap.users)?snap.users:[];
+    const complete=Number.isSafeInteger(Number(snap.user_count)) && Number(snap.user_count)>0 &&
+      raw.length===Number(snap.user_count) && new Set(raw.map((x:any)=>x?.pin)).size===raw.length &&
+      raw.every((x:any)=>x && typeof x.pin==="string" && /^[A-Za-z0-9_-]{1,50}$/.test(x.pin) &&
+        typeof x.name==="string" && Number.isSafeInteger(x.role) && x.role>=0 &&
+        Number.isSafeInteger(x.group) && x.group>=0 && typeof x.enabled==="boolean");
+    if(!complete) return res.json({source:"device_sdk_snapshot",available:false,
+      reason:"INCOMPLETE_ACCESS_SNAPSHOT",machineCount:null,appCount:lan.rows.length,observedAt:snap.observed_at,users:[]});
     const appByPin=new Map(lan.rows.map(x=>[String(x.user_pin),x]));
     const machinePins=new Set(raw.map((x:any)=>String(x.pin)));
     const users=raw.map((x:any)=>{
