@@ -54,6 +54,9 @@ export function assertDevStagingEnvironment(env: NodeJS.ProcessEnv): {
       throw new Error("DEV_STAGING_WRONG_SUPABASE_PROJECT");
     }
   }
+  if (env.GYM_X904_DEVICE_SERIAL !== "TDBD234200545") {
+    throw new Error("DEV_STAGING_DEVICE_SERIAL_REQUIRED");
+  }
   for (const key of DEV_DISABLED_FLAGS) {
     if (env[key] !== "false") throw new Error("DEV_STAGING_DISABLED_FLAG_REQUIRED:" + key);
   }
@@ -70,7 +73,7 @@ export function assertDevStagingEnvironment(env: NodeJS.ProcessEnv): {
   return { port, revision };
 }
 
-/** Keep the staging entry point scoped to booking QA; application auth still applies. */
+/** Booking QA and persisted LAN reads only; existing application authorization still applies. */
 export function isAllowedDevStagingRequest(method: string, rawUrl: string): boolean {
   const path = rawUrl.split("?")[0];
   if (path.startsWith("/iclock") || /%|\\|\.\./.test(path)) return false;
@@ -80,6 +83,9 @@ export function isAllowedDevStagingRequest(method: string, rawUrl: string): bool
       "/api/readiness", "/api/auth/me", "/api/admin/dashboard",
       "/api/bookings", "/api/bookings/groups", "/api/facilities", "/api/customers",
       "/api/availability", "/api/admin/gym-x904/users", "/api/wa/x904-identity",
+      // These authenticated handlers only SELECT the designated DEV database.
+      "/api/admin/gym-x904/lan-status", "/api/admin/gym-x904/lan-users",
+      "/api/admin/gym-x904/lan-logs",
       "/api/admin/bookings/wa-unnotified", "/api/admin/sync-bizportal-payments/pending",
       "/api/admin/wa-bookings", "/api/settings", "/api/admin/paylabs/settings",
     ]);
