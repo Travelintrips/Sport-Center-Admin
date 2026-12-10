@@ -1,0 +1,47 @@
+import { test } from "node:test";
+import { strict as assert } from "node:assert";
+import { readFileSync } from "node:fs";
+import { LAN_REFRESH_INTERVAL_MS, shouldUploadAuthenticatedSnapshot as shouldUpload } from "./x904-vmsc-lan-freshness.mjs";
+
+const now = Date.parse("2026-12-10T10:00:00.000Z");
+const previous = (mins,users=110,logs=15768) => ({users,logs,last_ack_utc:new Date(now-mins*60000).toISOString()});
+test("refresh in one hour, below the 90-minute attested scan LAN TTL",()=>{
+  assert.equal(LAN_REFRESH_INTERVAL_MS,3600000);
+  assert.equal(shouldUpload(previous(59),110,15768,now),false);
+  assert.equal(shouldUpload(previous(60),110,15768,now),true);
+  assert.equal(shouldUpload(previous(90),110,15768,now),true);
+  assert.equal(shouldUpload(previous(1440),110,15768,now),true);
+});
+test("avoid duplicate full uploads every minute when data are unchanged",()=>{
+  for(let minute=0;minute<60;minute++) assert.equal(shouldUpload(previous(minute),110,15768,now),false);
+});
+test("new attendance or changed inventory forces immediate durable snapshot",()=>{
+  assert.equal(shouldUpload(previous(1),110,15769,now),true);
+  assert.equal(shouldUpload(previous(1),111,15768,now),true);
+});
+test("no persisted ACK, invalid ACK, or future clock must fail closed and upload",()=>{
+  for(const marker of [null,undefined,{}, {users:110,logs:15768,last_ack_utc:"bad"},previous(-1)]) {
+    assert.equal(shouldUpload(marker,110,15768,now),true);
+  }
+});
+test("invalid device data are not accepted",()=>{
+  for(const args of [[-1,15768],[110,-1],[110,NaN],[2.3,15768]]) {
+    assert.throws(()=>shouldUpload(previous(1),...args,now),/INVALID_DEVICE_COUNTS_OR_CLOCK/);
+  }
+});
+test("deployed VMSC source uses a durable ACK gate, never weak heartbeat-as-proof",()=>{
+  const script=readFileSync(new URL("./x904-vmsc-prod-sync.mjs",import.meta.url),"utf8");
+  assert.match(script,/shouldUploadAuthenticatedSnapshot/);
+  assert.match(script,/read_authenticated=true/);
+  assert.match(script,/durable_database_ack=/);
+  assert.match(script,/sendSnapshot/);
+  assert.doesNotMatch(script,/86400000|last_ack_utc\)\s*<\s*86400000/);
+  assert.doesNotMatch(script,/setUser|clearAttendance|restartDevice|CMD_DISABLEDEVICE/);
+});
+test("existing wrapper requires complete durable receipt before advancing ACK marker",()=>{
+  const script=readFileSync(new URL("./x904-almano-prod-autosync.ps1",import.meta.url),"utf8");
+  assert.match(script,/durable_database_ack=true/);
+  assert.match(script,/DURABLE_ACK_PASS/);
+  assert.match(script,/\$age\s+-lt\s+1\b/);
+  assert.doesNotMatch(script,/\$age\s+-lt\s+24\b/);
+});

@@ -217,6 +217,7 @@ jobs:
           node --test scripts/test-x904-almano-snapshot.mjs
           node --test scripts/test-x904-almano-prod-snapshot.mjs
           node --test scripts/test-x904-almano-prod-autosync.mjs
+          node --test scripts/test-x904-vmsc-lan-freshness.mjs
 
       - name: Parse staged X904 durable-delete worker (no execution)
         shell: pwsh
@@ -326,7 +327,7 @@ jobs:
 
   # Real PostgreSQL fixture, completely isolated from CST-DEV and PROD.
   vis-real-postgres:
-    name: VIS reservation — isolated PostgreSQL integration
+    name: VIS reservation â€” isolated PostgreSQL integration
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -395,7 +396,7 @@ jobs:
 
   # Runs the actual nonmember worker against disposable local PostgreSQL, never X904.
   vis-worker-real-postgres:
-    name: VIS handover — actual worker isolated PostgreSQL
+    name: VIS handover â€” actual worker isolated PostgreSQL
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -433,7 +434,7 @@ jobs:
         run: pnpm --filter @workspace/api-server test:x904-nonmember-real-pg
 
   gym-checkout-real-postgres:
-    name: Gym checkout — actual multipart HTTP and isolated PostgreSQL
+    name: Gym checkout â€” actual multipart HTTP and isolated PostgreSQL
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -476,7 +477,7 @@ jobs:
 
   # Actual Admin booking HTTP integration, private disposable PostgreSQL only.
   admin-multifacility-real-postgres:
-    name: Admin multi-facility — actual HTTP and isolated PostgreSQL
+    name: Admin multi-facility â€” actual HTTP and isolated PostgreSQL
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -518,7 +519,7 @@ jobs:
           src/routes/__tests__/adminMultiFacility.realPg.test.ts
 
   gym-pin-pipeline-real-postgres:
-    name: PIN pipeline — real routes, payment trigger, RLS and worker
+    name: PIN pipeline â€” real routes, payment trigger, RLS and worker
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -563,7 +564,7 @@ jobs:
         run: node --test scripts/repair-sc1851-paid-status.realPg.test.mjs
 
   qris-correction-886-real-postgres:
-    name: Issue 886 — Owner-approved DEV executor isolated PostgreSQL
+    name: Issue 886 â€” Owner-approved DEV executor isolated PostgreSQL
     runs-on: ubuntu-latest
     services:
       postgres:

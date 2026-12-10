@@ -68,7 +68,7 @@ try {
       if($saved -and $saved.target -eq 'PROD' -and $saved.users -eq $counts.users -and
          $saved.logs -eq $counts.logs) {
         $age=([DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse($saved.last_ack_utc)).TotalHours
-        $fresh=($age -ge 0 -and $age -lt 24)
+        $fresh=($age -ge 0 -and $age -lt 1)
       }
       if($fresh) {
         Write-StateLog ('UP_TO_DATE users='+$counts.users+' logs='+$counts.logs)
