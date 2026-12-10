@@ -171,6 +171,9 @@ jobs:
       - name: Verify Issue 886 Owner correction page requires explicit OTP and DEV execution
         run: node --test scripts/test-qris-correction-dev-page-886.mjs
 
+      - name: Verify Issue 886 PROD correction exact-source and OTP isolation default OFF
+        run: node --test scripts/test-prod-settlement-correction-886.mjs
+
       - name: Verify Issue 886 balanced compensation preview remains nonposting
         run: node --test scripts/qa/qris-posted-compensation-ledger-886.test.mjs
 
@@ -594,3 +597,8 @@ jobs:
         env:
           QRIS_CORRECTION_TEST_DATABASE_URL: postgresql://postgres:qris886_ci_only@127.0.0.1:5432/qris886_ci
         run: node --test scripts/test-posted-settlement-correction-executor-886-real-pg.mjs
+
+      - name: Issue 886 PROD exact-scoped executor on disposable PostgreSQL (never PROD)
+        env:
+          QRIS_CORRECTION_TEST_DATABASE_URL: postgresql://postgres:qris886_ci_only@127.0.0.1:5432/qris886_ci
+        run: node --test scripts/test-posted-settlement-correction-prod-886-real-pg.mjs
