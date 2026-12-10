@@ -111,6 +111,7 @@ const AdminVendors = lazy(() => import("@/pages/admin/Vendors"));
 const AdminPaylabsGateway = lazy(() => import("@/pages/admin/PaylabsGateway"));
 const AdminPaymentSettlementConfigs = lazy(() => import("@/pages/admin/PaymentSettlementConfigs"));
 const AdminPostedSettlementCorrectionDev = lazy(() => import("@/pages/admin/PostedSettlementCorrectionDev"));
+const AdminPostedSettlementCorrectionProd = lazy(() => import("@/pages/admin/PostedSettlementCorrectionProd"));
 const AdminCorporateSubscriptions = lazy(() => import("@/pages/admin/CorporateSubscriptions"));
 const AdminEvents = lazy(() => import("@/pages/admin/Events"));
 
@@ -196,6 +197,7 @@ function AdminRouter() {
     if (location === "/admin/paylabs") return <AdminPaylabsGateway />;
     if (location === "/admin/payment-settlement") return <AdminPaymentSettlementConfigs />;
     if (location === "/admin/settlement-correction-dev") return <AdminPostedSettlementCorrectionDev />;
+    if (location === "/admin/settlement-correction-prod") return <AdminPostedSettlementCorrectionProd />;
     if (location === "/admin/corporate-subscriptions") return <AdminCorporateSubscriptions />;
     if (location === "/admin/events") return <AdminEvents />;
     return <NotFound />;
@@ -255,6 +257,7 @@ function Router() {
       <Route path="/admin/paylabs" component={AdminRouter} />
       <Route path="/admin/payment-settlement" component={AdminRouter} />
       <Route path="/admin/settlement-correction-dev" component={AdminRouter} />
+      <Route path="/admin/settlement-correction-prod" component={AdminRouter} />
       <Route path="/admin/corporate-subscriptions" component={AdminRouter} />
       <Route path="/admin/events" component={AdminRouter} />
       <Route path="/admin" component={AdminRouter} />
