@@ -71,11 +71,11 @@ function scope(value: unknown): { sourceBatchId: number; sourcePaymentId: number
 async function ownerEmail(req: Request): Promise<string> {
   const userId = Number((req as any).user?.userId);
   if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error("POSTED_CORRECTION_OWNER_SESSION_REQUIRED");
-  const [user] = await db.select({ email: usersTable.email, role: usersTable.role })
+  const [user] = await db.select({ email: usersTable.email, role: usersTable.role, accountStatus: usersTable.accountStatus })
     .from(usersTable).where(eq(usersTable.id, userId)).limit(1);
   const role = String(user?.role ?? "").toLowerCase();
   const email = String(user?.email ?? "").trim().toLowerCase();
-  if (!["owner", "super_admin"].includes(role) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  if (!["owner", "super_admin"].includes(role) || String(user?.accountStatus ?? "").toLowerCase() !== "active" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new Error("POSTED_CORRECTION_OWNER_EMAIL_UNAVAILABLE");
   }
   return email;
@@ -105,7 +105,7 @@ function sendError(req: Request, res: any, err: unknown, action: string): void {
 
 const readGuard = (_req: Request, res: any, next: any) => {
   if (!approvalEnabled()) {
-    res.status(404).json({ code: "POSTED_CORRECTION_DEV_APPROVAL_DISABLED" });
+    res.status(404).json({ code: "POSTED_CORRECTION_PROD_APPROVAL_DISABLED" });
     return;
   }
   next();

@@ -41,6 +41,9 @@ test("separate OTP purpose, signed Owner identity, and exact pinned production d
   assert.doesNotMatch(route,/SUPABASE_DATABASE_URL_DEV/);
   assert.match(route,/sourceBatchId !== 5738 \|\| sourcePaymentId !== 856 \|\| bankMutationId !== 434462/);
   assert.match(route,/roleMiddleware\("owner", "super_admin"\)/);
+  assert.match(route,/usersTable.accountStatus/);
+  assert.match(route,/user\?\.accountStatus/);
+  assert.match(route,/POSTED_CORRECTION_PROD_APPROVAL_DISABLED/);
   assert.match(route,/ownerEmail\(req\)/);
   assert.match(route,/otpHash\(email, target.purpose, code\)/);
   assert.match(route,/timingSafeEqual/);
