@@ -44,6 +44,12 @@ test("separate OTP purpose, signed Owner identity, and exact pinned production d
   assert.match(route,/usersTable.accountStatus/);
   assert.match(route,/user\?\.accountStatus/);
   assert.match(route,/POSTED_CORRECTION_PROD_APPROVAL_DISABLED/);
+  assert.match(route,/posted_settlement_correction_prod_source_not_ready/);
+  assert.match(route,/BATCH_NOT_VISIBLE/);
+  assert.match(route,/ACTIVE_ITEM_NOT_VISIBLE/);
+  assert.match(route,/PAYMENT_STATUS_OR_COMPANY/);
+  assert.match(route,/MUTATION_DATE_MISMATCH/);
+  assert.match(route,/databaseRole: String\(d\.database_role/);
   assert.match(route,/ownerEmail\(req\)/);
   assert.match(route,/otpHash\(email, target.purpose, code\)/);
   assert.match(route,/timingSafeEqual/);
