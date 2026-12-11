@@ -117,6 +117,7 @@ router.use("/admin/settlement-corrections/prod", readGuard, onlyOwner);
 router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) => {
   let client: pg.PoolClient | null = null;
   let committed = false;
+  let otpLedgerId: number | null = null;
   let stage = "REQUEST_VALIDATION";
   try {
     const target = scope(req.body);
@@ -191,14 +192,15 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
     }
     stage = "OTP_LEDGER_INSERT";
     const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
-    await client.query([
+    const insertedOtp = await client.query<{id:number}>([
       "INSERT INTO public.bizportal_email_otp_codes",
       "(email,request_ip,purpose,code_hash,attempts,expires_at)",
-      "VALUES($1,$2,$3,$4,0,now()+interval '5 minutes')",
+      "VALUES($1,$2,$3,$4,0,now()+interval '5 minutes') RETURNING id",
     ].join(" "),[
       email, String(req.ip ?? "unknown").slice(0, 255), target.purpose,
       otpHash(email, target.purpose, code),
     ]);
+    otpLedgerId = Number(insertedOtp.rows[0]?.id ?? 0) || null;
     stage = "OTP_LEDGER_COMMIT";
     await client.query("COMMIT");
     committed = true;
@@ -227,19 +229,34 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
     res.status(202).json({ status: "otp_sent", expiresInSeconds: 300 });
   } catch (err) {
     if (client && !committed) await client.query("ROLLBACK").catch(() => undefined);
+    let invalidatedUndeliveredOtp = false;
+    if (client && committed && otpLedgerId && stage.startsWith("OTP_EMAIL_")) {
+      const cleanup = await client.query(
+        "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=now() WHERE id=$1 AND purpose=$2 AND verified_at IS NULL RETURNING id",
+        [otpLedgerId, "posted-qris-date-compensation-prod:1:5738:856:434462"],
+      ).catch(() => ({rows:[] as Array<{id:number}>}));
+      invalidatedUndeliveredOtp = cleanup.rows.length === 1;
+    }
     const pgCode = err && typeof err === "object" && "code" in err
       ? String((err as {code?: unknown}).code ?? "").slice(0, 8) : "none";
+    const smtpCode = err && typeof err === "object" && "code" in err
+      ? String((err as {code?: unknown}).code ?? "").replace(/[^A-Za-z0-9_-]/g,"").slice(0, 32) : "none";
+    const smtpResponseCode = err && typeof err === "object" && "responseCode" in err
+      ? Number((err as {responseCode?: unknown}).responseCode) || 0 : 0;
     req.log?.error?.({
       event: "posted_settlement_correction_prod_otp_stage_failed",
       stage,
       pgCode,
+      smtpCode,
+      smtpResponseCode,
       committed,
+      invalidatedUndeliveredOtp,
     }, "PROD settlement correction OTP stage failed");
     const message = err instanceof Error ? err.message : "";
     if (message.startsWith("POSTED_CORRECTION_")) {
       sendError(req, res, err, "otp request");
     } else {
-      res.status(503).json({code: "POSTED_CORRECTION_SERVICE_UNAVAILABLE", stage});
+      res.status(503).json({code: "POSTED_CORRECTION_SERVICE_UNAVAILABLE", stage, diagnosticCode: smtpCode, diagnosticResponseCode: smtpResponseCode});
     }
   } finally { client?.release(); }
 });

@@ -48,6 +48,10 @@ test("separate OTP purpose, signed Owner identity, and exact pinned production d
   assert.match(route,/SOURCE_PREFLIGHT/);
   assert.match(route,/OTP_LEDGER_INSERT/);
   assert.match(route,/OTP_EMAIL_SEND/);
+  assert.match(route,/invalidatedUndeliveredOtp/);
+  assert.match(route,/code_hash=NULL,expires_at=now\(\)/);
+  assert.match(route,/RETURNING id/);
+  assert.match(route,/smtpResponseCode/);
   assert.match(route,/posted_settlement_correction_prod_otp_stage_failed/);
   assert.match(route,/pgCode/);
   assert.match(route,/committed/);
