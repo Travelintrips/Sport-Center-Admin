@@ -45,3 +45,22 @@ test("existing wrapper requires complete durable receipt before advancing ACK ma
   assert.match(script,/\$age\s+-lt\s+1\b/);
   assert.doesNotMatch(script,/\$age\s+-lt\s+24\b/);
 });
+
+test("signed scan reader enforces matching durable LAN snapshot and 90m deadline",()=>{
+  const src=readFileSync(new URL("../artifacts/api-server/src/routes/gymX904Attested.ts",import.meta.url),"utf8");
+  assert.match(src,/l\.last_seen_snapshot=s\.last_snapshot_id/);
+  assert.match(src,/s\.last_complete_at>now\(\)-interval '90 minutes'/);
+  assert.match(src,/X904_LAN_SNAPSHOT_NOT_MATCHED/);
+  assert.doesNotMatch(src,/last_seen_snapshot\s*=\s*hb\.last_seen/);
+});
+test("production VMSC wrapper advances marker only on real completed ACK and matching user/log counts",()=>{
+  const src=readFileSync(new URL("./run-vmsc-auto-prod.ps1",import.meta.url),"utf8");
+  assert.match(src,/durable_database_ack=true/);
+  assert.match(src,/stored_users=/);
+  assert.match(src,/stored_logs=/);
+  assert.match(src,/UP_TO_DATE/);
+  assert.match(src,/DURABLE_ACK_PASS/);
+  assert.match(src,/SAFETY_FLAG_NOT_FALSE/);
+  assert.match(src,/Global\\X904_VMSC_PRIMARY_SYNC/);
+  assert.doesNotMatch(src,/clearAttendance|setUser|restartDevice|CMD_DISABLEDEVICE/i);
+});
