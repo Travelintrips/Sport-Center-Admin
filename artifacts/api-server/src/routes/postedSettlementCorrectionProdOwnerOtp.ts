@@ -148,7 +148,9 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
         "EXISTS(SELECT 1 FROM sport_center.payment_settlement_items i WHERE i.settlement_id=$1 AND i.payment_id=$2 AND i.item_status='active') AS item_ready,",
         "EXISTS(SELECT 1 FROM sport_center.sport_payments p WHERE p.id=$2 AND p.company_id=1 AND p.settlement_status='unsettled') AS payment_ready,",
         "EXISTS(SELECT 1 FROM sport_center.sport_payments p JOIN sport_center.payment_settlement_batches b ON b.id=$1 WHERE p.id=$2 AND p.expected_settlement_date<>b.settlement_date::text) AS date_diff_ready,",
-        "EXISTS(SELECT 1 FROM public.bank_mutations bm WHERE bm.id=$3 AND bm.company_id=1 AND bm.status='unmatched') AS mutation_ready,",
+        "EXISTS(SELECT 1 FROM public.bank_mutations bm WHERE bm.id=$3) AS mutation_visible,",
+        "EXISTS(SELECT 1 FROM public.bank_mutations bm WHERE bm.id=$3 AND bm.status='unmatched') AS mutation_status_ready,",
+        "EXISTS(SELECT 1 FROM public.bank_mutations bm WHERE bm.id=$3 AND bm.company_id=1) AS mutation_company_ready,",
         "EXISTS(SELECT 1 FROM public.bank_mutations bm JOIN sport_center.sport_payments p ON p.id=$2 WHERE bm.id=$3 AND bm.transaction_date::text=p.expected_settlement_date) AS mutation_date_ready,",
         "EXISTS(SELECT 1 FROM sport_center.payment_settlement_batches b WHERE b.id=$1 AND b.bank_mutation_id IS NULL AND b.canonical_bank_mutation_id IS NULL) AS batch_unlinked",
       ].join(" "), [target.sourceBatchId,target.sourcePaymentId,target.bankMutationId]);
@@ -158,7 +160,9 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
         : !d.item_ready ? "ACTIVE_ITEM_NOT_VISIBLE"
         : !d.payment_ready ? "PAYMENT_STATUS_OR_COMPANY"
         : !d.date_diff_ready ? "EXPECTED_DATE_NOT_DIFFERENT"
-        : !d.mutation_ready ? "MUTATION_STATUS_OR_COMPANY"
+        : !d.mutation_visible ? "MUTATION_NOT_VISIBLE"
+        : !d.mutation_status_ready ? "MUTATION_STATUS_NOT_UNMATCHED"
+        : !d.mutation_company_ready ? "MUTATION_COMPANY_NOT_CST"
         : !d.mutation_date_ready ? "MUTATION_DATE_MISMATCH"
         : !d.batch_unlinked ? "BATCH_ALREADY_LINKED"
         : "COMBINED_SOURCE_PREDICATE_MISMATCH";
