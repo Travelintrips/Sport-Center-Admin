@@ -75,6 +75,9 @@ test("legacy posted source remains immutable, no bank MATCH, and OTP user action
   assert.match(exe,/POSTED_CORRECTION_OWNER_APPROVAL_REQUIRED/);
   assert.match(exe,/await db.query\("ROLLBACK"\)/);
   assert.doesNotMatch(exe,/UPDATE public\.bank_mutations|DELETE FROM sport_center\.accounting_journals|UPDATE sport_center\.payment_settlement_items/);
+  assert.match(app,/stage\?: string/);
+  assert.match(app,/result\.stage/);
+  assert.match(app,/\[" \+ stage \+ "\]/);
   assert.match(app,/Kirim OTP Owner/);
   assert.match(app,/Verifikasi OTP/);
   assert.match(app,/Eksekusi koreksi PROD/);
