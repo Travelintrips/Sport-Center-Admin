@@ -81,7 +81,12 @@ test("legacy posted source remains immutable, no bank MATCH, and OTP user action
   assert.doesNotMatch(exe,/UPDATE public\.bank_mutations|DELETE FROM sport_center\.accounting_journals|UPDATE sport_center\.payment_settlement_items/);
   assert.match(app,/stage\?: string/);
   assert.match(app,/result\.stage/);
-  assert.match(app,/\[" \+ stage \+ "\]/);
+  assert.match(app,/diagnosticCode\?: string/);
+  assert.match(app,/diagnosticResponseCode\?: number/);
+  assert.match(app,/result\.diagnosticCode/);
+  assert.match(app,/result\.diagnosticResponseCode/);
+  assert.match(app,/diagnosticCode/);
+  assert.match(app,/details\.join\(" \/ "\)/);
   assert.match(app,/Kirim OTP Owner/);
   assert.match(app,/Verifikasi OTP/);
   assert.match(app,/Eksekusi koreksi PROD/);
