@@ -44,6 +44,13 @@ test("separate OTP purpose, signed Owner identity, and exact pinned production d
   assert.match(route,/usersTable.accountStatus/);
   assert.match(route,/user\?\.accountStatus/);
   assert.match(route,/POSTED_CORRECTION_PROD_APPROVAL_DISABLED/);
+  assert.match(route,/PROD_DATABASE_CONNECT/);
+  assert.match(route,/SOURCE_PREFLIGHT/);
+  assert.match(route,/OTP_LEDGER_INSERT/);
+  assert.match(route,/OTP_EMAIL_SEND/);
+  assert.match(route,/posted_settlement_correction_prod_otp_stage_failed/);
+  assert.match(route,/pgCode/);
+  assert.match(route,/committed/);
   assert.match(route,/posted_settlement_correction_prod_source_not_ready/);
   assert.match(route,/BATCH_NOT_VISIBLE/);
   assert.match(route,/ACTIVE_ITEM_NOT_VISIBLE/);

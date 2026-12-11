@@ -117,13 +117,19 @@ router.use("/admin/settlement-corrections/prod", readGuard, onlyOwner);
 router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) => {
   let client: pg.PoolClient | null = null;
   let committed = false;
+  let stage = "REQUEST_VALIDATION";
   try {
     const target = scope(req.body);
+    stage = "OWNER_SESSION_LOOKUP";
     const email = await ownerEmail(req);
     // Validate exact original source in PROD before sending mail.
+    stage = "PROD_DATABASE_CONNECT";
     client = await pool().connect();
+    stage = "PROD_DATABASE_BEGIN";
     await client.query("BEGIN");
+    stage = "PROD_ADVISORY_LOCK";
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [email + ":" + target.purpose]);
+    stage = "SOURCE_PREFLIGHT";
     const check = await client.query([
       "SELECT b.id FROM sport_center.payment_settlement_batches b",
       "JOIN sport_center.payment_settlement_items i ON i.settlement_id=b.id",
@@ -141,6 +147,7 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
     if (check.rows.length !== 1) {
       // Diagnose the same production connection without exposing source values.
       // This distinguishes RLS/visibility from a genuine failed source predicate.
+      stage = "SOURCE_DIAGNOSTIC";
       const diagnostic = await client.query([
         "SELECT current_database() AS database_name, current_user AS database_role,",
         "EXISTS(SELECT 1 FROM sport_center.payment_settlement_batches b WHERE b.id=$1) AS batch_visible,",
@@ -174,6 +181,7 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
       }, "PROD correction source preflight rejected");
       throw new Error("POSTED_CORRECTION_PROD_SOURCE_NOT_READY_" + failed);
     }
+    stage = "OTP_RATE_LIMIT_CHECK";
     const rate = await client.query([
       "SELECT count(*)::int AS n FROM public.bizportal_email_otp_codes",
       "WHERE email=$1 AND purpose=$2 AND created_at>now()-interval '10 minutes'",
@@ -181,6 +189,7 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
     if (Number(rate.rows[0]?.n ?? 0) >= 3) {
       throw new Error("POSTED_CORRECTION_OTP_RATE_LIMIT");
     }
+    stage = "OTP_LEDGER_INSERT";
     const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
     await client.query([
       "INSERT INTO public.bizportal_email_otp_codes",
@@ -190,10 +199,14 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
       email, String(req.ip ?? "unknown").slice(0, 255), target.purpose,
       otpHash(email, target.purpose, code),
     ]);
+    stage = "OTP_LEDGER_COMMIT";
     await client.query("COMMIT");
     committed = true;
+    stage = "OTP_EMAIL_CONFIGURATION";
     const mail = getPasswordResetEmailConfig();
+    stage = "OTP_EMAIL_TRANSPORT";
     const transporter = nodemailer.createTransport(mail.options);
+    stage = "OTP_EMAIL_SEND";
     try {
       const result = await transporter.sendMail({
         from: mail.from,
@@ -214,7 +227,20 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
     res.status(202).json({ status: "otp_sent", expiresInSeconds: 300 });
   } catch (err) {
     if (client && !committed) await client.query("ROLLBACK").catch(() => undefined);
-    sendError(req, res, err, "otp request");
+    const pgCode = err && typeof err === "object" && "code" in err
+      ? String((err as {code?: unknown}).code ?? "").slice(0, 8) : "none";
+    req.log?.error?.({
+      event: "posted_settlement_correction_prod_otp_stage_failed",
+      stage,
+      pgCode,
+      committed,
+    }, "PROD settlement correction OTP stage failed");
+    const message = err instanceof Error ? err.message : "";
+    if (message.startsWith("POSTED_CORRECTION_")) {
+      sendError(req, res, err, "otp request");
+    } else {
+      res.status(503).json({code: "POSTED_CORRECTION_SERVICE_UNAVAILABLE", stage});
+    }
   } finally { client?.release(); }
 });
 
