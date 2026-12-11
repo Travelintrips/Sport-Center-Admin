@@ -64,3 +64,14 @@ test("production VMSC wrapper advances marker only on real completed ACK and mat
   assert.match(src,/Global\\X904_VMSC_PRIMARY_SYNC/);
   assert.doesNotMatch(src,/clearAttendance|setUser|restartDevice|CMD_DISABLEDEVICE/i);
 });
+test("release preflight is read-only, pins task/file hashes, and rejects unsafe state",()=>{
+  const src=readFileSync(new URL("./check-x904-vmsc-release-preflight.ps1",import.meta.url),"utf8");
+  assert.match(src,/Get-FileHash/);
+  assert.match(src,/Get-ScheduledTask/);
+  assert.match(src,/X904_SEND_ENABLED=false/);
+  assert.match(src,/helper_absent/);
+  assert.match(src,/task_action_pinned/);
+  assert.match(src,/PASS_BASELINE_ONLY/);
+  assert.match(src,/NO_GO/);
+  assert.doesNotMatch(src,/\b(?:Set-ScheduledTask|Start-ScheduledTask|Stop-ScheduledTask|Set-Content|Remove-Item|Copy-Item|Restart-Service|Set-ItemProperty)\b/i);
+});
