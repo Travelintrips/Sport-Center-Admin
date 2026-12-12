@@ -1,5 +1,5 @@
 import { jest, beforeAll, afterAll, test, expect } from "@jest/globals";
-import crypto from "node:crypto";
+import { createHmac } from "node:crypto";
 import { Pool } from "pg";
 const url=process.env.RELEASE_APPROVAL_TEST_DATABASE_URL;
 if(!url||!/^postgres(?:ql)?:\/\/[^@/]+@127\.0\.0\.1:\d+\/release_approval_ci(?:\?|$)/.test(url))throw Error("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
@@ -10,7 +10,7 @@ process.env.SMTP_FROM="sport-center-test@example.invalid";process.env.SMTP_USER=
 let mail:any=null;
 jest.unstable_mockModule("nodemailer",()=>({default:{createTransport:()=>({sendMail:async(m:any)=>{mail=m;return{accepted:[m.to]};},close:()=>undefined})}}));
 const pool=new Pool({connectionString:url,max:2});
-const token=(id:number,role:string)=>{const data=JSON.stringify({userId:id,role,tenantId:null,exp:Date.now()+60000});return Buffer.from(data).toString("base64")+"."+crypto.createHmac("sha256",process.env.SESSION_SECRET!).update(data).digest("hex");};
+const token=(id:number,role:string)=>{const data=JSON.stringify({userId:id,role,tenantId:null,exp:Date.now()+60000});return Buffer.from(data).toString("base64")+"."+createHmac("sha256",process.env.SESSION_SECRET!).update(data).digest("hex");};
 let request:any;let owner="";let admin="";
 beforeAll(async()=>{
  await pool.query("CREATE SCHEMA sport_center");

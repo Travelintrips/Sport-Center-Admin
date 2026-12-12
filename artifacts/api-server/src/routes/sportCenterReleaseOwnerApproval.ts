@@ -1,5 +1,5 @@
 import { Router, type Request, type Response, type NextFunction } from "express";
-import crypto from "node:crypto";
+import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import nodemailer from "nodemailer";
 import { Pool, type Pool as PgPool, type PoolClient } from "pg";
 import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail";
@@ -47,11 +47,11 @@ function pool(): PgPool {
 function purposeHash(email: string, code: string): string {
   const secret = process.env.SESSION_SECRET;
   if (!secret || secret.length < 32) throw new Error("RELEASE_APPROVAL_OTP_KEY_UNAVAILABLE");
-  return crypto.createHmac("sha256", secret).update([email, TARGET.purpose, code].join("\0")).digest("hex");
+  return createHmac("sha256", secret).update([email, TARGET.purpose, code].join("\0")).digest("hex");
 }
 function matches(saved: string, expected: string): boolean {
   if (!/^[a-f0-9]{64}$/.test(saved) || !/^[a-f0-9]{64}$/.test(expected)) return false;
-  return crypto.timingSafeEqual(Buffer.from(saved, "hex"), Buffer.from(expected, "hex"));
+  return timingSafeEqual(Buffer.from(saved, "hex"), Buffer.from(expected, "hex"));
 }
 async function currentOwnerEmail(req: Request): Promise<{email:string;role:string}> {
   const userId = Number((req as any).user?.userId);
@@ -76,9 +76,9 @@ function verifyReleaseSession(token: string | null): {userId:number;role:string}
     const [dataB64, signature, extra] = token.split(".");
     if (!dataB64 || !signature || extra !== undefined || !/^[a-f0-9]{64}$/.test(signature)) return null;
     const data = Buffer.from(dataB64, "base64").toString("utf8");
-    const expected = crypto.createHmac("sha256", secret).update(data).digest();
+    const expected = createHmac("sha256", secret).update(data).digest();
     const actual = Buffer.from(signature, "hex");
-    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
     const payload = JSON.parse(data);
     if (!Number.isSafeInteger(payload.userId) || payload.userId <= 0 ||
         typeof payload.role !== "string" || !Number.isFinite(payload.exp) || payload.exp < Date.now()) return null;
@@ -145,7 +145,7 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
       [email,TARGET.purpose],
     );
     if(Number(rate.rows[0]?.n??0)>=3) throw new Error("RELEASE_APPROVAL_OTP_RATE_LIMIT");
-    const code=String(crypto.randomInt(0,1_000_000)).padStart(6,"0");
+    const code=String(randomInt(0,1_000_000)).padStart(6,"0");
     const inserted=await client.query(
       "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at) VALUES($1,$2,$3,$4,0,now()+interval '5 minutes') RETURNING id",
       [email,String(req.ip??"unknown").slice(0,255),TARGET.purpose,purposeHash(email,code)],
