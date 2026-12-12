@@ -72,7 +72,8 @@ try {
   $exitCode=1
   for($attempt=1;$attempt -le 3;$attempt++){
    $LASTEXITCODE=0
-   $attemptOutput = @($cfg | & $nodePath 'migration\x904-almano-prod-sync.mjs' --auto --json 2>&1 | ForEach-Object { [string]$_ })
+   # Keep native stderr out of the one-line JSON stdout contract.
+   $attemptOutput = @($cfg | & $nodePath 'migration\x904-almano-prod-sync.mjs' --auto --json 2>$null | ForEach-Object { [string]$_ })
    $exitCode=$LASTEXITCODE
    if($attemptOutput.Count -eq 1){
     try {
