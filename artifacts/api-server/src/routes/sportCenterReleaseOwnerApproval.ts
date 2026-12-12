@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import nodemailer from "nodemailer";
 import pg from "pg";
 import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail";
+import { normalizeCstDevTransactionPooler } from "../../scripts/cst-dev-connection.mjs";
 
 const router = Router();
 
@@ -24,13 +25,13 @@ function pool(): pg.Pool {
   if (process.env.SUPABASE_DATABASE_URL) throw new Error("RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN");
   const raw = process.env.SUPABASE_DATABASE_URL_DEV;
   if (!raw) throw new Error("RELEASE_APPROVAL_DEV_DATABASE_UNAVAILABLE");
-  const url = new URL(raw);
-  if (!["postgres:", "postgresql:"].includes(url.protocol) ||
-      (!url.hostname.includes(DEV_PROJECT_REF) &&
-       !decodeURIComponent(url.username).includes(DEV_PROJECT_REF))) {
+  let connectionString: string;
+  try {
+    connectionString = normalizeCstDevTransactionPooler(raw).connectionString;
+  } catch {
     throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   }
-  devPool ??= new pg.Pool({ connectionString: raw, ssl: { rejectUnauthorized: false }, max: 2 });
+  devPool ??= new pg.Pool({ connectionString, ssl: { rejectUnauthorized: false }, max: 2 });
   return devPool;
 }
 function purposeHash(email: string, code: string): string {
@@ -192,11 +193,12 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
       res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
     }
     const duplicate=await client.query(
-      "SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='release_approval' AND doc_id=$1 AND status='approved' AND metadata->>'repository'=$2 AND metadata->>'head_sha'=$3 AND approved_at>now()-interval '30 minutes' LIMIT 1",
+      "SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='release_approval' AND doc_id=$1 AND status='approved' AND metadata->>'repository'=$2 AND metadata->>'head_sha'=$3 AND metadata->>'expires_at_utc'>now() LIMIT 1",
       [TARGET.pullRequest,TARGET.repository,TARGET.headSha],
     );
     if(duplicate.rows.length) throw new Error("RELEASE_APPROVAL_ALREADY_EXISTS");
     await client.query("UPDATE public.bizportal_email_otp_codes SET verified_at=now(),code_hash=NULL WHERE id=$1",[otp.id]);
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
     const metadata={
       purpose:"sport_center_release_approval_v1",
       repository:TARGET.repository,
@@ -204,6 +206,7 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
       head_sha:TARGET.headSha,
       target_environment:TARGET.environment,
       otpEvidenceId:String(otp.id),
+      expires_at_utc:expiresAt,
     };
     const saved=await client.query(
       "INSERT INTO public.approval_requests(company_id,module,doc_type,doc_id,doc_number,requested_by,status,approved_by,approved_at,approver_role,approval_type,metadata,decided_by,decided_at) VALUES(1,'sport_center','release_approval',$1,$2,$3,'approved',$3,now(),$4,'signed_email_otp',$5::jsonb,$3,now()) RETURNING id",

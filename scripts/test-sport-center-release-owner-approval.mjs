@@ -13,7 +13,8 @@ test("release approval is default-off and strictly DEV gated",()=>{
  assert.match(route,/SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED === "true"/);
  assert.match(route,/SUPABASE_DATABASE_URL_DEV/);
  assert.match(route,/RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN/);
- assert.match(route,/xssrfshdrtdfupgqwfdw/);
+ assert.match(route,/normalizeCstDevTransactionPooler\(raw\)/);
+ assert.match(route,/RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN/);
 });
 test("approval target is immutable and bound to PR 915 SHA",()=>{
  assert.match(route,/Travelintrips\/Sport-Center-Admin/);
@@ -45,6 +46,8 @@ test("verified OTP creates a SHA-bound approval receipt, not an executor",()=>{
  assert.match(route,/approval_type,metadata/);
  assert.match(route,/signed_email_otp/);
  assert.match(route,/otpEvidenceId/);
+ assert.match(route,/expires_at_utc:expiresAt/);
+ assert.match(route,/metadata->>'expires_at_utc'>now\(\)/);
  assert.doesNotMatch(route,/router\.post\([^\n]*execute/);
  assert.doesNotMatch(route,/mergePullRequest|deployProduction|X904_SEND_ENABLED/);
 });
