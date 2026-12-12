@@ -17,8 +17,15 @@ let devPool: PgPool | null = null;
 
 function enabled(): boolean {
   return process.env.APP_ENV === "development" &&
+    process.env.RELEASE_APPROVAL_DEPLOYMENT_TIER === "dev" &&
     process.env.SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED === "true" &&
     (process.env.NODE_ENV !== "test" || Boolean(process.env.RELEASE_APPROVAL_TEST_DATABASE_URL));
+}
+function isApprovedDevHost(req: Request): boolean {
+  const host = String(req.headers.host ?? "").trim().toLowerCase();
+  return host === "dev.cstlogistic.co.id:8443" ||
+    host === "localhost" || /^localhost:\d+$/.test(host) ||
+    host === "127.0.0.1" || /^127\.0\.0\.1:\d+$/.test(host);
 }
 export function normalizeReleaseDevDsn(raw: string): string {
   let uri: URL;
@@ -106,21 +113,26 @@ function matches(saved: string, expected: string): boolean {
   if (!/^[a-f0-9]{64}$/.test(saved) || !/^[a-f0-9]{64}$/.test(expected)) return false;
   return timingSafeEqual(Buffer.from(saved, "hex"), Buffer.from(expected, "hex"));
 }
-async function currentOwnerEmail(req: Request): Promise<{email:string;role:string}> {
+function sessionUserId(req: Request): number {
   const userId = Number((req as any).user?.userId);
-  if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error("RELEASE_APPROVAL_OWNER_SESSION_REQUIRED");
-  const client = await pool().connect();
-  try {
-    const result = await client.query("SELECT email,role::text AS role,account_status FROM sport_center.users WHERE id=$1 LIMIT 1",[userId]);
-    const user = result.rows[0];
-    const email = String(user?.email ?? "").trim().toLowerCase();
-    const role = String(user?.role ?? "").toLowerCase();
-    if (role !== "owner" || String(user?.account_status ?? "").toLowerCase() !== "active" ||
-        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      throw new Error("RELEASE_APPROVAL_OWNER_REQUIRED");
-    }
-    return {email,role};
-  } finally { client.release(); }
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    throw new Error("RELEASE_APPROVAL_OWNER_SESSION_REQUIRED");
+  }
+  return userId;
+}
+async function lockCurrentOwner(client: PoolClient, req: Request): Promise<{email:string;role:string}> {
+  const result = await client.query(
+    "SELECT email,role::text AS role,account_status FROM sport_center.users WHERE id=$1 LIMIT 1 FOR UPDATE",
+    [sessionUserId(req)],
+  );
+  const user = result.rows[0];
+  const email = String(user?.email ?? "").trim().toLowerCase();
+  const role = String(user?.role ?? "").toLowerCase();
+  if (role !== "owner" || String(user?.account_status ?? "").toLowerCase() !== "active" ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error("RELEASE_APPROVAL_OWNER_REQUIRED");
+  }
+  return {email,role};
 }
 function verifyReleaseSession(token: string | null): {userId:number;role:string} | null {
   const secret = process.env.SESSION_SECRET;
@@ -177,14 +189,14 @@ function fail(req:Request,res:any,err:unknown):void {
 router.use("/admin/release-approval",
   (req,res,next) => {
     if (!enabled()) { res.status(404).json({code:"RELEASE_APPROVAL_DEV_DISABLED"}); return; }
-    const hostname=String(req.hostname??"").toLowerCase();
-    if (!["localhost","127.0.0.1","dev.cstlogistic.co.id"].includes(hostname)) { res.status(404).json({code:"RELEASE_APPROVAL_DEV_HOST_REQUIRED"}); return; }
+    if (!isApprovedDevHost(req)) { res.status(404).json({code:"RELEASE_APPROVAL_DEV_HOST_REQUIRED"}); return; }
     next();
   },
   ownerOnly,
   async (req,res,next) => {
     try {
       await assertReleaseApprovalSchema();
+      await clearExpiredReleaseOtpHashes();
       next();
     } catch (err) {
       req.log?.error?.({code:err instanceof Error && err.message.startsWith("RELEASE_APPROVAL_")?err.message:"SCHEMA_UNAVAILABLE"},"Owner release approval schema preflight failed");
@@ -197,33 +209,72 @@ router.get("/admin/release-approval/target", (_req,res) => {
   res.json({status:"ready",target:TARGET,otpEnabled:true});
 });
 
-router.post("/admin/release-approval/otp/request", async (req,res) => {
-  let client:PoolClient|null=null;
-  let committed=false;
-  let attemptRowCreated=false;
-  let otpActivated=false;
+async function expireOtpReservation(id: string, email: string): Promise<void> {
+  const client = await pool().connect();
+  let committed = false;
   try {
-    const {email}=await currentOwnerEmail(req);
-    client=await pool().connect();
     await client.query("BEGIN");
-    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+TARGET.purpose]);
-    const rate=await client.query(
-      "SELECT count(*)::int AS n FROM public.bizportal_email_otp_codes WHERE email=$1 AND purpose=$2 AND created_at>now()-interval '10 minutes'",
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [email + ":" + TARGET.purpose]);
+    await client.query(
+      "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp() WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL",
+      [id,email,TARGET.purpose],
+    );
+    await client.query("COMMIT");
+    committed = true;
+  } catch (err) {
+    if (!committed) await client.query("ROLLBACK").catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function clearExpiredReleaseOtpHashes(): Promise<void> {
+  await pool().query(
+    "WITH expired AS (SELECT id FROM public.bizportal_email_otp_codes WHERE purpose=$1 AND verified_at IS NULL AND code_hash IS NOT NULL AND expires_at<=clock_timestamp() ORDER BY expires_at,id LIMIT 100 FOR UPDATE SKIP LOCKED) UPDATE public.bizportal_email_otp_codes AS otp SET code_hash=NULL FROM expired WHERE otp.id=expired.id",
+    [TARGET.purpose],
+  );
+}
+
+router.post("/admin/release-approval/otp/request", async (req,res) => {
+  let reservationClient:PoolClient|null=null;
+  let reservationCommitted=false;
+  let email="";
+  let code="";
+  let otpId="";
+  try {
+    reservationClient=await pool().connect();
+    await reservationClient.query("BEGIN");
+    const owner=await lockCurrentOwner(reservationClient,req);
+    email=owner.email;
+    await reservationClient.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+TARGET.purpose]);
+    const rate=await reservationClient.query(
+      "SELECT count(*)::int AS n FROM public.bizportal_email_otp_codes WHERE email=$1 AND purpose=$2 AND created_at>clock_timestamp()-interval '10 minutes'",
       [email,TARGET.purpose],
     );
     if(Number(rate.rows[0]?.n??0)>=3) throw new Error("RELEASE_APPROVAL_OTP_RATE_LIMIT");
-    await client.query(
-      "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=now() WHERE email=$1 AND purpose=$2 AND verified_at IS NULL AND expires_at>now()",
+    await reservationClient.query(
+      "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp() WHERE email=$1 AND purpose=$2 AND verified_at IS NULL",
       [email,TARGET.purpose],
     );
-    const code=String(randomInt(0,1_000_000)).padStart(6,"0");
-    const inserted=await client.query(
-      "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at) VALUES($1,$2,$3,NULL,0,now()) RETURNING id",
+    code=String(randomInt(0,1_000_000)).padStart(6,"0");
+    const inserted=await reservationClient.query(
+      "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at) VALUES($1,$2,$3,NULL,0,clock_timestamp()+interval '5 minutes') RETURNING id::text AS id",
       [email,String(req.ip??"unknown").slice(0,255),TARGET.purpose],
     );
-    const otpId=Number(inserted.rows[0]?.id??0)||null;
-    if(!otpId) throw new Error("RELEASE_APPROVAL_OTP_PERSIST_FAILED");
-    attemptRowCreated=true;
+    otpId=String(inserted.rows[0]?.id??"");
+    if(!/^\d+$/.test(otpId)) throw new Error("RELEASE_APPROVAL_OTP_PERSIST_FAILED");
+    await reservationClient.query("COMMIT");
+    reservationCommitted=true;
+  } catch(err) {
+    if(reservationClient&&!reservationCommitted) await reservationClient.query("ROLLBACK").catch(()=>undefined);
+    fail(req,res,err);
+    return;
+  } finally {
+    reservationClient?.release();
+  }
+
+  try {
     const mail=getPasswordResetEmailConfig();
     const transporter=nodemailer.createTransport(mail.options);
     try {
@@ -244,27 +295,38 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
       });
       const accepted=Array.isArray(sent.accepted)&&sent.accepted.some((recipient:any)=>String(typeof recipient === "string" ? recipient : recipient?.address ?? "").trim().toLowerCase()===email);
       if(!accepted) throw new Error("RELEASE_APPROVAL_EMAIL_DELIVERY_FAILED");
-    } finally { transporter.close(); }
-    const activated=await client.query(
-      "UPDATE public.bizportal_email_otp_codes SET code_hash=$1,expires_at=now()+interval '5 minutes' WHERE id=$2 AND email=$3 AND purpose=$4 AND code_hash IS NULL AND verified_at IS NULL RETURNING id",
+    } finally {
+      transporter.close();
+    }
+  } catch(err) {
+    try { await expireOtpReservation(otpId,email); }
+    catch(cleanupError) {
+      req.log?.error?.({code:"RELEASE_APPROVAL_OTP_RESERVATION_CLEANUP_FAILED"},"Owner release OTP reservation cleanup failed");
+    }
+    fail(req,res,new Error("RELEASE_APPROVAL_EMAIL_DELIVERY_FAILED"));
+    return;
+  }
+
+  let activationClient:PoolClient|null=null;
+  let activationCommitted=false;
+  try {
+    activationClient=await pool().connect();
+    await activationClient.query("BEGIN");
+    await activationClient.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+TARGET.purpose]);
+    const activated=await activationClient.query(
+      "UPDATE public.bizportal_email_otp_codes SET code_hash=$1,expires_at=clock_timestamp()+interval '5 minutes' WHERE id=$2 AND email=$3 AND purpose=$4 AND code_hash IS NULL AND verified_at IS NULL AND expires_at>clock_timestamp() RETURNING id::text AS id",
       [purposeHash(email,code),otpId,email,TARGET.purpose],
     );
-    if(activated.rows.length!==1) throw new Error("RELEASE_APPROVAL_OTP_ACTIVATION_FAILED");
-    otpActivated=true;
-    await client.query("COMMIT"); committed=true;
+    if(activated.rows.length!==1) throw new Error("RELEASE_APPROVAL_OTP_SUPERSEDED");
+    await activationClient.query("COMMIT");
+    activationCommitted=true;
     res.status(202).json({status:"otp_sent",expiresInSeconds:300,target:TARGET});
   } catch(err) {
-    if(client&&!committed){
-      if(attemptRowCreated&&!otpActivated){
-        try { await client.query("COMMIT"); committed=true; }
-        catch { await client.query("ROLLBACK").catch(()=>undefined); committed=true; }
-      } else {
-        await client.query("ROLLBACK").catch(()=>undefined);
-        committed=true;
-      }
-    }
+    if(activationClient&&!activationCommitted) await activationClient.query("ROLLBACK").catch(()=>undefined);
     fail(req,res,err);
-  } finally { client?.release(); }
+  } finally {
+    activationClient?.release();
+  }
 });
 
 router.post("/admin/release-approval/otp/verify", async (req,res) => {
@@ -272,45 +334,59 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
   let committed=false;
   try {
     const code=req.body?.code;
-    if(typeof code!=="string"||!/^\d{6}$/.test(code)){res.status(400).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;}
-    const {email,role}=await currentOwnerEmail(req);
+    if(typeof code!=="string"||! /^\d{6}$/.test(code)){res.status(400).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;}
     client=await pool().connect();
     await client.query("BEGIN");
+    const {email,role}=await lockCurrentOwner(client,req);
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+TARGET.purpose]);
-    const found=await client.query(
-      "SELECT id,code_hash,attempts FROM public.bizportal_email_otp_codes WHERE email=$1 AND purpose=$2 AND verified_at IS NULL AND expires_at>now() AND attempts<5 ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",
-      [email,TARGET.purpose],
-    );
-    const otp=found.rows[0];
-    if(!otp||!matches(String(otp.code_hash??""),purposeHash(email,code))){
-      if(otp){
-        const nextAttempts=Number(otp.attempts??0)+1;
-        if(nextAttempts>=5){
-          await client.query("UPDATE public.bizportal_email_otp_codes SET attempts=5,code_hash=NULL,expires_at=now() WHERE id=$1",[otp.id]);
-        }else{
-          await client.query("UPDATE public.bizportal_email_otp_codes SET attempts=attempts+1 WHERE id=$1",[otp.id]);
-        }
-      }
-      await client.query("COMMIT"); committed=true;
-      res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
-    }
     await client.query(
       "SELECT pg_advisory_xact_lock(hashtext($1))",
       ["release-target:"+TARGET.repository+":"+TARGET.pullRequest+":"+TARGET.headSha],
     );
+    await client.query(
+      "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL WHERE email=$1 AND purpose=$2 AND verified_at IS NULL AND code_hash IS NOT NULL AND expires_at<=clock_timestamp()",
+      [email,TARGET.purpose],
+    );
+    const found=await client.query(
+      "SELECT id::text AS id,code_hash,attempts FROM public.bizportal_email_otp_codes WHERE email=$1 AND purpose=$2 AND verified_at IS NULL AND attempts<5 ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",
+      [email,TARGET.purpose],
+    );
+    const otp=found.rows[0];
+    const expectedHash=purposeHash(email,code);
+    if(!otp||!matches(String(otp.code_hash??""),expectedHash)){
+      if(otp){
+        await client.query(
+          "UPDATE public.bizportal_email_otp_codes SET attempts=LEAST(attempts+1,5),code_hash=CASE WHEN attempts+1>=5 THEN NULL ELSE code_hash END,expires_at=CASE WHEN attempts+1>=5 THEN clock_timestamp() ELSE expires_at END WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND attempts<5 AND expires_at>clock_timestamp() AND code_hash IS NOT NULL",
+          [otp.id,email,TARGET.purpose],
+        );
+      }
+      await client.query("COMMIT"); committed=true;
+      res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
+    }
+    const consumed=await client.query(
+      "UPDATE public.bizportal_email_otp_codes SET verified_at=clock_timestamp(),code_hash=NULL WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND attempts<5 AND expires_at>clock_timestamp() AND code_hash=$4 RETURNING id::text AS id,verified_at",
+      [otp.id,email,TARGET.purpose,expectedHash],
+    );
+    if(consumed.rows.length!==1){
+      await client.query("COMMIT"); committed=true;
+      res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
+    }
+    const decisionTime=new Date(consumed.rows[0].verified_at);
+    if(!Number.isFinite(decisionTime.getTime())) throw new Error("RELEASE_APPROVAL_DECISION_TIME_INVALID");
+    const expiresAt=new Date(decisionTime.getTime()+30*60*1000).toISOString();
     const duplicate=await client.query(
-      "SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='release_approval' AND doc_id=$1 AND status='approved' AND metadata->>'repository'=$2 AND metadata->>'head_sha'=$3 AND (metadata->>'expires_at_utc')::timestamptz>now() LIMIT 1",
+      "SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='release_approval' AND doc_id=$1 AND status='approved' AND metadata->>'repository'=$2 AND metadata->>'head_sha'=$3 AND (metadata->>'expires_at_utc')::timestamptz>clock_timestamp() LIMIT 1",
       [TARGET.pullRequest,TARGET.repository,TARGET.headSha],
     );
     if(duplicate.rows.length){
-      await client.query("UPDATE public.bizportal_email_otp_codes SET verified_at=now(),code_hash=NULL,expires_at=now() WHERE id=$1",[otp.id]);
-      await client.query("UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=now() WHERE email=$1 AND purpose=$2 AND id<>$3 AND verified_at IS NULL",[email,TARGET.purpose,otp.id]);
+      await client.query("UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp() WHERE email=$1 AND purpose=$2 AND id<>$3 AND verified_at IS NULL",[email,TARGET.purpose,otp.id]);
       await client.query("COMMIT"); committed=true;
       res.status(409).json({code:"RELEASE_APPROVAL_ALREADY_EXISTS"});return;
     }
-    await client.query("UPDATE public.bizportal_email_otp_codes SET verified_at=now(),code_hash=NULL WHERE id=$1",[otp.id]);
-    await client.query("UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=now() WHERE email=$1 AND purpose=$2 AND id<>$3 AND verified_at IS NULL",[email,TARGET.purpose,otp.id]);
-    const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+    await client.query(
+      "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp() WHERE email=$1 AND purpose=$2 AND id<>$3 AND verified_at IS NULL",
+      [email,TARGET.purpose,otp.id],
+    );
     const metadata={
       purpose:"sport_center_release_approval_v1",
       repository:TARGET.repository,
@@ -321,11 +397,13 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
       expires_at_utc:expiresAt,
     };
     const saved=await client.query(
-      "INSERT INTO public.approval_requests(company_id,module,doc_type,doc_id,doc_number,requested_by,status,approved_by,approved_at,approver_role,approval_type,metadata,decided_by,decided_at) VALUES(1,'sport_center','release_approval',$1,$2,$3,'approved',$3,now(),$4,'signed_email_otp',$5::jsonb,$3,now()) RETURNING id",
-      [TARGET.pullRequest,"SC-RELEASE-PR"+TARGET.pullRequest+"-"+TARGET.headSha.slice(0,8),email,role,JSON.stringify(metadata)],
+      "INSERT INTO public.approval_requests(company_id,module,doc_type,doc_id,doc_number,requested_by,status,approved_by,approved_at,approver_role,approval_type,metadata,decided_by,decided_at) VALUES(1,'sport_center','release_approval',$1,$2,$3,'approved',$3,$5,$4,'signed_email_otp',$6::jsonb,$3,$5) RETURNING id::text AS id",
+      [TARGET.pullRequest,"SC-RELEASE-PR"+TARGET.pullRequest+"-"+TARGET.headSha.slice(0,8),email,role,decisionTime,JSON.stringify(metadata)],
     );
+    const approvalId=String(saved.rows[0]?.id??"");
+    if(!/^\d+$/.test(approvalId)) throw new Error("RELEASE_APPROVAL_RECEIPT_PERSIST_FAILED");
     await client.query("COMMIT"); committed=true;
-    res.json({status:"approved",approvalId:saved.rows[0].id,releaseReference:"approval_requests:"+saved.rows[0].id,target:TARGET,expiresInSeconds:1800});
+    res.json({status:"approved",approvalId,releaseReference:"approval_requests:"+approvalId,target:TARGET,expiresInSeconds:1800});
   } catch(err) {
     if(client&&!committed) await client.query("ROLLBACK").catch(()=>undefined);
     fail(req,res,err);

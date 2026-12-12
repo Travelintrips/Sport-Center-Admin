@@ -12,8 +12,10 @@ const realPg=readFileSync(resolve(root,"artifacts/api-server/src/routes/__tests_
 
 test("release approval is default-off and strictly DEV gated",()=>{
  assert.match(route,/APP_ENV === "development"/);
+ assert.match(route,/RELEASE_APPROVAL_DEPLOYMENT_TIER === "dev"/);
  assert.match(route,/NODE_ENV !== "test" \|\| Boolean\(process\.env\.RELEASE_APPROVAL_TEST_DATABASE_URL\)/);
- assert.match(route,/dev\.cstlogistic\.co\.id/);
+ assert.match(route,/dev\.cstlogistic\.co\.id:8443/);
+ assert.match(route,/req\.headers\.host/);
  assert.match(route,/RELEASE_APPROVAL_DEV_HOST_REQUIRED/);
  assert.match(route,/SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED === "true"/);
  assert.match(route,/SUPABASE_DATABASE_URL_DEV/);
@@ -55,22 +57,31 @@ test("only current Owner can request and verify purpose-bound email OTP",()=>{
  assert.doesNotMatch(route,/from "@workspace\/db"/);
  assert.match(route,/randomInt\(/);
  assert.match(route,/createHmac\("sha256"/);
- assert.match(route,/expires_at>now\(\)/);
+ assert.match(route,/expires_at>clock_timestamp\(\)/);
+ assert.match(route,/FOR UPDATE/);
+ assert.match(route,/verified_at=clock_timestamp\(\)/);
  assert.match(route,/attempts<5/);
- assert.match(route,/attempts=5,code_hash=NULL,expires_at=now\(\)/);
+ assert.match(route,/attempts=LEAST\(attempts\+1,5\)/);
+ assert.match(route,/code_hash=CASE WHEN attempts\+1>=5 THEN NULL/);
  assert.match(route,/interval '5 minutes'/);
  assert.match(route,/interval '10 minutes'/);
 });
 
 test("OTP is inactive until email accepted; resend and failures fail closed",()=>{
- assert.match(route,/VALUES\(\$1,\$2,\$3,NULL,0,now\(\)\)/);
+ assert.match(route,/VALUES\(\$1,\$2,\$3,NULL,0,clock_timestamp\(\)\+interval '5 minutes'\)/);
  assert.match(route,/RELEASE_APPROVAL_EMAIL_DELIVERY_FAILED/);
- assert.match(route,/RELEASE_APPROVAL_OTP_ACTIVATION_FAILED/);
- assert.match(route,/attemptRowCreated&&!otpActivated/);
- assert.match(route,/UPDATE public\.bizportal_email_otp_codes SET code_hash=NULL,expires_at=now\(\) WHERE email=\$1 AND purpose=\$2/);
+ assert.match(route,/RELEASE_APPROVAL_OTP_SUPERSEDED/);
+ assert.match(route,/expireOtpReservation/);
+ assert.match(route,/UPDATE public\.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp\(\) WHERE email=\$1 AND purpose=\$2/);
+ assert.match(route,/FOR UPDATE SKIP LOCKED/);
  assert.match(realPg,/SMTP failure persists only an inactive attempt/);
  assert.match(realPg,/resend invalidates the previous code/);
  assert.match(realPg,/fifth wrong OTP attempt irreversibly invalidates the code/);
+ assert.match(realPg,/Owner revocation is rechecked under a row lock/);
+ assert.match(realPg,/OTP expiring while verification waits on its row lock/);
+ assert.match(realPg,/SMTP waits outside database transactions/);
+ assert.match(realPg,/fourth OTP request within ten minutes/);
+ assert.match(realPg,/receipt insert failure rolls back OTP consumption/);
 });
 
 test("concurrent Owners cannot create duplicate active approval receipts",()=>{
@@ -88,7 +99,7 @@ test("verified OTP creates a SHA-bound approval receipt, not an executor",()=>{
  assert.match(route,/otpEvidenceId/);
  assert.match(route,/"Kode OTP: " \+ code/);
  assert.match(route,/expires_at_utc:expiresAt/);
- assert.match(route,/\(metadata->>'expires_at_utc'\)::timestamptz>now\(\)/);
+ assert.match(route,/\(metadata->>'expires_at_utc'\)::timestamptz>clock_timestamp\(\)/);
  assert.doesNotMatch(route,/router\.post\([^\n]*execute/);
  assert.doesNotMatch(route,/mergePullRequest|deployProduction|X904_SEND_ENABLED/);
  assert.match(realPg,/\/admin\/release-approval\/execute/);
@@ -102,6 +113,9 @@ test("outer route, Owner-only guard and exact DEV host are enforced",()=>{
  assert.match(nav,/item\.href !== "\/admin\/release-approval" \|\| user\?\.role === "owner"/);
  assert.match(page,/\/admin\/release-approval\/otp\/request/);
  assert.match(page,/\/admin\/release-approval\/otp\/verify/);
+ assert.match(page,/approvalId\?:string/);
+ assert.match(page,/typeof result\.approvalId!=="string"/);
+ assert.match(page,/\^\\d\+\$/);
  assert.match(page,/dev\.cstlogistic\.co\.id/);
  assert.doesNotMatch(page,/hostname\.startsWith\("dev-/);
  assert.doesNotMatch(page,/post\("[^"]*(execute|deploy|merge)/i);

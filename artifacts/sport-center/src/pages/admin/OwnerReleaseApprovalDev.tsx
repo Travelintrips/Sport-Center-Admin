@@ -13,7 +13,7 @@ const TARGET = {
   environment: "production",
 };
 type Stage = "ready" | "otp_sent" | "approved";
-type Result = {status?:string;code?:string;approvalId?:number;releaseReference?:string};
+type Result = {status?:string;code?:string;approvalId?:string;releaseReference?:string};
 async function post(path:string,body:Record<string,unknown>):Promise<Result>{
   const response=await fetch(API+path,{method:"POST",headers:{Authorization:"Bearer "+getToken(),"Content-Type":"application/json"},body:JSON.stringify(body)});
   const data:Result=await response.json().catch(()=>({}));
@@ -43,8 +43,8 @@ export default function OwnerReleaseApprovalDev(){
     setBusy(true);setError("");setMessage("");
     try{
       const result=await post("/admin/release-approval/otp/verify",{code:otp});
-      if(result.status!=="approved"||!Number.isSafeInteger(result.approvalId)||!result.releaseReference)throw new Error("APPROVAL_RECEIPT_MISSING");
-      setApprovalId(result.approvalId!);setReference(result.releaseReference);setStage("approved");setOtp("");
+      if(result.status!=="approved"||typeof result.approvalId!=="string"||!/^\d+$/.test(result.approvalId)||!result.releaseReference)throw new Error("APPROVAL_RECEIPT_MISSING");
+      setApprovalId(result.approvalId);setReference(result.releaseReference);setStage("approved");setOtp("");
       setMessage("Persetujuan Owner tercatat untuk SHA yang ditampilkan. Ini belum menjalankan merge atau deployment.");
     }catch(e){setError(e instanceof Error?e.message:"VERIFY_FAILED");}
     finally{setBusy(false);}

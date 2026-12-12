@@ -11,6 +11,7 @@ if (process.env.NODE_ENV !== "test" || process.env.APP_ENV !== "development") {
   throw new Error("RELEASE_APPROVAL_TEST_ENV_REQUIRED");
 }
 process.env.SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED = "true";
+process.env.RELEASE_APPROVAL_DEPLOYMENT_TIER = "dev";
 process.env.SESSION_SECRET = "isolated-release-approval-test-session-secret-000000000000000000";
 process.env.SMTP_FROM = "sport-center-test@example.invalid";
 process.env.SMTP_USER = "isolated-test";
@@ -21,10 +22,20 @@ process.env.SUPABASE_DATABASE_URL = "";
 
 const mailByRecipient = new Map<string, any>();
 let failMail = false;
+let nextMailGate: {started:() => void; wait:Promise<void>} | null = null;
 const mockTransport = {
   sendMail: async (message: any) => {
     if (failMail) throw new Error("SMTP_TEST_FAILURE");
-    mailByRecipient.set(String(message.to).trim().toLowerCase(), message);
+    const recipient = String(message.to).trim().toLowerCase();
+    const gate = nextMailGate;
+    if (gate) {
+      nextMailGate = null;
+      mailByRecipient.set(recipient, message);
+      gate.started();
+      await gate.wait;
+    } else {
+      mailByRecipient.set(recipient, message);
+    }
     return { accepted: [message.to] };
   },
   close: () => undefined,
@@ -78,6 +89,7 @@ beforeEach(async () => {
   await pool.query("TRUNCATE TABLE public.approval_requests, public.bizportal_email_otp_codes RESTART IDENTITY");
   mailByRecipient.clear();
   failMail = false;
+  nextMailGate = null;
 });
 
 afterAll(async () => {
@@ -104,6 +116,8 @@ test("DEV DSN parser pins the actual project and rejects libpq query overrides",
 test("Owner OTP route emails code and commits SHA-bound receipt in isolated PostgreSQL", async () => {
   expect((await request.get("/admin/release-approval/target").set("Host", "sc.travelintrips.co.id").set("Authorization", "Bearer " + owner)).status).toBe(404);
   expect((await request.get("/admin/release-approval/target")).status).toBe(401);
+  expect((await request.get("/admin/release-approval/target").set("Host", "dev.cstlogistic.co.id").set("Authorization", "Bearer " + owner)).status).toBe(404);
+  expect((await request.get("/admin/release-approval/target").set("Host", "dev.cstlogistic.co.id:443").set("Authorization", "Bearer " + owner)).status).toBe(404);
   expect((await request.get("/admin/release-approval/target").set("Host", "dev.cstlogistic.co.id:8443").set("Authorization", "Bearer " + owner)).status).toBe(200);
   expect((await request.get("/admin/release-approval/target").set("Authorization", "Bearer " + admin)).status).toBe(403);
   const sent = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
@@ -117,6 +131,10 @@ test("Owner OTP route emails code and commits SHA-bound receipt in isolated Post
   expect(verified.body.status).toBe("approved");
   expect(verified.body.target.pullRequest).toBe(915);
   expect(verified.body.target.headSha).toBe("ffc291c072556209f07e1d5bfaa1d572a213c769");
+  expect(typeof verified.body.approvalId).toBe("string");
+  expect(verified.body.approvalId).toMatch(/^\d+$/);
+  expect(verified.body.releaseReference).toBe("approval_requests:" + verified.body.approvalId);
+  expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code })).status).toBe(401);
   const otp = await pool.query("SELECT code_hash,attempts,verified_at FROM public.bizportal_email_otp_codes");
   expect(otp.rows).toHaveLength(1);
   expect(otp.rows[0].code_hash).toBeNull();
@@ -191,6 +209,129 @@ test("fifth wrong OTP attempt irreversibly invalidates the code", async () => {
   expect(row.rows[0].code_hash).toBeNull();
   expect(Number(row.rows[0].attempts)).toBe(5);
   expect(Date.parse(row.rows[0].expires_at)).toBeLessThanOrEqual(Date.now());
+});
+
+
+test("deployment tier must be explicitly DEV even when APP_ENV is development", async () => {
+  const previous = process.env.RELEASE_APPROVAL_DEPLOYMENT_TIER;
+  try {
+    process.env.RELEASE_APPROVAL_DEPLOYMENT_TIER = "production";
+    const denied = await request.get("/admin/release-approval/target")
+      .set("Host", "dev.cstlogistic.co.id:8443")
+      .set("Authorization", "Bearer " + owner);
+    expect(denied.status).toBe(404);
+    expect(denied.body.code).toBe("RELEASE_APPROVAL_DEV_DISABLED");
+  } finally {
+    process.env.RELEASE_APPROVAL_DEPLOYMENT_TIER = previous ?? "dev";
+  }
+});
+
+test("Owner revocation is rechecked under a row lock before approval commits", async () => {
+  const sent = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+  expect(sent.status).toBe(202);
+  const code = otpFromMail("owner-test@example.invalid");
+  const blocker = await pool.connect();
+  try {
+    await blocker.query("BEGIN");
+    await blocker.query("UPDATE sport_center.users SET account_status='disabled' WHERE id=1");
+    const pendingVerification = request.post("/admin/release-approval/otp/verify")
+      .set("Authorization", "Bearer " + owner).send({ code });
+    await pool.query("SELECT pg_sleep(0.15)");
+    await blocker.query("COMMIT");
+    const result = await pendingVerification;
+    expect(result.status).toBe(403);
+    expect(result.body.code).toBe("RELEASE_APPROVAL_OWNER_REQUIRED");
+    expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
+  } finally {
+    await blocker.query("ROLLBACK").catch(() => undefined);
+    blocker.release();
+    await pool.query("UPDATE sport_center.users SET account_status='active' WHERE id=1");
+  }
+});
+
+test("OTP expiring while verification waits on its row lock cannot approve", async () => {
+  const sent = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+  expect(sent.status).toBe(202);
+  const code = otpFromMail("owner-test@example.invalid");
+  const otp = await pool.query("SELECT id FROM public.bizportal_email_otp_codes WHERE email='owner-test@example.invalid' ORDER BY id DESC LIMIT 1");
+  const blocker = await pool.connect();
+  try {
+    await blocker.query("BEGIN");
+    await blocker.query("UPDATE public.bizportal_email_otp_codes SET expires_at=clock_timestamp()+interval '100 milliseconds' WHERE id=$1",[otp.rows[0].id]);
+    const pendingVerification = request.post("/admin/release-approval/otp/verify")
+      .set("Authorization", "Bearer " + owner).send({ code });
+    await pool.query("SELECT pg_sleep(0.2)");
+    await blocker.query("COMMIT");
+    const result = await pendingVerification;
+    expect(result.status).toBe(401);
+    expect(result.body.code).toBe("RELEASE_APPROVAL_OTP_INVALID");
+    expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
+    expect((await pool.query("SELECT code_hash FROM public.bizportal_email_otp_codes WHERE id=$1",[otp.rows[0].id])).rows[0].code_hash).toBeNull();
+  } finally {
+    await blocker.query("ROLLBACK").catch(() => undefined);
+    blocker.release();
+  }
+});
+
+test("SMTP waits outside database transactions and a superseded pending email cannot reactivate", async () => {
+  let markStarted!: () => void;
+  let releaseMail!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  const wait = new Promise<void>((resolve) => { releaseMail = resolve; });
+  nextMailGate = {started:markStarted,wait};
+  const firstPromise = request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+  await started;
+  const firstCode = otpFromMail("owner-test@example.invalid");
+  const second = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+  expect(second.status).toBe(202);
+  const secondCode = otpFromMail("owner-test@example.invalid");
+  releaseMail();
+  const first = await firstPromise;
+  expect(first.status).toBe(409);
+  expect(first.body.code).toBe("RELEASE_APPROVAL_OTP_SUPERSEDED");
+  expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: firstCode })).status).toBe(401);
+  expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: secondCode })).status).toBe(200);
+});
+
+test("fourth OTP request within ten minutes is rate limited", async () => {
+  for (let i = 0; i < 3; i++) {
+    const result = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+    expect(result.status).toBe(202);
+  }
+  const denied = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+  expect(denied.status).toBe(409);
+  expect(denied.body.code).toBe("RELEASE_APPROVAL_OTP_RATE_LIMIT");
+  expect((await pool.query("SELECT id FROM public.bizportal_email_otp_codes")).rows).toHaveLength(3);
+});
+
+test("expired unverified OTP hashes are cleared by bounded opportunistic cleanup", async () => {
+  await pool.query(
+    "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at) VALUES('owner-test@example.invalid','test','sport-center-release:Travelintrips/Sport-Center-Admin:915:ffc291c072556209f07e1d5bfaa1d572a213c769',repeat('a',64),0,clock_timestamp()-interval '1 minute')",
+  );
+  const before = await pool.query("SELECT code_hash FROM public.bizportal_email_otp_codes");
+  expect(before.rows[0].code_hash).not.toBeNull();
+  const response = await request.get("/admin/release-approval/target").set("Authorization", "Bearer " + owner);
+  expect(response.status).toBe(200);
+  const after = await pool.query("SELECT code_hash FROM public.bizportal_email_otp_codes");
+  expect(after.rows[0].code_hash).toBeNull();
+});
+
+test("receipt insert failure rolls back OTP consumption so verification can safely retry", async () => {
+  const sent = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+  expect(sent.status).toBe(202);
+  const code = otpFromMail("owner-test@example.invalid");
+  await pool.query("ALTER TABLE public.approval_requests ADD CONSTRAINT reject_release_approval_test CHECK (doc_type <> 'release_approval')");
+  try {
+    const failed = await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code });
+    expect(failed.status).toBe(503);
+    expect((await pool.query("SELECT code_hash,verified_at FROM public.bizportal_email_otp_codes")).rows[0].code_hash).not.toBeNull();
+    expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
+  } finally {
+    await pool.query("ALTER TABLE public.approval_requests DROP CONSTRAINT reject_release_approval_test");
+  }
+  const retry = await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code });
+  expect(retry.status).toBe(200);
+  expect(typeof retry.body.approvalId).toBe("string");
 });
 
 test("schema preflight fails closed on missing columns and non-null OTP hash schema", async () => {
