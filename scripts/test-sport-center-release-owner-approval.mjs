@@ -147,7 +147,8 @@ test("outer route, Owner-only guard and exact DEV host are enforced",()=>{
  assert.match(app,/\/admin\/release-approval/);
  assert.match(app,/getCurrentRole\(\) !== "owner"/);
  assert.match(app,/dev\.cstlogistic\.co\.id/);
- assert.match(nav,/item\.href !== "\/admin\/release-approval" \|\| user\?\.role === "owner"/);
+ assert.match(nav,/item\.href !== "\/admin\/release-approval" \|\| \(user\?\.role === "owner" && isReleaseApprovalDevHost\)/);
+ assert.match(nav,/window\.location\.port === "8443"/);
  assert.match(page,/\/admin\/release-approval\/otp\/request/);
  assert.match(page,/\/admin\/release-approval\/otp\/verify/);
  assert.match(page,/approvalId\?:string/);

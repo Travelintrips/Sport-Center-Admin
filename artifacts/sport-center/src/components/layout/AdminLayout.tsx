@@ -161,6 +161,11 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
   const [isMobileOpen, setIsMobileOpen] = useState(false);
   const { toast } = useToast();
   const previousApprovalCount = useRef<number | null>(null);
+  const isReleaseApprovalDevHost = typeof window !== "undefined" && (
+    window.location.hostname.toLowerCase() === "localhost" ||
+    window.location.hostname.toLowerCase() === "127.0.0.1" ||
+    (window.location.hostname.toLowerCase() === "dev.cstlogistic.co.id" && window.location.port === "8443")
+  );
   
   const queryClient = useQueryClient();
 
@@ -329,7 +334,10 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
                   {group.label}
                 </div>
                 <div className="space-y-0.5">
-                  {group.items.filter((item) => (item.href !== "/admin/user-roles" || String(user?.role) === "owner" || user?.role === "super_admin") && (item.href !== "/admin/release-approval" || user?.role === "owner")).map((item) => {
+                  {group.items.filter((item) =>
+                    (item.href !== "/admin/user-roles" || String(user?.role) === "owner" || user?.role === "super_admin") &&
+                    (item.href !== "/admin/release-approval" || (user?.role === "owner" && isReleaseApprovalDevHost))
+                  ).map((item) => {
                     const isActive = location === item.href || (location === "/admin" && item.href === "/admin/dashboard");
                     const Icon = item.icon;
                     const isDataConn = item.href === "/admin/data-connections";
