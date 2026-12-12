@@ -23,7 +23,7 @@ async function post(path:string,body:Record<string,unknown>):Promise<Result>{
 export default function OwnerReleaseApprovalDev(){
   const [stage,setStage]=useState<Stage>("ready");
   const [otp,setOtp]=useState("");
-  const [approvalId,setApprovalId]=useState<number|null>(null);
+  const [approvalId,setApprovalId]=useState<string|null>(null);
   const [reference,setReference]=useState("");
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
