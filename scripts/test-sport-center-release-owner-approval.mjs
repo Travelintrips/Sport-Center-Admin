@@ -178,8 +178,8 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(realPg,/fixtureConfig/);
  assert.match(dsnUnit,/fixture DSN parser rejects query, fragment, wrong host, wrong database, protocol and port/);
  assert.match(dsnUnit,/fixture%00only/);
- assert.match(helper,/user\.includes\("\\u0000"\)/);
- assert.match(helper,/password\.includes\("\\u0000"\)/);
+ assert.match(dsn,/user\.includes\("\\u0000"\)/);
+ assert.match(dsn,/password\.includes\("\\u0000"\)/);
  assert.match(dsn,/match\[0\] !== raw/);
  assert.match(realPg,/receipt expiry remains exact UTC under alternate TimeZone and DateStyle/);
  assert.match(realPg,/verified_at IS NOT NULL AS is_verified/);
