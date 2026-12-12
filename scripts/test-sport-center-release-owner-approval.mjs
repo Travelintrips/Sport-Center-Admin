@@ -59,9 +59,11 @@ test("only current Owner can request and verify purpose-bound email OTP",()=>{
  assert.match(route,/createHmac\("sha256"/);
  assert.match(route,/expires_at>clock_timestamp\(\)/);
  assert.match(route,/FOR UPDATE/);
- assert.match(route,/date_trunc\('milliseconds',clock_timestamp\(\)\)/);
+ assert.match(route,/WITH decision AS MATERIALIZED/);
+ assert.match(route,/clock_timestamp\(\)/);
  assert.match(route,/verified_at=\$5::timestamptz/);
  assert.match(route,/expires_at>\$5::timestamptz/);
+ assert.match(route,/decision_epoch_ms/);
  assert.match(route,/timestamptzColumns/);
  assert.match(route,/timestamp with time zone/);
  assert.match(route,/RELEASE_APPROVAL_SESSION_INVALID/);
@@ -79,12 +81,15 @@ test("OTP is inactive until email accepted; resend and failures fail closed",()=
  assert.match(route,/expireOtpReservation/);
  assert.match(route,/UPDATE public\.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp\(\) WHERE email=\$1 AND purpose=\$2/);
  assert.match(route,/FOR UPDATE SKIP LOCKED/);
+ assert.match(route,/rollbackAndDiscard/);
+ assert.match(route,/release\(discardClient\)/);
  assert.match(realPg,/SMTP failure persists only an inactive attempt/);
  assert.match(realPg,/resend invalidates the previous code/);
  assert.match(realPg,/fifth wrong OTP attempt irreversibly invalidates the code/);
  assert.match(realPg,/Owner revocation is rechecked under a row lock/);
  assert.match(realPg,/OTP expiring while verification waits on its row lock/);
  assert.match(realPg,/SMTP waits outside database transactions/);
+ assert.match(realPg,/MOCK_SMTP_START_TIMEOUT/);
  assert.match(realPg,/fourth OTP request within ten minutes/);
  assert.match(realPg,/receipt insert failure rolls back OTP consumption/);
  assert.match(realPg,/waitForBlockedQuery/);
@@ -92,6 +97,9 @@ test("OTP is inactive until email accepted; resend and failures fail closed",()=
  assert.match(realPg,/session expiry during Owner row lock wait/);
  assert.match(realPg,/session validity is enforced at the OTP decision after a database lock wait/);
  assert.match(realPg,/rate limited even without a created_at default/);
+ assert.match(realPg,/RELEASE_APPROVAL_FIXTURE_DATABASE_NOT_EMPTY/);
+ assert.match(realPg,/ownsSportCenterSchema/);
+ assert.match(realPg,/standard Owner test sessions are issued by the production auth createToken function/);
  assert.match(realPg,/schema preflight rejects timezone-less verified_at/);
 });
 

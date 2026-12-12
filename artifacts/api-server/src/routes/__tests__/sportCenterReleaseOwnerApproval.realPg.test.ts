@@ -46,8 +46,10 @@ jest.unstable_mockModule("nodemailer", () => ({
 }));
 
 const pool = new Pool({ connectionString: url, max: 2 });
-const session = (userId: number, role: string, expiresInMs = 60_000) => {
-  const data = JSON.stringify({ userId, role, tenantId: null, exp: Date.now() + expiresInMs });
+let createIssuedToken: ((userId: number, role: string, tenantId?: number | null) => string) | undefined;
+const session = (userId: number, role: string, expiresInMs?: number) => {
+  if (expiresInMs === undefined && createIssuedToken) return createIssuedToken(userId, role);
+  const data = JSON.stringify({ userId, role, tenantId: null, exp: Date.now() + (expiresInMs ?? 60_000) });
   return Buffer.from(data).toString("base64") + "." +
     createHmac("sha256", process.env.SESSION_SECRET!).update(data).digest("hex");
 };
@@ -76,12 +78,27 @@ let admin = "";
 let owner2 = "";
 let normalizeReleaseDevDsn: (raw: string) => string;
 
+let ownsSportCenterSchema = false;
+let ownsOtpTable = false;
+let ownsApprovalTable = false;
+
 beforeAll(async () => {
+  const existing = await pool.query(
+    "SELECT to_regnamespace('sport_center') IS NOT NULL AS sport_center_schema,to_regclass('public.bizportal_email_otp_codes') IS NOT NULL AS otp_table,to_regclass('public.approval_requests') IS NOT NULL AS approval_table",
+  );
+  if (existing.rows[0]?.sport_center_schema || existing.rows[0]?.otp_table || existing.rows[0]?.approval_table) {
+    throw new Error("RELEASE_APPROVAL_FIXTURE_DATABASE_NOT_EMPTY");
+  }
   await pool.query("CREATE SCHEMA sport_center");
+  ownsSportCenterSchema = true;
   await pool.query("CREATE TABLE sport_center.users(id integer PRIMARY KEY,email text NOT NULL,role text NOT NULL,account_status text NOT NULL)");
   await pool.query("INSERT INTO sport_center.users VALUES(1,'owner-test@example.invalid','owner','active'),(2,'admin-test@example.invalid','admin','active'),(3,'owner2-test@example.invalid','owner','active')");
   await pool.query("CREATE TABLE public.bizportal_email_otp_codes(id bigserial PRIMARY KEY,email text NOT NULL,request_ip text,purpose text NOT NULL,code_hash text,attempts integer NOT NULL DEFAULT 0,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),verified_at timestamptz)");
+  ownsOtpTable = true;
   await pool.query("CREATE TABLE public.approval_requests(id bigserial PRIMARY KEY,company_id integer NOT NULL,module text NOT NULL,doc_type text NOT NULL,doc_id integer NOT NULL,doc_number text NOT NULL,requested_by text NOT NULL,status text NOT NULL,approved_by text NOT NULL,approved_at timestamptz NOT NULL,approver_role text NOT NULL,approval_type text NOT NULL,metadata jsonb NOT NULL,decided_by text NOT NULL,decided_at timestamptz NOT NULL)");
+  ownsApprovalTable = true;
+  const { createToken } = await import("../../lib/auth.js");
+  createIssuedToken = createToken;
   const require = createRequire(import.meta.url);
   const express = require("express");
   const supertest = require("supertest");
@@ -105,10 +122,22 @@ beforeEach(async () => {
 });
 
 afterAll(async () => {
-  await pool.query("DROP SCHEMA IF EXISTS sport_center CASCADE");
-  await pool.query("DROP TABLE IF EXISTS public.approval_requests CASCADE");
-  await pool.query("DROP TABLE IF EXISTS public.bizportal_email_otp_codes CASCADE");
-  await pool.end();
+  try {
+    if (ownsSportCenterSchema) await pool.query("DROP SCHEMA sport_center CASCADE");
+    if (ownsApprovalTable) await pool.query("DROP TABLE public.approval_requests");
+    if (ownsOtpTable) await pool.query("DROP TABLE public.bizportal_email_otp_codes");
+  } finally {
+    await pool.end();
+  }
+});
+
+
+test("standard Owner test sessions are issued by the production auth createToken function", async () => {
+  expect(createIssuedToken).toBeDefined();
+  const response = await request.get("/admin/release-approval/target")
+    .set("Authorization", "Bearer " + createIssuedToken!(1,"owner"));
+  expect(response.status).toBe(200);
+  expect(response.body.target.pullRequest).toBe(915);
 });
 
 test("DEV DSN parser pins the actual project and rejects libpq query overrides", () => {
@@ -298,28 +327,39 @@ test("OTP expiring while verification waits on its row lock cannot approve", asy
 test("SMTP waits outside database transactions and a superseded pending email cannot reactivate", async () => {
   let markStarted!: () => void;
   let releaseMail!: () => void;
+  let firstPromise: Promise<any> | undefined;
+  let startTimer: ReturnType<typeof setTimeout> | undefined;
   const started = new Promise<void>((resolve) => { markStarted = resolve; });
   const wait = new Promise<void>((resolve) => { releaseMail = resolve; });
   nextMailGate = {started:markStarted,wait};
-  const firstPromise = request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({}).then((response: any) => response);
-  await started;
-  const firstCode = otpFromMail("owner-test@example.invalid");
-  const second = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
-  expect(second.status).toBe(202);
-  const secondCode = otpFromMail("owner-test@example.invalid");
-  releaseMail();
-  const first = await firstPromise;
-  expect(first.status).toBe(409);
-  expect(first.body.code).toBe("RELEASE_APPROVAL_OTP_SUPERSEDED");
-  if (firstCode !== secondCode) {
-    expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: firstCode })).status).toBe(401);
-  } else {
-    const hashes = await pool.query("SELECT code_hash FROM public.bizportal_email_otp_codes ORDER BY id");
-    expect(hashes.rows[0].code_hash).toBeNull();
-    expect(hashes.rows[1].code_hash).not.toBeNull();
+  try {
+    firstPromise = request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({}).then((response: any) => response);
+    await Promise.race([
+      started,
+      new Promise<void>((_resolve,reject) => { startTimer=setTimeout(()=>reject(new Error("MOCK_SMTP_START_TIMEOUT")),3_000); }),
+    ]);
+    const firstCode = otpFromMail("owner-test@example.invalid");
+    const second = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+    expect(second.status).toBe(202);
+    const secondCode = otpFromMail("owner-test@example.invalid");
+    releaseMail();
+    const first = await firstPromise;
+    expect(first.status).toBe(409);
+    expect(first.body.code).toBe("RELEASE_APPROVAL_OTP_SUPERSEDED");
+    if (firstCode !== secondCode) {
+      expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: firstCode })).status).toBe(401);
+    } else {
+      const hashes = await pool.query("SELECT code_hash FROM public.bizportal_email_otp_codes ORDER BY id");
+      expect(hashes.rows[0].code_hash).toBeNull();
+      expect(hashes.rows[1].code_hash).not.toBeNull();
+    }
+    expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: secondCode })).status).toBe(200);
+  } finally {
+    if(startTimer) clearTimeout(startTimer);
+    releaseMail();
+    await firstPromise?.catch(()=>undefined);
   }
-  expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: secondCode })).status).toBe(200);
-});
+}, 15_000);
 
 test("fourth OTP request within ten minutes is rate limited even without a created_at default", async () => {
   await pool.query("ALTER TABLE public.bizportal_email_otp_codes ALTER COLUMN created_at DROP DEFAULT");

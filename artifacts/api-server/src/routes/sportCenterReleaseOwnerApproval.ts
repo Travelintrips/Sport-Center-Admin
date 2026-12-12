@@ -87,6 +87,15 @@ async function assertReleaseApprovalSchema(): Promise<void> {
   }
 }
 
+async function rollbackAndDiscard(client: PoolClient): Promise<boolean> {
+  try {
+    await client.query("ROLLBACK");
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 function pool(): PgPool {
   if (process.env.SUPABASE_DATABASE_URL) throw new Error("RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN");
   if (process.env.NODE_ENV === "test") {
@@ -222,6 +231,7 @@ router.get("/admin/release-approval/target", (_req,res) => {
 async function expireOtpReservation(id: string, email: string): Promise<void> {
   const client = await pool().connect();
   let committed = false;
+  let discardClient = false;
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [email + ":" + TARGET.purpose]);
@@ -232,10 +242,10 @@ async function expireOtpReservation(id: string, email: string): Promise<void> {
     await client.query("COMMIT");
     committed = true;
   } catch (err) {
-    if (!committed) await client.query("ROLLBACK").catch(() => undefined);
+    if (!committed) discardClient = await rollbackAndDiscard(client);
     throw err;
   } finally {
-    client.release();
+    client.release(discardClient);
   }
 }
 
@@ -249,6 +259,7 @@ async function clearExpiredReleaseOtpHashes(): Promise<void> {
 router.post("/admin/release-approval/otp/request", async (req,res) => {
   let reservationClient:PoolClient|null=null;
   let reservationCommitted=false;
+  let reservationDiscardClient=false;
   let email="";
   let code="";
   let otpId="";
@@ -277,11 +288,11 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
     await reservationClient.query("COMMIT");
     reservationCommitted=true;
   } catch(err) {
-    if(reservationClient&&!reservationCommitted) await reservationClient.query("ROLLBACK").catch(()=>undefined);
+    if(reservationClient&&!reservationCommitted) reservationDiscardClient=await rollbackAndDiscard(reservationClient);
     fail(req,res,err);
     return;
   } finally {
-    reservationClient?.release();
+    reservationClient?.release(reservationDiscardClient);
   }
 
   try {
@@ -319,6 +330,7 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
 
   let activationClient:PoolClient|null=null;
   let activationCommitted=false;
+  let activationDiscardClient=false;
   try {
     activationClient=await pool().connect();
     await activationClient.query("BEGIN");
@@ -332,16 +344,17 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
     activationCommitted=true;
     res.status(202).json({status:"otp_sent",expiresInSeconds:300,target:TARGET});
   } catch(err) {
-    if(activationClient&&!activationCommitted) await activationClient.query("ROLLBACK").catch(()=>undefined);
+    if(activationClient&&!activationCommitted) activationDiscardClient=await rollbackAndDiscard(activationClient);
     fail(req,res,err);
   } finally {
-    activationClient?.release();
+    activationClient?.release(activationDiscardClient);
   }
 });
 
 router.post("/admin/release-approval/otp/verify", async (req,res) => {
   let client:PoolClient|null=null;
   let committed=false;
+  let discardClient=false;
   try {
     const code=req.body?.code;
     if(typeof code!=="string"||! /^\d{6}$/.test(code)){res.status(400).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;}
@@ -362,40 +375,49 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
       [email,TARGET.purpose],
     );
     const otp=found.rows[0];
-    // All approval locks are held before taking this single database decision instant.
-    const decision=await client.query("SELECT date_trunc('milliseconds',clock_timestamp()) AS decided_at");
-    const decisionTime=new Date(decision.rows[0]?.decided_at);
-    if(!Number.isFinite(decisionTime.getTime())) throw new Error("RELEASE_APPROVAL_DECISION_TIME_INVALID");
+    // All approval locks are held before taking one full-precision database decision instant.
+    const decision=await client.query(
+      "WITH decision AS MATERIALIZED (SELECT clock_timestamp() AS decided_at) SELECT decided_at::text AS decided_at,floor(extract(epoch FROM decided_at)*1000)::bigint AS decision_epoch_ms FROM decision",
+    );
+    const decisionAt=String(decision.rows[0]?.decided_at??"");
+    const decisionEpochMs=Number(decision.rows[0]?.decision_epoch_ms);
+    if(!decisionAt||!Number.isSafeInteger(decisionEpochMs)) throw new Error("RELEASE_APPROVAL_DECISION_TIME_INVALID");
     const sessionExpiresAt=Number((req as any).user?.exp);
-    if(!Number.isSafeInteger(sessionExpiresAt)||sessionExpiresAt<=decisionTime.getTime()) throw new Error("RELEASE_APPROVAL_SESSION_INVALID");
+    if(!Number.isSafeInteger(sessionExpiresAt)||sessionExpiresAt<=decisionEpochMs) throw new Error("RELEASE_APPROVAL_SESSION_INVALID");
     const expectedHash=purposeHash(email,code);
     if(!otp||!matches(String(otp.code_hash??""),expectedHash)){
       if(otp){
-        await client.query(
+        const attemptUpdate=await client.query(
           "UPDATE public.bizportal_email_otp_codes SET attempts=LEAST(attempts+1,5),code_hash=CASE WHEN attempts+1>=5 THEN NULL ELSE code_hash END,expires_at=CASE WHEN attempts+1>=5 THEN $4::timestamptz ELSE expires_at END WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND attempts<5 AND expires_at>$4::timestamptz AND code_hash IS NOT NULL",
-          [otp.id,email,TARGET.purpose,decisionTime],
+          [otp.id,email,TARGET.purpose,decisionAt],
         );
+        if(attemptUpdate.rowCount===0){
+          await client.query(
+            "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=$4::timestamptz WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND code_hash IS NOT NULL AND expires_at<=$4::timestamptz",
+            [otp.id,email,TARGET.purpose,decisionAt],
+          );
+        }
       }
       await client.query("COMMIT"); committed=true;
       res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
     }
     const consumed=await client.query(
-      "UPDATE public.bizportal_email_otp_codes SET verified_at=$5::timestamptz,code_hash=NULL WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND attempts<5 AND expires_at>$5::timestamptz AND code_hash=$4 RETURNING id::text AS id,verified_at",
-      [otp.id,email,TARGET.purpose,expectedHash,decisionTime],
+      "UPDATE public.bizportal_email_otp_codes SET verified_at=$5::timestamptz,code_hash=NULL WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND attempts<5 AND expires_at>$5::timestamptz AND code_hash=$4 RETURNING id::text AS id,verified_at::text AS verified_at,(verified_at+interval '30 minutes')::text AS receipt_expires_at",
+      [otp.id,email,TARGET.purpose,expectedHash,decisionAt],
     );
     if(consumed.rows.length!==1){
       await client.query(
-        "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp() WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND expires_at<=clock_timestamp()",
-        [otp.id,email,TARGET.purpose],
+        "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=$4::timestamptz WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND expires_at<=$4::timestamptz",
+        [otp.id,email,TARGET.purpose,decisionAt],
       );
       await client.query("COMMIT"); committed=true;
       res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
     }
-    if(new Date(consumed.rows[0].verified_at).getTime()!==decisionTime.getTime()) throw new Error("RELEASE_APPROVAL_DECISION_TIME_INVALID");
-    const expiresAt=new Date(decisionTime.getTime()+30*60*1000).toISOString();
+    const expiresAt=String(consumed.rows[0].receipt_expires_at??"");
+    if(!expiresAt) throw new Error("RELEASE_APPROVAL_DECISION_TIME_INVALID");
     const duplicate=await client.query(
-      "SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='release_approval' AND doc_id=$1 AND status='approved' AND metadata->>'repository'=$2 AND metadata->>'head_sha'=$3 AND (metadata->>'expires_at_utc')::timestamptz>clock_timestamp() LIMIT 1",
-      [TARGET.pullRequest,TARGET.repository,TARGET.headSha],
+      "SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='release_approval' AND doc_id=$1 AND status='approved' AND metadata->>'repository'=$2 AND metadata->>'head_sha'=$3 AND (metadata->>'expires_at_utc')::timestamptz>$4::timestamptz LIMIT 1",
+      [TARGET.pullRequest,TARGET.repository,TARGET.headSha,decisionAt],
     );
     if(duplicate.rows.length){
       await client.query("UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp() WHERE email=$1 AND purpose=$2 AND id<>$3 AND verified_at IS NULL",[email,TARGET.purpose,otp.id]);
@@ -417,15 +439,15 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
     };
     const saved=await client.query(
       "INSERT INTO public.approval_requests(company_id,module,doc_type,doc_id,doc_number,requested_by,status,approved_by,approved_at,approver_role,approval_type,metadata,decided_by,decided_at) VALUES(1,'sport_center','release_approval',$1,$2,$3,'approved',$3,$5,$4,'signed_email_otp',$6::jsonb,$3,$5) RETURNING id::text AS id",
-      [TARGET.pullRequest,"SC-RELEASE-PR"+TARGET.pullRequest+"-"+TARGET.headSha.slice(0,8),email,role,decisionTime,JSON.stringify(metadata)],
+      [TARGET.pullRequest,"SC-RELEASE-PR"+TARGET.pullRequest+"-"+TARGET.headSha.slice(0,8),email,role,decisionAt,JSON.stringify(metadata)],
     );
     const approvalId=String(saved.rows[0]?.id??"");
     if(!/^\d+$/.test(approvalId)) throw new Error("RELEASE_APPROVAL_RECEIPT_PERSIST_FAILED");
     await client.query("COMMIT"); committed=true;
     res.json({status:"approved",approvalId,releaseReference:"approval_requests:"+approvalId,target:TARGET,expiresInSeconds:1800});
   } catch(err) {
-    if(client&&!committed) await client.query("ROLLBACK").catch(()=>undefined);
+    if(client&&!committed) discardClient=await rollbackAndDiscard(client);
     fail(req,res,err);
-  } finally { client?.release(); }
+  } finally { client?.release(discardClient); }
 });
 export default router;
