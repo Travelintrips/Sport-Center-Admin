@@ -1,5 +1,6 @@
 import { jest, beforeAll, afterAll, test, expect } from "@jest/globals";
 import { createHmac } from "node:crypto";
+import { createRequire } from "node:module";
 import { Pool } from "pg";
 const url=process.env.RELEASE_APPROVAL_TEST_DATABASE_URL;
 if(!url||!/^postgres(?:ql)?:\/\/[^@/]+@127\.0\.0\.1:\d+\/release_approval_ci(?:\?|$)/.test(url))throw Error("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
@@ -19,7 +20,7 @@ beforeAll(async()=>{
  await pool.query("CREATE TABLE public.bizportal_email_otp_codes(id bigserial PRIMARY KEY,email text NOT NULL,request_ip text,purpose text NOT NULL,code_hash text,attempts integer NOT NULL DEFAULT 0,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),verified_at timestamptz)");
  await pool.query("CREATE TABLE public.approval_requests(id bigserial PRIMARY KEY,company_id integer NOT NULL,module text NOT NULL,doc_type text NOT NULL,doc_id integer NOT NULL,doc_number text NOT NULL,requested_by text NOT NULL,status text NOT NULL,approved_by text NOT NULL,approved_at timestamptz NOT NULL,approver_role text NOT NULL,approval_type text NOT NULL,metadata jsonb NOT NULL,decided_by text NOT NULL,decided_at timestamptz NOT NULL)");
  owner=token(1,"owner");admin=token(2,"admin");
- const {default:express}=await import("express");const {default:supertest}=await import("supertest");const {default:router}=await import("../sportCenterReleaseOwnerApproval.js");const app=express();app.use(express.json());app.use((req:any,_res:any,next:any)=>{req.log={error:()=>undefined};next();});app.use(router);request=supertest(app);
+ const require=createRequire(import.meta.url);const express=require("express");const supertest=require("supertest");const {default:router}=await import("../sportCenterReleaseOwnerApproval.js");const app=express();app.use(express.json());app.use((req:any,_res:any,next:any)=>{req.log={error:()=>undefined};next();});app.use(router);request=supertest(app);
 },30000);
 afterAll(async()=>{await pool.end();});
 test("Owner OTP route emails code and commits SHA-bound receipt in isolated PostgreSQL",async()=>{
