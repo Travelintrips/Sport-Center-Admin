@@ -397,7 +397,9 @@ test("SMTP waits outside database transactions and a superseded pending email ca
   let markStarted!: () => void;
   let releaseMail!: () => void;
   let firstPromise: Promise<PromiseSettledResult<any>[]> | undefined;
+  let secondPromise: Promise<PromiseSettledResult<any>[]> | undefined;
   let startTimer: ReturnType<typeof setTimeout> | undefined;
+  let secondTimer: ReturnType<typeof setTimeout> | undefined;
   const started = new Promise<void>((resolve) => { markStarted = resolve; });
   const wait = new Promise<void>((resolve) => { releaseMail = resolve; });
   nextMailGate = {started:markStarted,wait};
@@ -410,7 +412,19 @@ test("SMTP waits outside database transactions and a superseded pending email ca
       new Promise<void>((_resolve,reject) => { startTimer=setTimeout(()=>reject(new Error("MOCK_SMTP_START_TIMEOUT")),3_000); }),
     ]);
     const firstCode = otpFromMail("owner-test@example.invalid");
-    const second = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+    secondPromise = Promise.allSettled([
+      request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({}).then((response: any) => response),
+    ]);
+    const secondResult = await Promise.race([
+      secondPromise.then((outcomes) => ({ completed: true as const, outcomes })),
+      new Promise<{completed:false}>((resolve) => {
+        secondTimer = setTimeout(() => resolve({completed:false}), 3_000);
+      }),
+    ]);
+    if (!secondResult.completed) throw new Error("SMTP_SECOND_REQUEST_BLOCKED_BY_PENDING_SEND");
+    const [secondOutcome] = secondResult.outcomes;
+    if (secondOutcome.status === "rejected") throw secondOutcome.reason;
+    const second = secondOutcome.value;
     expect(second.status).toBe(202);
     const secondCode = otpFromMail("owner-test@example.invalid");
     releaseMail();
@@ -429,8 +443,10 @@ test("SMTP waits outside database transactions and a superseded pending email ca
     expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: secondCode })).status).toBe(200);
   } finally {
     if(startTimer) clearTimeout(startTimer);
+    if(secondTimer) clearTimeout(secondTimer);
     releaseMail();
     if (firstPromise) await firstPromise;
+    if (secondPromise) await secondPromise;
   }
 }, 15_000);
 

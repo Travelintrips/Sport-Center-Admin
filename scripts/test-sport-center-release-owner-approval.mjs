@@ -201,6 +201,9 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(realPg,/if \(outcome\.status === "rejected"\) throw outcome\.reason/);
  assert.match(realPg,/if \(pendingVerification\) await pendingVerification/);
  assert.match(realPg,/if \(firstPromise\) await firstPromise/);
+ assert.match(realPg,/SMTP_SECOND_REQUEST_BLOCKED_BY_PENDING_SEND/);
+ assert.match(realPg,/if \(secondPromise\) await secondPromise/);
+ assert.match(realPg,/secondTimer = setTimeout/);
  assert.match(realPg,/encodeURIComponent\(control\)/);
  assert.match(realPg,/DROP SCHEMA sport_center RESTRICT/);
 });
