@@ -7,6 +7,13 @@ param(
 )
 $ErrorActionPreference='Stop'
 $checks=[ordered]@{}
+function Get-X904FileSha256 {
+ param([Parameter(Mandatory=$true)][string]$Path)
+ $stream=[System.IO.File]::OpenRead($Path)
+ $sha=[System.Security.Cryptography.SHA256]::Create()
+ try { return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-','') }
+ finally { $sha.Dispose(); $stream.Dispose() }
+}
 $stage='resolve_paths'
 try {
  $u=Join-Path $GatewayRoot 'migration\x904-almano-prod-sync.mjs'
@@ -22,9 +29,9 @@ try {
  $checks['wrapper_file_exists']=(Test-Path -LiteralPath $w -PathType Leaf)
  $checks['env_file_exists']=(Test-Path -LiteralPath $envFile -PathType Leaf)
  $stage='verify_uploader_hash'
- if($checks['uploader_file_exists']){$checks['uploader_baseline_hash']=((Get-FileHash -LiteralPath $u -Algorithm SHA256).Hash -eq $ExpectedUploaderSha256)}else{$checks['uploader_baseline_hash']=$false}
+ if($checks['uploader_file_exists']){$checks['uploader_baseline_hash']=((Get-X904FileSha256 -Path $u) -eq $ExpectedUploaderSha256)}else{$checks['uploader_baseline_hash']=$false}
  $stage='verify_wrapper_hash'
- if($checks['wrapper_file_exists']){$checks['wrapper_baseline_hash']=((Get-FileHash -LiteralPath $w -Algorithm SHA256).Hash -eq $ExpectedWrapperSha256)}else{$checks['wrapper_baseline_hash']=$false}
+ if($checks['wrapper_file_exists']){$checks['wrapper_baseline_hash']=((Get-X904FileSha256 -Path $w) -eq $ExpectedWrapperSha256)}else{$checks['wrapper_baseline_hash']=$false}
  $checks['helper_absent']= !(Test-Path -LiteralPath $helper)
  $checks['marker_helper_absent']= !(Test-Path -LiteralPath $markerHelper)
  $checks['device_auth_helper_absent']= !(Test-Path -LiteralPath $deviceAuthHelper)
@@ -46,6 +53,8 @@ try {
  $out|ConvertTo-Json -Depth 5
  if (!$pass){exit 2};exit 0
 } catch {
- [ordered]@{release_preflight='NO_GO';reason='MISSING_OR_INVALID_BASELINE';failure_stage=$stage;checks=$checks}|ConvertTo-Json -Depth 5
+ $failureMessage=([string]$_.Exception.Message -replace '[\r\n\t]+',' ').Trim()
+ if($failureMessage.Length -gt 160){$failureMessage=$failureMessage.Substring(0,160)}
+ [ordered]@{release_preflight='NO_GO';reason='MISSING_OR_INVALID_BASELINE';failure_stage=$stage;failure_message=$failureMessage;checks=$checks}|ConvertTo-Json -Depth 5
  exit 2
 }
