@@ -164,7 +164,7 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(route,/metadataType/);
  assert.match(realPg,/parseReleaseApprovalTestDsn/);
  assert.match(realPg,/fixtureConfig/);
- assert.match(realPg,/release_approval_ci/);
+ assert.match(dsn,/database: "release_approval_ci"/);
  assert.match(realPg,/schema preflight fails closed on missing columns and non-null OTP hash schema/);
  assert.match(realPg,/ALTER TABLE public\.bizportal_email_otp_codes ALTER COLUMN code_hash SET NOT NULL/);
  assert.match(realPg,/ALTER TABLE public\.approval_requests DROP COLUMN approver_role/);
