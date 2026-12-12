@@ -235,7 +235,7 @@ test("Owner revocation is rechecked under a row lock before approval commits", a
     await blocker.query("BEGIN");
     await blocker.query("UPDATE sport_center.users SET account_status='disabled' WHERE id=1");
     const pendingVerification = request.post("/admin/release-approval/otp/verify")
-      .set("Authorization", "Bearer " + owner).send({ code });
+      .set("Authorization", "Bearer " + owner).send({ code }).then((response: any) => response);
     await pool.query("SELECT pg_sleep(0.15)");
     await blocker.query("COMMIT");
     const result = await pendingVerification;
@@ -259,7 +259,7 @@ test("OTP expiring while verification waits on its row lock cannot approve", asy
     await blocker.query("BEGIN");
     await blocker.query("UPDATE public.bizportal_email_otp_codes SET expires_at=clock_timestamp()+interval '100 milliseconds' WHERE id=$1",[otp.rows[0].id]);
     const pendingVerification = request.post("/admin/release-approval/otp/verify")
-      .set("Authorization", "Bearer " + owner).send({ code });
+      .set("Authorization", "Bearer " + owner).send({ code }).then((response: any) => response);
     await pool.query("SELECT pg_sleep(0.2)");
     await blocker.query("COMMIT");
     const result = await pendingVerification;
@@ -279,7 +279,7 @@ test("SMTP waits outside database transactions and a superseded pending email ca
   const started = new Promise<void>((resolve) => { markStarted = resolve; });
   const wait = new Promise<void>((resolve) => { releaseMail = resolve; });
   nextMailGate = {started:markStarted,wait};
-  const firstPromise = request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+  const firstPromise = request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({}).then((response: any) => response);
   await started;
   const firstCode = otpFromMail("owner-test@example.invalid");
   const second = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});

@@ -368,6 +368,10 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
       [otp.id,email,TARGET.purpose,expectedHash],
     );
     if(consumed.rows.length!==1){
+      await client.query(
+        "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp() WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND expires_at<=clock_timestamp()",
+        [otp.id,email,TARGET.purpose],
+      );
       await client.query("COMMIT"); committed=true;
       res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
     }
