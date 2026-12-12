@@ -37,6 +37,9 @@ test("fixture DSN parser rejects query, fragment, wrong host, wrong database, pr
     valid.replace("fixture-only","fixture%00only"),
     valid.replace("fixture-only","fixture%0Aonly"),
     valid.replace("fixture-only","fixture%7Fonly"),
+    valid.replace("fixture-only","fixture\nonly"),
+    valid.replace("fixture-only","fixture\ronly"),
+    valid.replace("fixture-only","fixture\tonly"),
     valid.replace("://postgres:","://postgres%0Aadmin:"),
     "postgresql://postgres:fixture-only?host=127.0.0.1:5432/release_approval_ci",
   ]) {

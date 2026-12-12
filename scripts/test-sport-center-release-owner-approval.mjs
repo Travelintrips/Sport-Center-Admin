@@ -187,6 +187,7 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(dsn,/hasControlCharacter\.test\(user\)/);
  assert.match(dsn,/hasControlCharacter\.test\(password\)/);
  assert.match(route,/hasControlCharacter\.test\(username\)/);
+ assert.match(route,/\[\\u0000-\\u001F\\u007F\]\.test\(raw\)/);
  assert.match(dsn,/match\[0\] !== raw/);
  assert.match(realPg,/receipt expiry remains exact UTC under alternate TimeZone and DateStyle/);
  assert.match(realPg,/verified_at IS NOT NULL AS is_verified/);
@@ -196,5 +197,7 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(realPg,/otp\.verified_at=approval\.approved_at AND approval\.approved_at=approval\.decided_at/);
  assert.match(realPg,/\.\\d\{6\}Z\$/);
  assert.match(realPg,/schema preflight rejects reduced timestamp precision/);
+ assert.match(realPg,/Promise\.allSettled\(pendingRequests\)/);
+ assert.match(realPg,/await pendingVerification\?\.catch/);
  assert.match(realPg,/DROP SCHEMA sport_center RESTRICT/);
 });

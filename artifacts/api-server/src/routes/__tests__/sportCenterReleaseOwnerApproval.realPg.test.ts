@@ -179,6 +179,11 @@ test("DEV DSN parser pins the actual project and rejects libpq query overrides",
   expect(() => normalizeReleaseDevDsn(raw.replace("sslmode=require", "sslmode=disable"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture%00only"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture%0Aonly"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture\nonly"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture\ronly"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture\tonly"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  expect(() => normalizeReleaseDevDsn(raw.replace("://postgres:", "://postgres\nadmin:"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  expect(() => normalizeReleaseDevDsn(raw.replace("://postgres:", "://postgres\tadmin:"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
 });
 
 test("Owner OTP route emails code and commits SHA-bound receipt in isolated PostgreSQL", async () => {
@@ -228,16 +233,19 @@ test("concurrent approvals remain single-receipt under a REPEATABLE READ databas
   const firstCode = otpFromMail("owner-test@example.invalid");
   const secondCode = otpFromMail("owner2-test@example.invalid");
   const blocker = await pool.connect();
+  let pendingRequests: Promise<any>[] = [];
   let pending: Promise<any[]> | undefined;
   let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["release-target:Travelintrips/Sport-Center-Admin:915:ffc291c072556209f07e1d5bfaa1d572a213c769"]);
     const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
-    pending = Promise.all([
+    pendingRequests = [
       request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: firstCode }),
       request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner2).send({ code: secondCode }),
-    ]);
+    ];
+    pendingRequests.forEach((promise) => { void promise.catch(() => undefined); });
+    pending = Promise.all(pendingRequests);
     await waitForBlockedQuery("%pg_advisory_xact_lock(hashtext($1))%", blockerPid, 3_000, 2);
     await blocker.query("COMMIT");
     const results = await pending;
@@ -250,7 +258,7 @@ test("concurrent approvals remain single-receipt under a REPEATABLE READ databas
   } finally {
     try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
     blocker.release(discardBlocker);
-    await pending?.catch(()=>undefined);
+    await Promise.allSettled(pendingRequests);
   }
 });
 
@@ -321,12 +329,13 @@ test("Owner revocation is rechecked under a row lock before approval commits", a
   expect(sent.status).toBe(202);
   const code = otpFromMail("owner-test@example.invalid");
   const blocker = await pool.connect();
+  let pendingVerification: Promise<any> | undefined;
   let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("UPDATE sport_center.users SET account_status='disabled' WHERE id=1");
     const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
-    const pendingVerification = request.post("/admin/release-approval/otp/verify")
+    pendingVerification = request.post("/admin/release-approval/otp/verify")
       .set("Authorization", "Bearer " + owner).send({ code }).then((response: any) => response);
     await waitForBlockedQuery("%sport_center.users%FOR UPDATE%", blockerPid);
     await blocker.query("COMMIT");
@@ -337,6 +346,7 @@ test("Owner revocation is rechecked under a row lock before approval commits", a
   } finally {
     try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
     blocker.release(discardBlocker);
+    await pendingVerification?.catch(()=>undefined);
     await pool.query("UPDATE sport_center.users SET account_status='active' WHERE id=1");
   }
 });
@@ -347,12 +357,13 @@ test("OTP expiring while verification waits on its row lock cannot approve", asy
   const code = otpFromMail("owner-test@example.invalid");
   const otp = await pool.query("SELECT id FROM public.bizportal_email_otp_codes WHERE email='owner-test@example.invalid' ORDER BY id DESC LIMIT 1");
   const blocker = await pool.connect();
+  let pendingVerification: Promise<any> | undefined;
   let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("UPDATE public.bizportal_email_otp_codes SET expires_at=clock_timestamp()+interval '3 seconds' WHERE id=$1",[otp.rows[0].id]);
     const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
-    const pendingVerification = request.post("/admin/release-approval/otp/verify")
+    pendingVerification = request.post("/admin/release-approval/otp/verify")
       .set("Authorization", "Bearer " + owner).send({ code }).then((response: any) => response);
     await waitForBlockedQuery("%SELECT id::text AS id,code_hash,attempts FROM public.bizportal_email_otp_codes%FOR UPDATE%", blockerPid);
     await blocker.query("SELECT pg_sleep(3.1)");
@@ -365,6 +376,7 @@ test("OTP expiring while verification waits on its row lock cannot approve", asy
   } finally {
     try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
     blocker.release(discardBlocker);
+    await pendingVerification?.catch(()=>undefined);
   }
 }, 15_000);
 
@@ -460,12 +472,13 @@ test("session expiry during Owner row lock wait is rejected at decision time", a
   const code = otpFromMail("owner-test@example.invalid");
   const expiringOwner = session(1, "owner", 5_000);
   const blocker = await pool.connect();
+  let pendingVerification: Promise<any> | undefined;
   let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("UPDATE sport_center.users SET email=email WHERE id=1");
     const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
-    const pendingVerification = request.post("/admin/release-approval/otp/verify")
+    pendingVerification = request.post("/admin/release-approval/otp/verify")
       .set("Authorization", "Bearer " + expiringOwner).send({ code }).then((response: any) => response);
     await waitForBlockedQuery("%sport_center.users%FOR UPDATE%", blockerPid);
     await blocker.query("SELECT pg_sleep(5.1)");
@@ -477,6 +490,7 @@ test("session expiry during Owner row lock wait is rejected at decision time", a
   } finally {
     try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
     blocker.release(discardBlocker);
+    await pendingVerification?.catch(()=>undefined);
   }
 }, 15_000);
 

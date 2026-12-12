@@ -29,6 +29,7 @@ function isApprovedDevHost(req: Request): boolean {
     host === "127.0.0.1" || /^127\.0\.0\.1:\d+$/.test(host);
 }
 export function normalizeReleaseDevDsn(raw: string): string {
+  if (/[\u0000-\u001F\u007F]/.test(raw)) throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   let uri: URL;
   try { uri = new URL(raw); } catch { throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH"); }
   const projectRef = "xssrfshdrtdfupgqwfdw";
