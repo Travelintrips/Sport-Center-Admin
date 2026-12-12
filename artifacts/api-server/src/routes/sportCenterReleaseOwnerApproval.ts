@@ -1,12 +1,12 @@
-import { Router, type Request } from "express";
+import { Router, type Request, type Response, type NextFunction } from "express";
 import crypto from "node:crypto";
 import nodemailer from "nodemailer";
 import pg from "pg";
-import { roleMiddleware } from "../lib/auth";
+import { verifyToken } from "../lib/auth";
 import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail";
 
 const router = Router();
-const ownerOnly = roleMiddleware("owner");
+
 const TARGET = Object.freeze({
   repository: "Travelintrips/Sport-Center-Admin",
   pullRequest: 915,
@@ -58,6 +58,33 @@ async function currentOwnerEmail(req: Request): Promise<{email:string;role:strin
     }
     return {email,role};
   } finally { client.release(); }
+}
+function ownerOnly(req: Request, res: Response, next: NextFunction): void {
+  const authHeader = req.headers.authorization;
+  const rawToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
+  const payload = rawToken ? verifyToken(rawToken) : null;
+  if (!payload) { res.status(401).json({code:"RELEASE_APPROVAL_SESSION_INVALID"}); return; }
+  let client: pg.PoolClient | null = null;
+  void (async () => {
+    try {
+      client = await pool().connect();
+      const result = await client.query(
+        "SELECT role::text AS role,account_status FROM sport_center.users WHERE id=$1 LIMIT 1",
+        [payload.userId],
+      );
+      const account = result.rows[0];
+      if (!account || String(account.role ?? "").toLowerCase() !== "owner" ||
+          String(account.account_status ?? "").toLowerCase() !== "active" ||
+          String(payload.role ?? "").toLowerCase() !== "owner") {
+        res.status(403).json({code:"RELEASE_APPROVAL_OWNER_REQUIRED"}); return;
+      }
+      (req as any).user = payload;
+      next();
+    } catch (err) {
+      req.log?.error?.({code:err instanceof Error && err.message.startsWith("RELEASE_APPROVAL_")?err.message:"DATABASE_UNAVAILABLE"},"Owner release DEV authentication failed");
+      res.status(503).json({code:"RELEASE_APPROVAL_DEV_AUTH_UNAVAILABLE"});
+    } finally { client?.release(); }
+  })();
 }
 function fail(req:Request,res:any,err:unknown):void {
   const code = err instanceof Error ? err.message : "";

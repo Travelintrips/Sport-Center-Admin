@@ -168,6 +168,9 @@ jobs:
       - name: Verify Issue 886 Owner OTP issuance route is strictly DEV and purpose scoped
         run: node --test scripts/test-posted-correction-owner-otp-api-886.mjs
 
+      - name: Verify Sport Center PR 915 Owner release approval is DEV-only and SHA-bound
+        run: node --test scripts/test-sport-center-release-owner-approval.mjs
+
       - name: Verify Issue 886 Owner correction page requires explicit OTP and DEV execution
         run: node --test scripts/test-qris-correction-dev-page-886.mjs
 
