@@ -8,7 +8,7 @@ process.env.SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED="true";
 process.env.SESSION_SECRET="isolated-release-approval-test-session-secret-000000000000000000";
 process.env.SMTP_FROM="sport-center-test@example.invalid";process.env.SMTP_USER="isolated-test";process.env.SMTP_PASS="isolated-test-only";process.env.SMTP_HOST="127.0.0.1";process.env.SMTP_PORT="2525";process.env.SUPABASE_DATABASE_URL="";
 let mail:any=null;
-jest.unstable_mockModule("nodemailer",()=>({default:{createTransport:()=>({sendMail:async(m:any)=>{mail=m;return{accepted:[m.to]};},close:()=>undefined})}}));
+jest.unstable_mockModule("nodemailer",()=>({createTransport:()=>({sendMail:async(m:any)=>{mail=m;return{accepted:[m.to]};},close:()=>undefined})}));
 const pool=new Pool({connectionString:url,max:2});
 const token=(id:number,role:string)=>{const data=JSON.stringify({userId:id,role,tenantId:null,exp:Date.now()+60000});return Buffer.from(data).toString("base64")+"."+createHmac("sha256",process.env.SESSION_SECRET!).update(data).digest("hex");};
 let request:any;let owner="";let admin="";

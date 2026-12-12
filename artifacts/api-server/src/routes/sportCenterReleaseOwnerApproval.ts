@@ -1,9 +1,8 @@
 import { Router, type Request, type Response, type NextFunction } from "express";
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
-import nodemailer from "nodemailer";
+import * as nodemailer from "nodemailer";
 import { Pool, type Pool as PgPool, type PoolClient } from "pg";
 import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail";
-import { normalizeCstDevTransactionPooler } from "../../scripts/cst-dev-connection.mjs";
 
 const router = Router();
 
@@ -22,6 +21,21 @@ function enabled(): boolean {
     (process.env.NODE_ENV === "development" ||
       (process.env.NODE_ENV === "test" && Boolean(process.env.RELEASE_APPROVAL_TEST_DATABASE_URL)));
 }
+function normalizeReleaseDevDsn(raw: string): string {
+  let uri: URL;
+  try { uri = new URL(raw); } catch { throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH"); }
+  const projectRef = "xssrfshdrtdfupgqwfdw";
+  const sharedHost = "aws-1-ap-southeast-2.pooler.supabase.com";
+  const password = decodeURIComponent(uri.password);
+  if (/YOUR[-_ ]?(?:DATABASE[-_ ]?)?PASSWORD|YOUR_PASSWORD|\[.*PASSWORD.*\]/i.test(password)) throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  const shared = uri.hostname === sharedHost && decodeURIComponent(uri.username) === `postgres.${projectRef}` && ["5432","6543"].includes(uri.port);
+  const dedicated = uri.hostname === `db.${projectRef}.supabase.co` && decodeURIComponent(uri.username) === "postgres" && uri.port === "6543";
+  if (!["postgres:","postgresql:"].includes(uri.protocol) || !uri.password || uri.pathname !== "/postgres" || !(shared || dedicated) || uri.hash) throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  uri.hostname = sharedHost;
+  uri.username = `postgres.${projectRef}`;
+  uri.port = "6543";
+  return uri.toString();
+}
 function pool(): PgPool {
   if (process.env.SUPABASE_DATABASE_URL) throw new Error("RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN");
   if (process.env.NODE_ENV === "test") {
@@ -37,7 +51,7 @@ function pool(): PgPool {
   if (!raw) throw new Error("RELEASE_APPROVAL_DEV_DATABASE_UNAVAILABLE");
   let connectionString: string;
   try {
-    connectionString = normalizeCstDevTransactionPooler(raw).connectionString;
+    connectionString = normalizeReleaseDevDsn(raw);
   } catch {
     throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   }

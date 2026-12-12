@@ -13,7 +13,8 @@ test("release approval is default-off and strictly DEV gated",()=>{
  assert.match(route,/SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED === "true"/);
  assert.match(route,/SUPABASE_DATABASE_URL_DEV/);
  assert.match(route,/RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN/);
- assert.match(route,/normalizeCstDevTransactionPooler\(raw\)/);
+ assert.match(route,/normalizeReleaseDevDsn\(raw\)/);
+ assert.match(route,/aws-1-ap-southeast-2\.pooler\.supabase\.com/);
  assert.match(route,/RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN/);
 });
 test("approval target is immutable and bound to PR 915 SHA",()=>{
