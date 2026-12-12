@@ -171,6 +171,7 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(realPg,/parseReleaseApprovalTestDsn/);
  assert.match(realPg,/fixtureConfig/);
  assert.match(dsnUnit,/fixture DSN parser rejects query, fragment, wrong host, wrong database, protocol and port/);
+ assert.match(dsn,/match\[0\] !== raw/);
  assert.match(realPg,/receipt expiry remains exact UTC under alternate TimeZone and DateStyle/);
  assert.match(realPg,/schema preflight rejects reduced timestamp precision/);
  assert.match(realPg,/DROP SCHEMA sport_center RESTRICT/);

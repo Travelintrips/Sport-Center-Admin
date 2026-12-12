@@ -82,6 +82,7 @@ let normalizeReleaseDevDsn: (raw: string) => string;
 
 let ownsSportCenterSchema = false;
 let ownsIsolationOverride = false;
+let previousDbIsolation: string | null = null;
 let ownsUsersTable = false;
 let ownsOtpTable = false;
 let ownsApprovalTable = false;
@@ -103,6 +104,13 @@ beforeAll(async () => {
   ownsOtpTable = true;
   await pool.query("CREATE TABLE public.approval_requests(id bigserial PRIMARY KEY,company_id integer NOT NULL,module text NOT NULL,doc_type text NOT NULL,doc_id integer NOT NULL,doc_number text NOT NULL,requested_by text NOT NULL,status text NOT NULL,approved_by text NOT NULL,approved_at timestamptz NOT NULL,approver_role text NOT NULL,approval_type text NOT NULL,metadata jsonb NOT NULL,decided_by text NOT NULL,decided_at timestamptz NOT NULL)");
   ownsApprovalTable = true;
+  const priorIsolation = await pool.query(
+    "SELECT split_part(cfg.setting,'=',2) AS value FROM pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) AS cfg(setting) WHERE s.setdatabase=(SELECT oid FROM pg_database WHERE datname=current_database()) AND s.setrole=0 AND cfg.setting LIKE 'default_transaction_isolation=%' LIMIT 1",
+  );
+  previousDbIsolation = priorIsolation.rows[0]?.value ?? null;
+  if (previousDbIsolation && !["read committed","repeatable read","serializable","read uncommitted"].includes(previousDbIsolation)) {
+    throw new Error("RELEASE_APPROVAL_FIXTURE_ISOLATION_SETTING_UNSUPPORTED");
+  }
   await pool.query("ALTER DATABASE release_approval_ci SET default_transaction_isolation TO 'repeatable read'");
   ownsIsolationOverride = true;
   const { createToken } = await import("../../lib/auth.js");
@@ -136,7 +144,10 @@ afterAll(async () => {
     try { await pool.query(sql); } catch (err) { cleanupErrors.push(err); }
   };
   try {
-    await cleanup(ownsIsolationOverride, "ALTER DATABASE release_approval_ci RESET default_transaction_isolation");
+    const restoreIsolationSql = previousDbIsolation
+      ? "ALTER DATABASE release_approval_ci SET default_transaction_isolation TO '" + previousDbIsolation + "'"
+      : "ALTER DATABASE release_approval_ci RESET default_transaction_isolation";
+    await cleanup(ownsIsolationOverride, restoreIsolationSql);
     await cleanup(ownsApprovalTable, "DROP TABLE public.approval_requests RESTRICT");
     await cleanup(ownsOtpTable, "DROP TABLE public.bizportal_email_otp_codes RESTRICT");
     await cleanup(ownsUsersTable, "DROP TABLE sport_center.users RESTRICT");

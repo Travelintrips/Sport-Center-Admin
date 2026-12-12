@@ -8,7 +8,7 @@ export type ReleaseApprovalTestPgConfig = {
 
 export function parseReleaseApprovalTestDsn(raw: string): ReleaseApprovalTestPgConfig {
   const match = /^(postgres|postgresql):\/\/([^:@/?#\\]+):([^@/?#\\]+)@(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})\/release_approval_ci$/.exec(raw);
-  if (!match) throw new Error("RELEASE_APPROVAL_TEST_DATABASE_SCOPE_DENIED");
+  if (!match || match[0] !== raw) throw new Error("RELEASE_APPROVAL_TEST_DATABASE_SCOPE_DENIED");
   let parsed: URL;
   let user: string;
   let password: string;
