@@ -26,7 +26,8 @@ test("release approval is default-off and strictly DEV gated",()=>{
  assert.match(route,/ssl: \{ rejectUnauthorized: true \}/);
  assert.doesNotMatch(route,/rejectUnauthorized:\s*false/);
  assert.match(route,/REQUIRED_SCHEMA_COLUMNS/);
- assert.match(route,/parsed.search !== ""/);
+ assert.match(route,/parseReleaseApprovalTestDsn/);
+ assert.match(route,/new Pool\(\{ \.\.\.testConfig/);
  assert.match(route,/ownerOnly,\s*async \(req,res,next\)/);
  assert.match(route,/RELEASE_APPROVAL_SCHEMA_UNAVAILABLE/);
 });
@@ -115,6 +116,7 @@ test("concurrent Owners cannot create duplicate active approval receipts",()=>{
  assert.match(route,/RELEASE_APPROVAL_ALREADY_EXISTS/);
  assert.match(realPg,/concurrent approvals remain single-receipt under a REPEATABLE READ database default/);
  assert.match(realPg,/ALTER DATABASE release_approval_ci SET default_transaction_isolation TO 'repeatable read'/);
+ assert.match(realPg,/waitForBlockedQuery\("%pg_advisory_xact_lock\(hashtext\(\$1\)\)%", blockerPid, 3_000, 2\)/);
 });
 
 test("verified OTP creates a SHA-bound approval receipt, not an executor",()=>{
@@ -168,7 +170,7 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(dsnUnit,/query, fragment, wrong host, wrong database, protocol and port/);
  assert.match(realPg,/parseReleaseApprovalTestDsn/);
  assert.match(realPg,/fixtureConfig/);
- assert.match(realPg,/fixture DSN rejects query, fragment, wrong host and wrong database before connecting/);
+ assert.match(dsnUnit,/fixture DSN parser rejects query, fragment, wrong host, wrong database, protocol and port/);
  assert.match(realPg,/receipt expiry remains exact UTC under alternate TimeZone and DateStyle/);
  assert.match(realPg,/schema preflight rejects reduced timestamp precision/);
  assert.match(realPg,/DROP SCHEMA sport_center RESTRICT/);
