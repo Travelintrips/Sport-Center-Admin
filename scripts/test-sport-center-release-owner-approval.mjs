@@ -184,7 +184,7 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(dsnUnit,/fixture%00only/);
  assert.match(dsnUnit,/fixture%0Aonly/);
  assert.match(dsnUnit,/fixture%7Fonly/);
- assert.match(dsn,/user\.includes\("\\u0000"\)/);
+ assert.match(dsn,/hasControlCharacter\.test\(user\)/);
  assert.match(dsn,/hasControlCharacter\.test\(password\)/);
  assert.match(route,/hasControlCharacter\.test\(username\)/);
  assert.match(dsn,/match\[0\] !== raw/);
