@@ -625,6 +625,7 @@ jobs:
           --health-retries 10
     env:
       NODE_ENV: test
+      NODE_OPTIONS: --experimental-vm-modules
       APP_ENV: development
       RELEASE_APPROVAL_TEST_DATABASE_URL: postgresql://postgres:release_approval_ci_only@127.0.0.1:5432/release_approval_ci
     steps:
