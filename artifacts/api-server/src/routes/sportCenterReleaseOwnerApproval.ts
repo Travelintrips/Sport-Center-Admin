@@ -1,7 +1,7 @@
 import { Router, type Request, type Response, type NextFunction } from "express";
 import crypto from "node:crypto";
 import nodemailer from "nodemailer";
-import pg from "pg";
+import { Pool, type Pool as PgPool, type PoolClient } from "pg";
 import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail";
 import { normalizeCstDevTransactionPooler } from "../../scripts/cst-dev-connection.mjs";
 
@@ -14,7 +14,7 @@ const TARGET = Object.freeze({
   environment: "production",
   purpose: "sport-center-release:Travelintrips/Sport-Center-Admin:915:ffc291c072556209f07e1d5bfaa1d572a213c769",
 });
-let devPool: pg.Pool | null = null;
+let devPool: PgPool | null = null;
 
 function enabled(): boolean {
   return process.env.APP_ENV === "development" &&
@@ -22,7 +22,7 @@ function enabled(): boolean {
     (process.env.NODE_ENV === "development" ||
       (process.env.NODE_ENV === "test" && Boolean(process.env.RELEASE_APPROVAL_TEST_DATABASE_URL)));
 }
-function pool(): pg.Pool {
+function pool(): PgPool {
   if (process.env.SUPABASE_DATABASE_URL) throw new Error("RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN");
   if (process.env.NODE_ENV === "test") {
     const testUrl = process.env.RELEASE_APPROVAL_TEST_DATABASE_URL;
@@ -30,7 +30,7 @@ function pool(): pg.Pool {
     let parsed: URL;
     try { parsed = new URL(testUrl); } catch { throw new Error("RELEASE_APPROVAL_TEST_DATABASE_INVALID"); }
     if (!["127.0.0.1", "localhost", "::1"].includes(parsed.hostname) || parsed.pathname !== "/release_approval_ci" || !["postgres:", "postgresql:"].includes(parsed.protocol)) throw new Error("RELEASE_APPROVAL_TEST_DATABASE_SCOPE_DENIED");
-    devPool ??= new pg.Pool({ connectionString: testUrl, max: 2, allowExitOnIdle: true });
+    devPool ??= new Pool({ connectionString: testUrl, max: 2, allowExitOnIdle: true });
     return devPool;
   }
   const raw = process.env.SUPABASE_DATABASE_URL_DEV;
@@ -41,7 +41,7 @@ function pool(): pg.Pool {
   } catch {
     throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   }
-  devPool ??= new pg.Pool({ connectionString, ssl: { rejectUnauthorized: false }, max: 2 });
+  devPool ??= new Pool({ connectionString, ssl: { rejectUnauthorized: false }, max: 2 });
   return devPool;
 }
 function purposeHash(email: string, code: string): string {
@@ -90,7 +90,7 @@ function ownerOnly(req: Request, res: Response, next: NextFunction): void {
   const rawToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
   const payload = verifyReleaseSession(rawToken);
   if (!payload) { res.status(401).json({code:"RELEASE_APPROVAL_SESSION_INVALID"}); return; }
-  let client: pg.PoolClient | null = null;
+  let client: PoolClient | null = null;
   void (async () => {
     try {
       client = await pool().connect();
@@ -131,7 +131,7 @@ router.get("/admin/release-approval/target", (_req,res) => {
 });
 
 router.post("/admin/release-approval/otp/request", async (req,res) => {
-  let client:pg.PoolClient|null=null;
+  let client:PoolClient|null=null;
   let otpId:number|null=null;
   let committed=false;
   try {
@@ -184,7 +184,7 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
 });
 
 router.post("/admin/release-approval/otp/verify", async (req,res) => {
-  let client:pg.PoolClient|null=null;
+  let client:PoolClient|null=null;
   let committed=false;
   try {
     const code=req.body?.code;

@@ -1,6 +1,6 @@
 import { jest, beforeAll, afterAll, test, expect } from "@jest/globals";
 import crypto from "node:crypto";
-import pg from "pg";
+import { Pool } from "pg";
 const url=process.env.RELEASE_APPROVAL_TEST_DATABASE_URL;
 if(!url||!/^postgres(?:ql)?:\/\/[^@/]+@127\.0\.0\.1:\d+\/release_approval_ci(?:\?|$)/.test(url))throw Error("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
 if(process.env.NODE_ENV!=="test"||process.env.APP_ENV!=="development")throw Error("RELEASE_APPROVAL_TEST_ENV_REQUIRED");
@@ -9,7 +9,7 @@ process.env.SESSION_SECRET="isolated-release-approval-test-session-secret-000000
 process.env.SMTP_FROM="sport-center-test@example.invalid";process.env.SMTP_USER="isolated-test";process.env.SMTP_PASS="isolated-test-only";process.env.SMTP_HOST="127.0.0.1";process.env.SMTP_PORT="2525";process.env.SUPABASE_DATABASE_URL="";
 let mail:any=null;
 jest.unstable_mockModule("nodemailer",()=>({default:{createTransport:()=>({sendMail:async(m:any)=>{mail=m;return{accepted:[m.to]};},close:()=>undefined})}}));
-const pool=new pg.Pool({connectionString:url,max:2});
+const pool=new Pool({connectionString:url,max:2});
 const token=(id:number,role:string)=>{const data=JSON.stringify({userId:id,role,tenantId:null,exp:Date.now()+60000});return Buffer.from(data).toString("base64")+"."+crypto.createHmac("sha256",process.env.SESSION_SECRET!).update(data).digest("hex");};
 let request:any;let owner="";let admin="";
 beforeAll(async()=>{
