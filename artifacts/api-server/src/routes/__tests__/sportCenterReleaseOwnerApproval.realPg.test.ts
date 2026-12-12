@@ -81,8 +81,10 @@ let owner2 = "";
 let normalizeReleaseDevDsn: (raw: string) => string;
 
 let ownsSportCenterSchema = false;
-let ownsIsolationOverride = false;
+let ownsDatabaseSettingsOverride = false;
 let previousDbIsolation: string | null = null;
+let previousDbTimeZone: string | null = null;
+let previousDbDateStyle: string | null = null;
 let ownsUsersTable = false;
 let ownsOtpTable = false;
 let ownsApprovalTable = false;
@@ -104,15 +106,20 @@ beforeAll(async () => {
   ownsOtpTable = true;
   await pool.query("CREATE TABLE public.approval_requests(id bigserial PRIMARY KEY,company_id integer NOT NULL,module text NOT NULL,doc_type text NOT NULL,doc_id integer NOT NULL,doc_number text NOT NULL,requested_by text NOT NULL,status text NOT NULL,approved_by text NOT NULL,approved_at timestamptz NOT NULL,approver_role text NOT NULL,approval_type text NOT NULL,metadata jsonb NOT NULL,decided_by text NOT NULL,decided_at timestamptz NOT NULL)");
   ownsApprovalTable = true;
-  const priorIsolation = await pool.query(
-    "SELECT split_part(cfg.setting,'=',2) AS value FROM pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) AS cfg(setting) WHERE s.setdatabase=(SELECT oid FROM pg_database WHERE datname=current_database()) AND s.setrole=0 AND cfg.setting LIKE 'default_transaction_isolation=%' LIMIT 1",
+  const priorSettings = await pool.query(
+    "SELECT lower(split_part(cfg.setting,'=',1)) AS name,split_part(cfg.setting,'=',2) AS value FROM pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) AS cfg(setting) WHERE s.setdatabase=(SELECT oid FROM pg_database WHERE datname=current_database()) AND s.setrole=0 AND lower(split_part(cfg.setting,'=',1)) IN ('default_transaction_isolation','timezone','datestyle')",
   );
-  previousDbIsolation = priorIsolation.rows[0]?.value ?? null;
+  const priorByName = new Map(priorSettings.rows.map((row: any) => [row.name, row.value]));
+  previousDbIsolation = priorByName.get("default_transaction_isolation") ?? null;
+  previousDbTimeZone = priorByName.get("timezone") ?? null;
+  previousDbDateStyle = priorByName.get("datestyle") ?? null;
   if (previousDbIsolation && !["read committed","repeatable read","serializable","read uncommitted"].includes(previousDbIsolation)) {
     throw new Error("RELEASE_APPROVAL_FIXTURE_ISOLATION_SETTING_UNSUPPORTED");
   }
+  ownsDatabaseSettingsOverride = true;
   await pool.query("ALTER DATABASE release_approval_ci SET default_transaction_isolation TO 'repeatable read'");
-  ownsIsolationOverride = true;
+  await pool.query("ALTER DATABASE release_approval_ci SET TimeZone TO 'Pacific/Honolulu'");
+  await pool.query("ALTER DATABASE release_approval_ci SET DateStyle TO 'SQL, DMY'");
   const { createToken } = await import("../../lib/auth.js");
   createIssuedToken = createToken;
   const require = createRequire(import.meta.url);
@@ -144,10 +151,13 @@ afterAll(async () => {
     try { await pool.query(sql); } catch (err) { cleanupErrors.push(err); }
   };
   try {
-    const restoreIsolationSql = previousDbIsolation
-      ? "ALTER DATABASE release_approval_ci SET default_transaction_isolation TO '" + previousDbIsolation + "'"
-      : "ALTER DATABASE release_approval_ci RESET default_transaction_isolation";
-    await cleanup(ownsIsolationOverride, restoreIsolationSql);
+    const quoteSetting = (value: string) => "'" + value.replace(/'/g, "''") + "'";
+    const restoreSetting = (name: string, value: string | null) => value === null
+      ? "ALTER DATABASE release_approval_ci RESET " + name
+      : "ALTER DATABASE release_approval_ci SET " + name + " TO " + quoteSetting(value);
+    await cleanup(ownsDatabaseSettingsOverride, restoreSetting("default_transaction_isolation", previousDbIsolation));
+    await cleanup(ownsDatabaseSettingsOverride, restoreSetting("TimeZone", previousDbTimeZone));
+    await cleanup(ownsDatabaseSettingsOverride, restoreSetting("DateStyle", previousDbDateStyle));
     await cleanup(ownsApprovalTable, "DROP TABLE public.approval_requests RESTRICT");
     await cleanup(ownsOtpTable, "DROP TABLE public.bizportal_email_otp_codes RESTRICT");
     await cleanup(ownsUsersTable, "DROP TABLE sport_center.users RESTRICT");
@@ -520,10 +530,10 @@ test("receipt expiry remains exact UTC under alternate TimeZone and DateStyle", 
     const verified = await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code });
     expect(verified.status).toBe(200);
     const result = await reader.query(
-      "SELECT metadata->>'expires_at_utc' AS expires_at_utc,(metadata->>'expires_at_utc')::timestamptz=approved_at+interval '30 minutes' AS expiry_exact,approved_at::text=decided_at::text AS decision_exact FROM public.approval_requests",
+      "SELECT approval.metadata->>'expires_at_utc' AS expires_at_utc,(approval.metadata->>'expires_at_utc')::timestamptz=approval.approved_at+interval '30 minutes' AS expiry_exact,otp.verified_at=approval.approved_at AND approval.approved_at=approval.decided_at AS decision_exact FROM public.approval_requests approval JOIN public.bizportal_email_otp_codes otp ON otp.id=(approval.metadata->>'otpEvidenceId')::bigint",
     );
     expect(result.rows).toHaveLength(1);
-    expect(result.rows[0].expires_at_utc).toMatch(/Z$/);
+    expect(result.rows[0].expires_at_utc).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
     expect(result.rows[0].expiry_exact).toBe(true);
     expect(result.rows[0].decision_exact).toBe(true);
   } finally {

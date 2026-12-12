@@ -174,6 +174,10 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(dsnUnit,/fixture DSN parser rejects query, fragment, wrong host, wrong database, protocol and port/);
  assert.match(dsn,/match\[0\] !== raw/);
  assert.match(realPg,/receipt expiry remains exact UTC under alternate TimeZone and DateStyle/);
+ assert.match(realPg,/ALTER DATABASE release_approval_ci SET TimeZone TO 'Pacific\/Honolulu'/);
+ assert.match(realPg,/ALTER DATABASE release_approval_ci SET DateStyle TO 'SQL, DMY'/);
+ assert.match(realPg,/otp\.verified_at=approval\.approved_at AND approval\.approved_at=approval\.decided_at/);
+ assert.match(realPg,/\.\\d\{6\}Z\$/);
  assert.match(realPg,/schema preflight rejects reduced timestamp precision/);
  assert.match(realPg,/DROP SCHEMA sport_center RESTRICT/);
 });
