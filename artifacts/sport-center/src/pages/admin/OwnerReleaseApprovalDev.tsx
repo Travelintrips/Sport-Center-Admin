@@ -49,7 +49,8 @@ export default function OwnerReleaseApprovalDev(){
     }catch(e){setError(e instanceof Error?e.message:"VERIFY_FAILED");}
     finally{setBusy(false);}
   }
-  const isDev=window.location.hostname==="localhost"||window.location.hostname.startsWith("dev-")||window.location.hostname.startsWith("dev.");
+  const hostname=window.location.hostname.toLowerCase();
+  const isDev=hostname==="localhost"||hostname==="127.0.0.1"||(hostname==="dev.cstlogistic.co.id"&&window.location.port==="8443");
   if(!isDev)return <Card><CardHeader><CardTitle>Owner Release Approval — DEV only</CardTitle></CardHeader><CardContent>Halaman persetujuan release hanya tersedia pada domain DEV.</CardContent></Card>;
   return <div className="max-w-3xl space-y-4">
     <Card>

@@ -8,15 +8,34 @@ const index=readFileSync(resolve(root,"artifacts/api-server/src/routes/index.ts"
 const app=readFileSync(resolve(root,"artifacts/sport-center/src/App.tsx"),"utf8");
 const nav=readFileSync(resolve(root,"artifacts/sport-center/src/components/layout/AdminLayout.tsx"),"utf8");
 const page=readFileSync(resolve(root,"artifacts/sport-center/src/pages/admin/OwnerReleaseApprovalDev.tsx"),"utf8");
+const realPg=readFileSync(resolve(root,"artifacts/api-server/src/routes/__tests__/sportCenterReleaseOwnerApproval.realPg.test.ts"),"utf8");
+
 test("release approval is default-off and strictly DEV gated",()=>{
  assert.match(route,/APP_ENV === "development"/);
+ assert.match(route,/NODE_ENV !== "test" \|\| Boolean\(process\.env\.RELEASE_APPROVAL_TEST_DATABASE_URL\)/);
+ assert.match(route,/dev\.cstlogistic\.co\.id/);
+ assert.match(route,/RELEASE_APPROVAL_DEV_HOST_REQUIRED/);
  assert.match(route,/SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED === "true"/);
  assert.match(route,/SUPABASE_DATABASE_URL_DEV/);
  assert.match(route,/RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN/);
  assert.match(route,/normalizeReleaseDevDsn\(raw\)/);
  assert.match(route,/aws-1-ap-southeast-2\.pooler\.supabase\.com/);
- assert.match(route,/RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN/);
+ assert.match(route,/ssl: \{ rejectUnauthorized: true \}/);
+ assert.doesNotMatch(route,/rejectUnauthorized:\s*false/);
+ assert.match(route,/REQUIRED_SCHEMA_COLUMNS/);
+ assert.match(route,/parsed.search !== ""/);
+ assert.match(route,/ownerOnly,\s*async \(req,res,next\)/);
+ assert.match(route,/RELEASE_APPROVAL_SCHEMA_UNAVAILABLE/);
 });
+
+test("DEV database parser rejects all connection-string overrides",()=>{
+ assert.match(route,/queryEntries\.some\(\(\[key\]\) => key !== "sslmode"\)/);
+ assert.match(route,/queryEntries\[0\]\[1\]\.toLowerCase\(\) !== "require"/);
+ assert.match(route,/uri\.search = ""/);
+ assert.match(route,/uri\.hostname = sharedHost/);
+ assert.match(route,/uri\.username = `postgres\.\$\{projectRef\}`/);
+});
+
 test("approval target is immutable and bound to PR 915 SHA",()=>{
  assert.match(route,/Travelintrips\/Sport-Center-Admin/);
  assert.match(route,/pullRequest: 915/);
@@ -24,6 +43,7 @@ test("approval target is immutable and bound to PR 915 SHA",()=>{
  assert.match(route,/TARGET\.purpose/);
  assert.doesNotMatch(route,/req\.body\?\.(repository|pullRequest|headSha)/);
 });
+
 test("only current Owner can request and verify purpose-bound email OTP",()=>{
  assert.match(route,/verifyReleaseSession\(rawToken\)/);
  assert.match(route,/timingSafeEqual\(/);
@@ -35,12 +55,31 @@ test("only current Owner can request and verify purpose-bound email OTP",()=>{
  assert.doesNotMatch(route,/from "@workspace\/db"/);
  assert.match(route,/randomInt\(/);
  assert.match(route,/createHmac\("sha256"/);
- assert.match(route,/timingSafeEqual/);
  assert.match(route,/expires_at>now\(\)/);
  assert.match(route,/attempts<5/);
+ assert.match(route,/attempts=5,code_hash=NULL,expires_at=now\(\)/);
  assert.match(route,/interval '5 minutes'/);
  assert.match(route,/interval '10 minutes'/);
 });
+
+test("OTP is inactive until email accepted; resend and failures fail closed",()=>{
+ assert.match(route,/VALUES\(\$1,\$2,\$3,NULL,0,now\(\)\)/);
+ assert.match(route,/RELEASE_APPROVAL_EMAIL_DELIVERY_FAILED/);
+ assert.match(route,/RELEASE_APPROVAL_OTP_ACTIVATION_FAILED/);
+ assert.match(route,/attemptRowCreated&&!otpActivated/);
+ assert.match(route,/UPDATE public\.bizportal_email_otp_codes SET code_hash=NULL,expires_at=now\(\) WHERE email=\$1 AND purpose=\$2/);
+ assert.match(realPg,/SMTP failure persists only an inactive attempt/);
+ assert.match(realPg,/resend invalidates the previous code/);
+ assert.match(realPg,/fifth wrong OTP attempt irreversibly invalidates the code/);
+});
+
+test("concurrent Owners cannot create duplicate active approval receipts",()=>{
+ assert.match(route,/release-target:/);
+ assert.match(route,/pg_advisory_xact_lock\(hashtext\(\$1\)\)/);
+ assert.match(route,/RELEASE_APPROVAL_ALREADY_EXISTS/);
+ assert.match(realPg,/concurrent approvals from two active Owners create exactly one receipt/);
+});
+
 test("verified OTP creates a SHA-bound approval receipt, not an executor",()=>{
  assert.match(route,/approval_requests/);
  assert.match(route,/head_sha:TARGET\.headSha/);
@@ -49,17 +88,32 @@ test("verified OTP creates a SHA-bound approval receipt, not an executor",()=>{
  assert.match(route,/otpEvidenceId/);
  assert.match(route,/"Kode OTP: " \+ code/);
  assert.match(route,/expires_at_utc:expiresAt/);
- assert.match(route,/::timestamptz>now/);
  assert.match(route,/\(metadata->>'expires_at_utc'\)::timestamptz>now\(\)/);
  assert.doesNotMatch(route,/router\.post\([^\n]*execute/);
  assert.doesNotMatch(route,/mergePullRequest|deployProduction|X904_SEND_ENABLED/);
+ assert.match(realPg,/\/admin\/release-approval\/execute/);
 });
-test("route and Owner-only DEV page are mounted",()=>{
+
+test("outer route, Owner-only guard and exact DEV host are enforced",()=>{
  assert.match(index,/sportCenterReleaseOwnerApprovalRouter/);
  assert.match(app,/\/admin\/release-approval/);
+ assert.match(app,/getCurrentRole\(\) !== "owner"/);
+ assert.match(app,/dev\.cstlogistic\.co\.id/);
  assert.match(nav,/item\.href !== "\/admin\/release-approval" \|\| user\?\.role === "owner"/);
  assert.match(page,/\/admin\/release-approval\/otp\/request/);
  assert.match(page,/\/admin\/release-approval\/otp\/verify/);
- assert.match(page,/DEV only/);
+ assert.match(page,/dev\.cstlogistic\.co\.id/);
+ assert.doesNotMatch(page,/hostname\.startsWith\("dev-/);
  assert.doesNotMatch(page,/post\("[^"]*(execute|deploy|merge)/i);
+});
+
+test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability",()=>{
+ assert.match(route,/information_schema\.columns/);
+ assert.match(route,/is_nullable/);
+ assert.match(route,/metadataType/);
+ assert.match(realPg,/release_approval_ci\$/);
+ assert.match(realPg,/schema preflight fails closed on missing columns and non-null OTP hash schema/);
+ assert.match(realPg,/ALTER TABLE public\.bizportal_email_otp_codes ALTER COLUMN code_hash SET NOT NULL/);
+ assert.match(realPg,/ALTER TABLE public\.approval_requests DROP COLUMN approver_role/);
+ assert.match(realPg,/DROP SCHEMA IF EXISTS sport_center CASCADE/);
 });

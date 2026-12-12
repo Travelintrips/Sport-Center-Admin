@@ -128,7 +128,7 @@ const WaRegister = lazy(() => import("@/pages/wa/Register"));
 const WaBookingApproval = lazy(() => import("@/pages/wa/BookingApproval"));
 const WaKwitansi = lazy(() => import("@/pages/wa/Kwitansi"));
 
-import { removeToken } from "@/lib/auth";
+import { getCurrentRole, removeToken } from "@/lib/auth";
 
 function handle401(error: unknown) {
   const status = (error as any)?.status ?? (error as any)?.response?.status;
@@ -199,7 +199,13 @@ function AdminRouter() {
     if (location === "/admin/payment-settlement") return <AdminPaymentSettlementConfigs />;
     if (location === "/admin/settlement-correction-dev") return <AdminPostedSettlementCorrectionDev />;
     if (location === "/admin/settlement-correction-prod") return <AdminPostedSettlementCorrectionProd />;
-    if (location === "/admin/release-approval") return <AdminOwnerReleaseApprovalDev />;
+    if (location === "/admin/release-approval") {
+      const hostname = window.location.hostname.toLowerCase();
+      const isApprovedDevHost = hostname === "localhost" || hostname === "127.0.0.1" ||
+        (hostname === "dev.cstlogistic.co.id" && window.location.port === "8443");
+      if (getCurrentRole() !== "owner" || !isApprovedDevHost) return <NotFound />;
+      return <AdminOwnerReleaseApprovalDev />;
+    }
     if (location === "/admin/corporate-subscriptions") return <AdminCorporateSubscriptions />;
     if (location === "/admin/events") return <AdminEvents />;
     return <NotFound />;
@@ -260,6 +266,7 @@ function Router() {
       <Route path="/admin/payment-settlement" component={AdminRouter} />
       <Route path="/admin/settlement-correction-dev" component={AdminRouter} />
       <Route path="/admin/settlement-correction-prod" component={AdminRouter} />
+      <Route path="/admin/release-approval" component={AdminRouter} />
       <Route path="/admin/corporate-subscriptions" component={AdminRouter} />
       <Route path="/admin/events" component={AdminRouter} />
       <Route path="/admin" component={AdminRouter} />
