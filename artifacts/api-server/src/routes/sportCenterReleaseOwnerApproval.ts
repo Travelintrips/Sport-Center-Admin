@@ -33,15 +33,20 @@ export function normalizeReleaseDevDsn(raw: string): string {
   try { uri = new URL(raw); } catch { throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH"); }
   const projectRef = "xssrfshdrtdfupgqwfdw";
   const sharedHost = "aws-1-ap-southeast-2.pooler.supabase.com";
+  const username = decodeURIComponent(uri.username);
   const password = decodeURIComponent(uri.password);
-  if (/YOUR[-_ ]?(?:DATABASE[-_ ]?)?PASSWORD|YOUR_PASSWORD|\[.*PASSWORD.*\]/i.test(password)) throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  const hasControlCharacter = /[\u0000-\u001F\u007F]/;
+  if (!username || !password || hasControlCharacter.test(username) || hasControlCharacter.test(password) ||
+      /YOUR[-_ ]?(?:DATABASE[-_ ]?)?PASSWORD|YOUR_PASSWORD|\[.*PASSWORD.*\]/i.test(password)) {
+    throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  }
   const queryEntries = [...uri.searchParams.entries()];
   if (queryEntries.length > 1 || queryEntries.some(([key]) => key !== "sslmode") ||
       (queryEntries.length === 1 && queryEntries[0][1].toLowerCase() !== "require")) {
     throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   }
-  const shared = uri.hostname === sharedHost && decodeURIComponent(uri.username) === `postgres.${projectRef}` && ["5432","6543"].includes(uri.port);
-  const dedicated = uri.hostname === `db.${projectRef}.supabase.co` && decodeURIComponent(uri.username) === "postgres" && uri.port === "6543";
+  const shared = uri.hostname === sharedHost && username === `postgres.${projectRef}` && ["5432","6543"].includes(uri.port);
+  const dedicated = uri.hostname === `db.${projectRef}.supabase.co` && username === "postgres" && uri.port === "6543";
   if (!["postgres:","postgresql:"].includes(uri.protocol) || !uri.password || uri.pathname !== "/postgres" || !(shared || dedicated) || uri.hash) throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   uri.hostname = sharedHost;
   uri.username = `postgres.${projectRef}`;
@@ -107,7 +112,7 @@ function pool(): PgPool {
       ...testConfig,
       max: 2,
       allowExitOnIdle: true,
-      options: "-c \"default_transaction_isolation=repeatable read\" -c TimeZone=Pacific/Honolulu -c DateStyle=SQL,DMY",
+      options: "-c default_transaction_isolation=repeatable\\ read -c TimeZone=Pacific/Honolulu -c DateStyle=SQL,DMY",
     });
     return devPool;
   }

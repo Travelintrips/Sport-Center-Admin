@@ -20,13 +20,14 @@ export function parseReleaseApprovalTestDsn(raw: string): ReleaseApprovalTestPgC
     throw new Error("RELEASE_APPROVAL_TEST_DATABASE_SCOPE_DENIED");
   }
   const port = Number(match[5]);
+  const hasControlCharacter = /[\u0000-\u001F\u007F]/;
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535 ||
       parsed.protocol !== match[1] + ":" || parsed.hostname !== match[4] ||
       parsed.port !== String(port) || parsed.pathname !== "/release_approval_ci" ||
       parsed.search !== "" || parsed.hash !== "" ||
       decodeURIComponent(parsed.username) !== user ||
       decodeURIComponent(parsed.password) !== password ||
-      !user || !password || user.includes("\u0000") || password.includes("\u0000")) {
+      !user || !password || hasControlCharacter.test(user) || hasControlCharacter.test(password)) {
     throw new Error("RELEASE_APPROVAL_TEST_DATABASE_SCOPE_DENIED");
   }
   return { host: match[4] as "127.0.0.1" | "localhost", port, database: "release_approval_ci", user, password };

@@ -177,6 +177,8 @@ test("DEV DSN parser pins the actual project and rejects libpq query overrides",
   expect(() => normalizeReleaseDevDsn(raw + "&host=attacker.example")).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   expect(() => normalizeReleaseDevDsn(raw + "&user=attacker")).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   expect(() => normalizeReleaseDevDsn(raw.replace("sslmode=require", "sslmode=disable"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture%00only"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture%0Aonly"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
 });
 
 test("Owner OTP route emails code and commits SHA-bound receipt in isolated PostgreSQL", async () => {
@@ -227,6 +229,7 @@ test("concurrent approvals remain single-receipt under a REPEATABLE READ databas
   const secondCode = otpFromMail("owner2-test@example.invalid");
   const blocker = await pool.connect();
   let pending: Promise<any[]> | undefined;
+  let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["release-target:Travelintrips/Sport-Center-Admin:915:ffc291c072556209f07e1d5bfaa1d572a213c769"]);
@@ -245,8 +248,8 @@ test("concurrent approvals remain single-receipt under a REPEATABLE READ databas
     expect(codes.rows).toHaveLength(2);
     expect(codes.rows.every((row: any) => row.hash_cleared === true && row.is_verified === true)).toBe(true);
   } finally {
-    await blocker.query("ROLLBACK").catch(() => undefined);
-    blocker.release();
+    try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
+    blocker.release(discardBlocker);
     await pending?.catch(()=>undefined);
   }
 });
@@ -318,6 +321,7 @@ test("Owner revocation is rechecked under a row lock before approval commits", a
   expect(sent.status).toBe(202);
   const code = otpFromMail("owner-test@example.invalid");
   const blocker = await pool.connect();
+  let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("UPDATE sport_center.users SET account_status='disabled' WHERE id=1");
@@ -331,8 +335,8 @@ test("Owner revocation is rechecked under a row lock before approval commits", a
     expect(result.body.code).toBe("RELEASE_APPROVAL_OWNER_REQUIRED");
     expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
   } finally {
-    await blocker.query("ROLLBACK").catch(() => undefined);
-    blocker.release();
+    try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
+    blocker.release(discardBlocker);
     await pool.query("UPDATE sport_center.users SET account_status='active' WHERE id=1");
   }
 });
@@ -343,6 +347,7 @@ test("OTP expiring while verification waits on its row lock cannot approve", asy
   const code = otpFromMail("owner-test@example.invalid");
   const otp = await pool.query("SELECT id FROM public.bizportal_email_otp_codes WHERE email='owner-test@example.invalid' ORDER BY id DESC LIMIT 1");
   const blocker = await pool.connect();
+  let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("UPDATE public.bizportal_email_otp_codes SET expires_at=clock_timestamp()+interval '3 seconds' WHERE id=$1",[otp.rows[0].id]);
@@ -358,8 +363,8 @@ test("OTP expiring while verification waits on its row lock cannot approve", asy
     expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
     expect((await pool.query("SELECT code_hash FROM public.bizportal_email_otp_codes WHERE id=$1",[otp.rows[0].id])).rows[0].code_hash).toBeNull();
   } finally {
-    await blocker.query("ROLLBACK").catch(() => undefined);
-    blocker.release();
+    try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
+    blocker.release(discardBlocker);
   }
 }, 15_000);
 
@@ -455,6 +460,7 @@ test("session expiry during Owner row lock wait is rejected at decision time", a
   const code = otpFromMail("owner-test@example.invalid");
   const expiringOwner = session(1, "owner", 5_000);
   const blocker = await pool.connect();
+  let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("UPDATE sport_center.users SET email=email WHERE id=1");
@@ -469,8 +475,8 @@ test("session expiry during Owner row lock wait is rejected at decision time", a
     expect(result.body.code).toBe("RELEASE_APPROVAL_SESSION_INVALID");
     expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
   } finally {
-    await blocker.query("ROLLBACK").catch(() => undefined);
-    blocker.release();
+    try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
+    blocker.release(discardBlocker);
   }
 }, 15_000);
 
@@ -481,6 +487,7 @@ test("session validity is enforced at the OTP decision after a database lock wai
   const original = (await pool.query("SELECT id,code_hash,verified_at IS NOT NULL AS is_verified,attempts FROM public.bizportal_email_otp_codes")).rows[0];
   const blocker = await pool.connect();
   let pendingVerification: Promise<any> | undefined;
+  let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("SELECT id FROM public.bizportal_email_otp_codes WHERE id=$1 FOR UPDATE",[original.id]);
@@ -497,8 +504,8 @@ test("session validity is enforced at the OTP decision after a database lock wai
     expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
     expect((await pool.query("SELECT id,code_hash,verified_at IS NOT NULL AS is_verified,attempts FROM public.bizportal_email_otp_codes WHERE id=$1",[original.id])).rows[0]).toEqual(original);
   } finally {
-    await blocker.query("ROLLBACK").catch(() => undefined);
-    blocker.release();
+    try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
+    blocker.release(discardBlocker);
     await pendingVerification?.catch(()=>undefined);
   }
 }, 15_000);

@@ -29,7 +29,7 @@ test("release approval is default-off and strictly DEV gated",()=>{
  assert.match(route,/REQUIRED_SCHEMA_COLUMNS/);
  assert.match(route,/parseReleaseApprovalTestDsn/);
  assert.match(route,/new Pool\(\{/);
- assert.match(route,/default_transaction_isolation=repeatable read/);
+ assert.match(route,/default_transaction_isolation=repeatable\\\\ read/);
  assert.match(route,/TimeZone=Pacific\/Honolulu/);
  assert.match(route,/DateStyle=SQL,DMY/);
  assert.match(route,/readReleaseApprovalTestPoolSettings/);
@@ -164,6 +164,8 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(route,/metadataType/);
  assert.match(realPg,/parseReleaseApprovalTestDsn/);
  assert.match(realPg,/fixtureConfig/);
+ assert.match(realPg,/discardBlocker/);
+ assert.match(realPg,/blocker\.release\(discardBlocker\)/);
  assert.match(dsn,/database: "release_approval_ci"/);
  assert.match(realPg,/schema preflight fails closed on missing columns and non-null OTP hash schema/);
  assert.match(realPg,/ALTER TABLE public\.bizportal_email_otp_codes ALTER COLUMN code_hash SET NOT NULL/);
@@ -176,10 +178,15 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(dsnUnit,/query, fragment, wrong host, wrong database, protocol and port/);
  assert.match(realPg,/parseReleaseApprovalTestDsn/);
  assert.match(realPg,/fixtureConfig/);
+ assert.match(realPg,/discardBlocker/);
+ assert.match(realPg,/blocker\.release\(discardBlocker\)/);
  assert.match(dsnUnit,/fixture DSN parser rejects query, fragment, wrong host, wrong database, protocol and port/);
  assert.match(dsnUnit,/fixture%00only/);
+ assert.match(dsnUnit,/fixture%0Aonly/);
+ assert.match(dsnUnit,/fixture%7Fonly/);
  assert.match(dsn,/user\.includes\("\\u0000"\)/);
- assert.match(dsn,/password\.includes\("\\u0000"\)/);
+ assert.match(dsn,/hasControlCharacter\.test\(password\)/);
+ assert.match(route,/hasControlCharacter\.test\(username\)/);
  assert.match(dsn,/match\[0\] !== raw/);
  assert.match(realPg,/receipt expiry remains exact UTC under alternate TimeZone and DateStyle/);
  assert.match(realPg,/verified_at IS NOT NULL AS is_verified/);
