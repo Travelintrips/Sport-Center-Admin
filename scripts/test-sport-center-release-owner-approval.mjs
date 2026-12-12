@@ -100,6 +100,7 @@ test("OTP is inactive until email accepted; resend and failures fail closed",()=
  assert.match(realPg,/RELEASE_APPROVAL_FIXTURE_DATABASE_NOT_EMPTY/);
  assert.match(realPg,/ownsSportCenterSchema/);
  assert.match(realPg,/standard Owner test sessions are issued by the production auth createToken function/);
+ assert.match(realPg,/jest\.unstable_mockModule\("@workspace\/db"/);
  assert.match(realPg,/schema preflight rejects timezone-less verified_at/);
 });
 

@@ -44,6 +44,10 @@ jest.unstable_mockModule("nodemailer", () => ({
   default: { createTransport: () => mockTransport },
   createTransport: () => mockTransport,
 }));
+jest.unstable_mockModule("@workspace/db", () => ({
+  db: {},
+  usersTable: {},
+}));
 
 const pool = new Pool({ connectionString: url, max: 2 });
 let createIssuedToken: ((userId: number, role: string, tenantId?: number | null) => string) | undefined;
