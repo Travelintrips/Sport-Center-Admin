@@ -112,6 +112,7 @@ const AdminPaylabsGateway = lazy(() => import("@/pages/admin/PaylabsGateway"));
 const AdminPaymentSettlementConfigs = lazy(() => import("@/pages/admin/PaymentSettlementConfigs"));
 const AdminPostedSettlementCorrectionDev = lazy(() => import("@/pages/admin/PostedSettlementCorrectionDev"));
 const AdminPostedSettlementCorrectionProd = lazy(() => import("@/pages/admin/PostedSettlementCorrectionProd"));
+const AdminOwnerReleaseApprovalDev = lazy(() => import("@/pages/admin/OwnerReleaseApprovalDev"));
 const AdminCorporateSubscriptions = lazy(() => import("@/pages/admin/CorporateSubscriptions"));
 const AdminEvents = lazy(() => import("@/pages/admin/Events"));
 
@@ -198,6 +199,7 @@ function AdminRouter() {
     if (location === "/admin/payment-settlement") return <AdminPaymentSettlementConfigs />;
     if (location === "/admin/settlement-correction-dev") return <AdminPostedSettlementCorrectionDev />;
     if (location === "/admin/settlement-correction-prod") return <AdminPostedSettlementCorrectionProd />;
+    if (location === "/admin/release-approval") return <AdminOwnerReleaseApprovalDev />;
     if (location === "/admin/corporate-subscriptions") return <AdminCorporateSubscriptions />;
     if (location === "/admin/events") return <AdminEvents />;
     return <NotFound />;

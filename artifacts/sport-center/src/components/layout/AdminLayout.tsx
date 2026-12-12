@@ -120,6 +120,7 @@ const NAV_GROUPS = [
       { href: "/admin/operator-accounts", label: "Akun Operator", icon: UserCog },
       { href: "/admin/user-roles", label: "Pengguna & Hak Akses", icon: ShieldCheck },
       { href: "/admin/audit-log", label: "Audit Log", icon: Shield },
+      { href: "/admin/release-approval", label: "Owner Release Approval", icon: ShieldCheck },
       { href: "/admin/data-connections", label: "Data Connections", icon: Activity },
       { href: "/admin/settings", label: "Pengaturan", icon: SettingsIcon },
       { href: "/admin/paylabs", label: "Paylabs Payment Gateway", icon: CreditCard },
@@ -328,7 +329,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
                   {group.label}
                 </div>
                 <div className="space-y-0.5">
-                  {group.items.filter((item) => item.href !== "/admin/user-roles" || String(user?.role) === "owner" || user?.role === "super_admin").map((item) => {
+                  {group.items.filter((item) => (item.href !== "/admin/user-roles" || String(user?.role) === "owner" || user?.role === "super_admin") && (item.href !== "/admin/release-approval" || user?.role === "owner")).map((item) => {
                     const isActive = location === item.href || (location === "/admin" && item.href === "/admin/dashboard");
                     const Icon = item.icon;
                     const isDataConn = item.href === "/admin/data-connections";
