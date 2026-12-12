@@ -11,10 +11,12 @@ try {
  $u=Join-Path $GatewayRoot 'migration\x904-almano-prod-sync.mjs'
  $w=Join-Path $GatewayRoot 'migration\run-vmsc-auto-prod.ps1'
  $helper=Join-Path $GatewayRoot 'migration\x904-vmsc-lan-freshness.mjs'
+ $markerHelper=Join-Path $GatewayRoot 'migration\x904-vmsc-marker.mjs'
  $envFile=Join-Path $GatewayRoot '.env'
  $checks['uploader_baseline_hash']=((Get-FileHash -LiteralPath $u -Algorithm SHA256).Hash -eq $ExpectedUploaderSha256)
  $checks['wrapper_baseline_hash']=((Get-FileHash -LiteralPath $w -Algorithm SHA256).Hash -eq $ExpectedWrapperSha256)
  $checks['helper_absent']= !(Test-Path -LiteralPath $helper)
+ $checks['marker_helper_absent']= !(Test-Path -LiteralPath $markerHelper)
  $safety=@(Get-Content -LiteralPath $envFile | Where-Object {$_ -match '^X904_SEND_ENABLED='})
  $checks['physical_commands_disabled']=($safety.Count -eq 1 -and $safety[0] -ceq 'X904_SEND_ENABLED=false')
  $checks['old_24h_rule_still_active']=(Get-Content -LiteralPath $u -Raw).Contains('86400000')
