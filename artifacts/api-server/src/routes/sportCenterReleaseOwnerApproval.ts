@@ -1,0 +1,176 @@
+import { Router, type Request } from "express";
+import crypto from "node:crypto";
+import nodemailer from "nodemailer";
+import pg from "pg";
+import { db, usersTable } from "@workspace/db";
+import { eq } from "drizzle-orm";
+import { roleMiddleware } from "../lib/auth";
+import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail";
+
+const router = Router();
+const ownerOnly = roleMiddleware("owner");
+const TARGET = Object.freeze({
+  repository: "Travelintrips/Sport-Center-Admin",
+  pullRequest: 915,
+  headSha: "ffc291c072556209f07e1d5bfaa1d572a213c769",
+  environment: "production",
+  purpose: "sport-center-release:Travelintrips/Sport-Center-Admin:915:ffc291c072556209f07e1d5bfaa1d572a213c769",
+});
+const DEV_PROJECT_REF = "xssrfshdrtdfupgqwfdw";
+let devPool: pg.Pool | null = null;
+
+function enabled(): boolean {
+  return process.env.APP_ENV === "development" &&
+    process.env.SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED === "true";
+}
+function pool(): pg.Pool {
+  if (process.env.SUPABASE_DATABASE_URL) throw new Error("RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN");
+  const raw = process.env.SUPABASE_DATABASE_URL_DEV;
+  if (!raw) throw new Error("RELEASE_APPROVAL_DEV_DATABASE_UNAVAILABLE");
+  const url = new URL(raw);
+  if (!["postgres:", "postgresql:"].includes(url.protocol) ||
+      (!url.hostname.includes(DEV_PROJECT_REF) &&
+       !decodeURIComponent(url.username).includes(DEV_PROJECT_REF))) {
+    throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  }
+  devPool ??= new pg.Pool({ connectionString: raw, ssl: { rejectUnauthorized: false }, max: 2 });
+  return devPool;
+}
+function purposeHash(email: string, code: string): string {
+  const secret = process.env.SESSION_SECRET;
+  if (!secret || secret.length < 32) throw new Error("RELEASE_APPROVAL_OTP_KEY_UNAVAILABLE");
+  return crypto.createHmac("sha256", secret).update([email, TARGET.purpose, code].join("\0")).digest("hex");
+}
+function matches(saved: string, expected: string): boolean {
+  if (!/^[a-f0-9]{64}$/.test(saved) || !/^[a-f0-9]{64}$/.test(expected)) return false;
+  return crypto.timingSafeEqual(Buffer.from(saved, "hex"), Buffer.from(expected, "hex"));
+}
+async function currentOwnerEmail(req: Request): Promise<{email:string;role:string}> {
+  const userId = Number((req as any).user?.userId);
+  if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error("RELEASE_APPROVAL_OWNER_SESSION_REQUIRED");
+  const [user] = await db.select({email:usersTable.email,role:usersTable.role,accountStatus:usersTable.accountStatus})
+    .from(usersTable).where(eq(usersTable.id,userId)).limit(1);
+  const email = String(user?.email ?? "").trim().toLowerCase();
+  const role = String(user?.role ?? "").toLowerCase();
+  if (role !== "owner" || String(user?.accountStatus ?? "").toLowerCase() !== "active" ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error("RELEASE_APPROVAL_OWNER_REQUIRED");
+  }
+  return {email,role};
+}
+function fail(req:Request,res:any,err:unknown):void {
+  const code = err instanceof Error ? err.message : "";
+  req.log?.error?.({code:code.startsWith("RELEASE_APPROVAL_")?code:"UNEXPECTED"}, "Owner release approval failed");
+  if (code.startsWith("RELEASE_APPROVAL_")) {
+    const forbidden = code.endsWith("_REQUIRED") || code.endsWith("_FORBIDDEN");
+    res.status(forbidden?403:409).json({code});
+  } else res.status(503).json({code:"RELEASE_APPROVAL_UNAVAILABLE"});
+}
+router.use("/admin/release-approval", (_req,res,next) => {
+  if (!enabled()) { res.status(404).json({code:"RELEASE_APPROVAL_DEV_DISABLED"}); return; }
+  next();
+}, ownerOnly);
+
+router.get("/admin/release-approval/target", (_req,res) => {
+  res.json({status:"ready",target:TARGET,otpEnabled:true});
+});
+
+router.post("/admin/release-approval/otp/request", async (req,res) => {
+  let client:pg.PoolClient|null=null;
+  let otpId:number|null=null;
+  let committed=false;
+  try {
+    const {email}=await currentOwnerEmail(req);
+    const dbPool=pool();
+    client=await dbPool.connect();
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+TARGET.purpose]);
+    const rate=await client.query(
+      "SELECT count(*)::int AS n FROM public.bizportal_email_otp_codes WHERE email=$1 AND purpose=$2 AND created_at>now()-interval '10 minutes'",
+      [email,TARGET.purpose],
+    );
+    if(Number(rate.rows[0]?.n??0)>=3) throw new Error("RELEASE_APPROVAL_OTP_RATE_LIMIT");
+    const code=String(crypto.randomInt(0,1_000_000)).padStart(6,"0");
+    const inserted=await client.query(
+      "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at) VALUES($1,$2,$3,$4,0,now()+interval '5 minutes') RETURNING id",
+      [email,String(req.ip??"unknown").slice(0,255),TARGET.purpose,purposeHash(email,code)],
+    );
+    otpId=Number(inserted.rows[0]?.id??0)||null;
+    await client.query("COMMIT");
+    committed=true;
+    const mail=getPasswordResetEmailConfig();
+    const transporter=nodemailer.createTransport(mail.options);
+    try {
+      const sent=await transporter.sendMail({
+        from:mail.from,to:email,
+        subject:"OTP Owner — Persetujuan Release Sport Center PR #915",
+        text:[
+          "Kode OTP khusus persetujuan release Sport Center.",
+          "Repository: "+TARGET.repository,
+          "Pull Request: #"+TARGET.pullRequest,
+          "Commit SHA: "+TARGET.headSha,
+          "Target: "+TARGET.environment,
+          "Berlaku 5 menit. Maksimal 5 percobaan. Jangan bagikan kode ini.",
+          "OTP login dan OTP koreksi settlement tidak dapat digunakan untuk persetujuan ini.",
+          "Jika Anda tidak meminta persetujuan ini, abaikan email.",
+        ].join("\n"),
+      });
+      if(!sent.accepted?.length) throw new Error("RELEASE_APPROVAL_EMAIL_DELIVERY_FAILED");
+    } finally { transporter.close(); }
+    res.status(202).json({status:"otp_sent",expiresInSeconds:300,target:TARGET});
+  } catch(err) {
+    if(client&&!committed) await client.query("ROLLBACK").catch(()=>undefined);
+    if(client&&committed&&otpId){
+      await client.query("UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=now() WHERE id=$1 AND purpose=$2 AND verified_at IS NULL",[otpId,TARGET.purpose]).catch(()=>undefined);
+    }
+    fail(req,res,err);
+  } finally { client?.release(); }
+});
+
+router.post("/admin/release-approval/otp/verify", async (req,res) => {
+  let client:pg.PoolClient|null=null;
+  let committed=false;
+  try {
+    const code=req.body?.code;
+    if(typeof code!=="string"||!/^\d{6}$/.test(code)){res.status(400).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;}
+    const {email,role}=await currentOwnerEmail(req);
+    client=await pool().connect();
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+TARGET.purpose]);
+    const found=await client.query(
+      "SELECT id,code_hash,attempts FROM public.bizportal_email_otp_codes WHERE email=$1 AND purpose=$2 AND verified_at IS NULL AND expires_at>now() AND attempts<5 ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",
+      [email,TARGET.purpose],
+    );
+    const otp=found.rows[0];
+    if(!otp||!matches(String(otp.code_hash??""),purposeHash(email,code))){
+      if(otp) await client.query("UPDATE public.bizportal_email_otp_codes SET attempts=attempts+1 WHERE id=$1",[otp.id]);
+      await client.query("COMMIT"); committed=true;
+      res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
+    }
+    const duplicate=await client.query(
+      "SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='release_approval' AND doc_id=$1 AND status='approved' AND metadata->>'repository'=$2 AND metadata->>'head_sha'=$3 AND approved_at>now()-interval '30 minutes' LIMIT 1",
+      [TARGET.pullRequest,TARGET.repository,TARGET.headSha],
+    );
+    if(duplicate.rows.length) throw new Error("RELEASE_APPROVAL_ALREADY_EXISTS");
+    await client.query("UPDATE public.bizportal_email_otp_codes SET verified_at=now(),code_hash=NULL WHERE id=$1",[otp.id]);
+    const metadata={
+      purpose:"sport_center_release_approval_v1",
+      repository:TARGET.repository,
+      pullRequest:TARGET.pullRequest,
+      head_sha:TARGET.headSha,
+      target_environment:TARGET.environment,
+      otpEvidenceId:String(otp.id),
+    };
+    const saved=await client.query(
+      "INSERT INTO public.approval_requests(company_id,module,doc_type,doc_id,doc_number,requested_by,status,approved_by,approved_at,approver_role,approval_type,metadata,decided_by,decided_at) VALUES(1,'sport_center','release_approval',$1,$2,$3,'approved',$3,now(),$4,'signed_email_otp',$5::jsonb,$3,now()) RETURNING id",
+      [TARGET.pullRequest,"SC-RELEASE-PR"+TARGET.pullRequest+"-"+TARGET.headSha.slice(0,8),email,role,JSON.stringify(metadata)],
+    );
+    await client.query("COMMIT"); committed=true;
+    res.json({status:"approved",approvalId:saved.rows[0].id,releaseReference:"approval_requests:"+saved.rows[0].id,target:TARGET,expiresInSeconds:1800});
+  } catch(err) {
+    if(client&&!committed) await client.query("ROLLBACK").catch(()=>undefined);
+    fail(req,res,err);
+  } finally { client?.release(); }
+});
+
+export default router;
