@@ -177,13 +177,17 @@ test("DEV DSN parser pins the actual project and rejects libpq query overrides",
   expect(() => normalizeReleaseDevDsn(raw + "&host=attacker.example")).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   expect(() => normalizeReleaseDevDsn(raw + "&user=attacker")).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   expect(() => normalizeReleaseDevDsn(raw.replace("sslmode=require", "sslmode=disable"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
-  expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture%00only"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
-  expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture%0Aonly"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
-  expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture\nonly"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
-  expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture\ronly"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
-  expect(() => normalizeReleaseDevDsn(raw.replace("fixture-only", "fixture\tonly"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
-  expect(() => normalizeReleaseDevDsn(raw.replace("://postgres:", "://postgres\nadmin:"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
-  expect(() => normalizeReleaseDevDsn(raw.replace("://postgres:", "://postgres\tadmin:"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  for (const control of ["\\u0000", "\\n", "\\r", "\\t", "\\u007f"]) {
+    const encoded = encodeURIComponent(control);
+    for (const candidate of [
+      raw.replace("fixture-only", "fixture" + control + "only"),
+      raw.replace("://postgres:", "://postgres" + control + "admin:"),
+      raw.replace("fixture-only", "fixture" + encoded + "only"),
+      raw.replace("://postgres:", "://postgres" + encoded + "admin:"),
+    ]) {
+      expect(() => normalizeReleaseDevDsn(candidate)).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+    }
+  }
 });
 
 test("Owner OTP route emails code and commits SHA-bound receipt in isolated PostgreSQL", async () => {
@@ -233,22 +237,23 @@ test("concurrent approvals remain single-receipt under a REPEATABLE READ databas
   const firstCode = otpFromMail("owner-test@example.invalid");
   const secondCode = otpFromMail("owner2-test@example.invalid");
   const blocker = await pool.connect();
-  let pendingRequests: Promise<any>[] = [];
-  let pending: Promise<any[]> | undefined;
+  let pending: Promise<PromiseSettledResult<any>[]> | undefined;
   let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["release-target:Travelintrips/Sport-Center-Admin:915:ffc291c072556209f07e1d5bfaa1d572a213c769"]);
     const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
-    pendingRequests = [
+    pending = Promise.allSettled([
       request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: firstCode }),
       request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner2).send({ code: secondCode }),
-    ];
-    pendingRequests.forEach((promise) => { void promise.catch(() => undefined); });
-    pending = Promise.all(pendingRequests);
+    ]);
     await waitForBlockedQuery("%pg_advisory_xact_lock(hashtext($1))%", blockerPid, 3_000, 2);
     await blocker.query("COMMIT");
-    const results = await pending;
+    const outcomes = await pending;
+    const results = outcomes.map((outcome) => {
+      if (outcome.status === "rejected") throw outcome.reason;
+      return outcome.value;
+    });
     expect(results.map((result: any) => result.status).sort((a: number, b: number) => a - b)).toEqual([200, 409]);
     const receipts = await pool.query("SELECT id FROM public.approval_requests");
     expect(receipts.rows).toHaveLength(1);
@@ -258,7 +263,7 @@ test("concurrent approvals remain single-receipt under a REPEATABLE READ databas
   } finally {
     try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
     blocker.release(discardBlocker);
-    await Promise.allSettled(pendingRequests);
+    if (pending) await pending;
   }
 });
 
@@ -329,24 +334,28 @@ test("Owner revocation is rechecked under a row lock before approval commits", a
   expect(sent.status).toBe(202);
   const code = otpFromMail("owner-test@example.invalid");
   const blocker = await pool.connect();
-  let pendingVerification: Promise<any> | undefined;
+  let pendingVerification: Promise<PromiseSettledResult<any>[]> | undefined;
   let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("UPDATE sport_center.users SET account_status='disabled' WHERE id=1");
     const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
-    pendingVerification = request.post("/admin/release-approval/otp/verify")
-      .set("Authorization", "Bearer " + owner).send({ code }).then((response: any) => response);
+    pendingVerification = Promise.allSettled([
+      request.post("/admin/release-approval/otp/verify")
+        .set("Authorization", "Bearer " + owner).send({ code }).then((response: any) => response),
+    ]);
     await waitForBlockedQuery("%sport_center.users%FOR UPDATE%", blockerPid);
     await blocker.query("COMMIT");
-    const result = await pendingVerification;
+    const [outcome] = await pendingVerification;
+    if (outcome.status === "rejected") throw outcome.reason;
+    const result = outcome.value;
     expect(result.status).toBe(403);
     expect(result.body.code).toBe("RELEASE_APPROVAL_OWNER_REQUIRED");
     expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
   } finally {
     try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
     blocker.release(discardBlocker);
-    await pendingVerification?.catch(()=>undefined);
+    if (pendingVerification) await pendingVerification;
     await pool.query("UPDATE sport_center.users SET account_status='active' WHERE id=1");
   }
 });
@@ -357,18 +366,22 @@ test("OTP expiring while verification waits on its row lock cannot approve", asy
   const code = otpFromMail("owner-test@example.invalid");
   const otp = await pool.query("SELECT id FROM public.bizportal_email_otp_codes WHERE email='owner-test@example.invalid' ORDER BY id DESC LIMIT 1");
   const blocker = await pool.connect();
-  let pendingVerification: Promise<any> | undefined;
+  let pendingVerification: Promise<PromiseSettledResult<any>[]> | undefined;
   let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("UPDATE public.bizportal_email_otp_codes SET expires_at=clock_timestamp()+interval '3 seconds' WHERE id=$1",[otp.rows[0].id]);
     const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
-    pendingVerification = request.post("/admin/release-approval/otp/verify")
-      .set("Authorization", "Bearer " + owner).send({ code }).then((response: any) => response);
+    pendingVerification = Promise.allSettled([
+      request.post("/admin/release-approval/otp/verify")
+        .set("Authorization", "Bearer " + owner).send({ code }).then((response: any) => response),
+    ]);
     await waitForBlockedQuery("%SELECT id::text AS id,code_hash,attempts FROM public.bizportal_email_otp_codes%FOR UPDATE%", blockerPid);
     await blocker.query("SELECT pg_sleep(3.1)");
     await blocker.query("COMMIT");
-    const result = await pendingVerification;
+    const [outcome] = await pendingVerification;
+    if (outcome.status === "rejected") throw outcome.reason;
+    const result = outcome.value;
     expect(result.status).toBe(401);
     expect(result.body.code).toBe("RELEASE_APPROVAL_OTP_INVALID");
     expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
@@ -376,20 +389,22 @@ test("OTP expiring while verification waits on its row lock cannot approve", asy
   } finally {
     try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
     blocker.release(discardBlocker);
-    await pendingVerification?.catch(()=>undefined);
+    if (pendingVerification) await pendingVerification;
   }
 }, 15_000);
 
 test("SMTP waits outside database transactions and a superseded pending email cannot reactivate", async () => {
   let markStarted!: () => void;
   let releaseMail!: () => void;
-  let firstPromise: Promise<any> | undefined;
+  let firstPromise: Promise<PromiseSettledResult<any>[]> | undefined;
   let startTimer: ReturnType<typeof setTimeout> | undefined;
   const started = new Promise<void>((resolve) => { markStarted = resolve; });
   const wait = new Promise<void>((resolve) => { releaseMail = resolve; });
   nextMailGate = {started:markStarted,wait};
   try {
-    firstPromise = request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({}).then((response: any) => response);
+    firstPromise = Promise.allSettled([
+      request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({}).then((response: any) => response),
+    ]);
     await Promise.race([
       started,
       new Promise<void>((_resolve,reject) => { startTimer=setTimeout(()=>reject(new Error("MOCK_SMTP_START_TIMEOUT")),3_000); }),
@@ -399,7 +414,9 @@ test("SMTP waits outside database transactions and a superseded pending email ca
     expect(second.status).toBe(202);
     const secondCode = otpFromMail("owner-test@example.invalid");
     releaseMail();
-    const first = await firstPromise;
+    const [firstOutcome] = await firstPromise;
+    if (firstOutcome.status === "rejected") throw firstOutcome.reason;
+    const first = firstOutcome.value;
     expect(first.status).toBe(409);
     expect(first.body.code).toBe("RELEASE_APPROVAL_OTP_SUPERSEDED");
     if (firstCode !== secondCode) {
@@ -413,7 +430,7 @@ test("SMTP waits outside database transactions and a superseded pending email ca
   } finally {
     if(startTimer) clearTimeout(startTimer);
     releaseMail();
-    await firstPromise?.catch(()=>undefined);
+    if (firstPromise) await firstPromise;
   }
 }, 15_000);
 
@@ -472,25 +489,29 @@ test("session expiry during Owner row lock wait is rejected at decision time", a
   const code = otpFromMail("owner-test@example.invalid");
   const expiringOwner = session(1, "owner", 5_000);
   const blocker = await pool.connect();
-  let pendingVerification: Promise<any> | undefined;
+  let pendingVerification: Promise<PromiseSettledResult<any>[]> | undefined;
   let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("UPDATE sport_center.users SET email=email WHERE id=1");
     const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
-    pendingVerification = request.post("/admin/release-approval/otp/verify")
-      .set("Authorization", "Bearer " + expiringOwner).send({ code }).then((response: any) => response);
+    pendingVerification = Promise.allSettled([
+      request.post("/admin/release-approval/otp/verify")
+        .set("Authorization", "Bearer " + expiringOwner).send({ code }).then((response: any) => response),
+    ]);
     await waitForBlockedQuery("%sport_center.users%FOR UPDATE%", blockerPid);
     await blocker.query("SELECT pg_sleep(5.1)");
     await blocker.query("COMMIT");
-    const result = await pendingVerification;
+    const [outcome] = await pendingVerification;
+    if (outcome.status === "rejected") throw outcome.reason;
+    const result = outcome.value;
     expect(result.status).toBe(401);
     expect(result.body.code).toBe("RELEASE_APPROVAL_SESSION_INVALID");
     expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
   } finally {
     try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
     blocker.release(discardBlocker);
-    await pendingVerification?.catch(()=>undefined);
+    if (pendingVerification) await pendingVerification;
   }
 }, 15_000);
 
@@ -500,19 +521,23 @@ test("session validity is enforced at the OTP decision after a database lock wai
   const code = otpFromMail("owner-test@example.invalid");
   const original = (await pool.query("SELECT id,code_hash,verified_at IS NOT NULL AS is_verified,attempts FROM public.bizportal_email_otp_codes")).rows[0];
   const blocker = await pool.connect();
-  let pendingVerification: Promise<any> | undefined;
+  let pendingVerification: Promise<PromiseSettledResult<any>[]> | undefined;
   let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
     await blocker.query("SELECT id FROM public.bizportal_email_otp_codes WHERE id=$1 FOR UPDATE",[original.id]);
     const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
     const expiringOwner = session(1, "owner", 5_000);
-    pendingVerification = request.post("/admin/release-approval/otp/verify")
-      .set("Authorization", "Bearer " + expiringOwner).send({ code }).then((response: any) => response);
+    pendingVerification = Promise.allSettled([
+      request.post("/admin/release-approval/otp/verify")
+        .set("Authorization", "Bearer " + expiringOwner).send({ code }).then((response: any) => response),
+    ]);
     await waitForBlockedQuery("%SELECT id::text AS id,code_hash,attempts FROM public.bizportal_email_otp_codes%FOR UPDATE%", blockerPid);
     await blocker.query("SELECT pg_sleep(5.1)");
     await blocker.query("COMMIT");
-    const result = await pendingVerification;
+    const [outcome] = await pendingVerification;
+    if (outcome.status === "rejected") throw outcome.reason;
+    const result = outcome.value;
     expect(result.status).toBe(401);
     expect(result.body.code).toBe("RELEASE_APPROVAL_SESSION_INVALID");
     expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
@@ -520,7 +545,7 @@ test("session validity is enforced at the OTP decision after a database lock wai
   } finally {
     try { await blocker.query("ROLLBACK"); } catch { discardBlocker = true; }
     blocker.release(discardBlocker);
-    await pendingVerification?.catch(()=>undefined);
+    if (pendingVerification) await pendingVerification;
   }
 }, 15_000);
 
