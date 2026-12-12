@@ -20,6 +20,30 @@ function markerError(code, cause) {
   return error;
 }
 
+function decodeCliInput(raw) {
+  if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe) {
+    return raw.subarray(2).toString("utf16le");
+  }
+  if (raw.length >= 2 && raw[0] === 0xfe && raw[1] === 0xff) {
+    const body = Buffer.from(raw.subarray(2));
+    if (body.length % 2 === 0) body.swap16();
+    return body.toString("utf16le");
+  }
+  if (raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf) {
+    return raw.subarray(3).toString("utf8");
+  }
+  if (raw.length >= 4 && raw.length % 2 === 0) {
+    let zeroHighBytes = 0;
+    for (let i = 1; i < raw.length; i += 2) {
+      if (raw[i] === 0) zeroHighBytes++;
+    }
+    if (zeroHighBytes >= Math.floor(raw.length / 4)) {
+      return raw.toString("utf16le");
+    }
+  }
+  return raw.toString("utf8");
+}
+
 function validAckTimestamp(value) {
   return typeof value === "string" && ACK_TIMESTAMP.test(value) &&
     Number.isFinite(Date.parse(value));
@@ -126,7 +150,7 @@ async function runCli() {
   for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
   let marker;
   try {
-    marker = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    marker = JSON.parse(decodeCliInput(Buffer.concat(chunks)));
   } catch (error) {
     throw markerError("MARKER_WRITE_FAILED", error);
   }
@@ -138,9 +162,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   runCli().catch((error) => {
     const safeCode = error?.code === "MARKER_USAGE_ERROR" ? error.code :
       error?.code === "MARKER_READ_FAILED" ? error.code : "MARKER_WRITE_FAILED";
-    const causeCode = typeof error?.cause?.code === "string" &&
-      /^[A-Z0-9_]+$/.test(error.cause.code) ? ":" + error.cause.code : "";
-    process.stderr.write(safeCode + causeCode + "\n");
+    const causeDetail = typeof error?.cause?.code === "string" &&
+      /^[A-Z0-9_]+$/.test(error.cause.code) ? error.cause.code :
+      error?.cause?.message === "INVALID_MARKER" ? "INVALID_MARKER" :
+      error?.cause?.name === "SyntaxError" ? "INVALID_JSON" : "";
+    process.stderr.write(safeCode + (causeDetail ? ":" + causeDetail : "") + "\n");
     process.exitCode = 1;
   });
 }

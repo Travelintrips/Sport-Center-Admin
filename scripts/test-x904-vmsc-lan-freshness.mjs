@@ -171,6 +171,21 @@ test("marker CLI exposes the exact read/write contract used by the PowerShell wr
   const read=spawnSync(process.execPath,[modulePath,"read",markerPath],{encoding:"utf8"});
   assert.equal(read.status,0,read.stderr);
   assert.deepEqual(JSON.parse(read.stdout).previous,value);
+  const invalidWrite=spawnSync(process.execPath,[modulePath,"write",markerPath],{
+    input:"{broken-json",encoding:"utf8",
+  });
+  assert.notEqual(invalidWrite.status,0);
+  assert.match(invalidWrite.stderr,/MARKER_WRITE_FAILED:INVALID_JSON/);  const utf16Value=markerValue(114,15772,new Date(now+2000).toISOString());
+  for(const input of [
+    Buffer.concat([Buffer.from([0xff,0xfe]),Buffer.from(JSON.stringify(utf16Value),"utf16le")]),
+    Buffer.from(JSON.stringify(utf16Value),"utf16le"),
+  ]){
+    const utf16Write=spawnSync(process.execPath,[modulePath,"write",markerPath],{input,encoding:"utf8"});
+    assert.equal(utf16Write.status,0,utf16Write.stderr);
+    const utf16Read=spawnSync(process.execPath,[modulePath,"read",markerPath],{encoding:"utf8"});
+    assert.equal(utf16Read.status,0,utf16Read.stderr);
+    assert.deepEqual(JSON.parse(utf16Read.stdout).previous,utf16Value);
+  }
 });
 test("legacy Windows PowerShell 5.1 UTF-16LE future ACK remains fail-closed",async(t)=>{
   const {markerPath}=await markerFixture(t);
@@ -197,7 +212,8 @@ test("marker helper read/write contract works through Windows PowerShell 5.1 pip
     "$marker='"+target+"'",
     "$payload=@{users=113;logs=15771;last_ack_utc='2026-12-12T12:00:00.000Z'}|ConvertTo-Json -Compress",
     "$written=@($payload | & $node $helper write $marker 2>&1)",
-    "if($LASTEXITCODE -ne 0 -or $written.Count -ne 1 -or [string]$written[0] -cne 'MARKER_WRITE_OK'){throw 'PS_WRITE_CONTRACT_FAILED'}",
+    "$writeExit=$LASTEXITCODE",
+    "if($writeExit -ne 0 -or $written.Count -ne 1 -or [string]$written[0] -cne 'MARKER_WRITE_OK'){throw ('PS_WRITE_CONTRACT_FAILED exit='+$writeExit+' output='+($written -join '|'))}",
     "$read=@(& $node $helper read $marker 2>&1)",
     "if($LASTEXITCODE -ne 0 -or $read.Count -ne 1){throw 'PS_READ_CONTRACT_FAILED'}",
     "$state=[string]$read[0]|ConvertFrom-Json -ErrorAction Stop",
