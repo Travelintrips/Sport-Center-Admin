@@ -26,7 +26,7 @@ export function parseReleaseApprovalTestDsn(raw: string): ReleaseApprovalTestPgC
       parsed.search !== "" || parsed.hash !== "" ||
       decodeURIComponent(parsed.username) !== user ||
       decodeURIComponent(parsed.password) !== password ||
-      !user || !password) {
+      !user || !password || user.includes("\u0000") || password.includes("\u0000")) {
     throw new Error("RELEASE_APPROVAL_TEST_DATABASE_SCOPE_DENIED");
   }
   return { host: match[4] as "127.0.0.1" | "localhost", port, database: "release_approval_ci", user, password };

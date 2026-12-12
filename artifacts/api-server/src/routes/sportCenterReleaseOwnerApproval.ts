@@ -103,7 +103,12 @@ function pool(): PgPool {
     const testUrl = process.env.RELEASE_APPROVAL_TEST_DATABASE_URL;
     if (!testUrl) throw new Error("RELEASE_APPROVAL_TEST_DATABASE_UNAVAILABLE");
     const testConfig = parseReleaseApprovalTestDsn(testUrl);
-    devPool ??= new Pool({ ...testConfig, max: 2, allowExitOnIdle: true });
+    devPool ??= new Pool({
+      ...testConfig,
+      max: 2,
+      allowExitOnIdle: true,
+      options: "-c default_transaction_isolation='repeatable read' -c TimeZone=Pacific/Honolulu -c DateStyle='SQL, DMY'",
+    });
     return devPool;
   }
   const raw = process.env.SUPABASE_DATABASE_URL_DEV;
@@ -117,6 +122,19 @@ function pool(): PgPool {
   devPool ??= new Pool({ connectionString, ssl: { rejectUnauthorized: true }, max: 2 });
   return devPool;
 }
+export async function readReleaseApprovalTestPoolSettings(): Promise<Record<string,string>> {
+  if (process.env.NODE_ENV !== "test") throw new Error("RELEASE_APPROVAL_TEST_ONLY");
+  const client = await pool().connect();
+  try {
+    const result = await client.query(
+      "SELECT current_setting('default_transaction_isolation') AS default_transaction_isolation,current_setting('transaction_isolation') AS transaction_isolation,current_setting('TimeZone') AS timezone,current_setting('DateStyle') AS datestyle",
+    );
+    return result.rows[0] ?? {};
+  } finally {
+    client.release();
+  }
+}
+
 function purposeHash(email: string, code: string): string {
   const secret = process.env.SESSION_SECRET;
   if (!secret || secret.length < 32) throw new Error("RELEASE_APPROVAL_OTP_KEY_UNAVAILABLE");

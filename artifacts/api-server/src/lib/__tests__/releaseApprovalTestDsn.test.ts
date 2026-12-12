@@ -33,6 +33,8 @@ test("fixture DSN parser rejects query, fragment, wrong host, wrong database, pr
     valid.replace("postgresql:","https:"),
     valid.replace(":5432/",":99999/"),
     valid.replace("fixture-only",""),
+    valid.replace("://postgres:","://postgres%00admin:"),
+    valid.replace("fixture-only","fixture%00only"),
     "postgresql://postgres:fixture-only?host=127.0.0.1:5432/release_approval_ci",
   ]) {
     expect(() => parseReleaseApprovalTestDsn(raw)).toThrow("RELEASE_APPROVAL_TEST_DATABASE_SCOPE_DENIED");

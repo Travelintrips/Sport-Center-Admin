@@ -28,7 +28,11 @@ test("release approval is default-off and strictly DEV gated",()=>{
  assert.doesNotMatch(route,/rejectUnauthorized:\s*false/);
  assert.match(route,/REQUIRED_SCHEMA_COLUMNS/);
  assert.match(route,/parseReleaseApprovalTestDsn/);
- assert.match(route,/new Pool\(\{ \.\.\.testConfig/);
+ assert.match(route,/new Pool\(\{/);
+ assert.match(route,/default_transaction_isolation='repeatable read'/);
+ assert.match(route,/TimeZone=Pacific\/Honolulu/);
+ assert.match(route,/DateStyle='SQL, DMY'/);
+ assert.match(route,/readReleaseApprovalTestPoolSettings/);
  assert.match(route,/ownerOnly,\s*async \(req,res,next\)/);
  assert.match(route,/RELEASE_APPROVAL_SCHEMA_UNAVAILABLE/);
 });
@@ -116,7 +120,8 @@ test("concurrent Owners cannot create duplicate active approval receipts",()=>{
  assert.match(route,/pg_advisory_xact_lock\(hashtext\(\$1\)\)/);
  assert.match(route,/RELEASE_APPROVAL_ALREADY_EXISTS/);
  assert.match(realPg,/concurrent approvals remain single-receipt under a REPEATABLE READ database default/);
- assert.match(realPg,/ALTER DATABASE release_approval_ci SET default_transaction_isolation TO 'repeatable read'/);
+ assert.match(realPg,/readReleaseApprovalTestPoolSettings/);
+ assert.match(realPg,/writerSettings\.transaction_isolation/);
  assert.match(realPg,/waitForBlockedQuery\("%pg_advisory_xact_lock\(hashtext\(\$1\)\)%", blockerPid, 3_000, 2\)/);
 });
 
@@ -172,12 +177,15 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(realPg,/parseReleaseApprovalTestDsn/);
  assert.match(realPg,/fixtureConfig/);
  assert.match(dsnUnit,/fixture DSN parser rejects query, fragment, wrong host, wrong database, protocol and port/);
+ assert.match(dsnUnit,/fixture%00only/);
+ assert.match(helper,/user\.includes\("\\u0000"\)/);
+ assert.match(helper,/password\.includes\("\\u0000"\)/);
  assert.match(dsn,/match\[0\] !== raw/);
  assert.match(realPg,/receipt expiry remains exact UTC under alternate TimeZone and DateStyle/);
  assert.match(realPg,/verified_at IS NOT NULL AS is_verified/);
  assert.match(realPg,/expires_at<=clock_timestamp\(\) AS expired/);
- assert.match(realPg,/ALTER DATABASE release_approval_ci SET TimeZone TO 'Pacific\/Honolulu'/);
- assert.match(realPg,/ALTER DATABASE release_approval_ci SET DateStyle TO 'SQL, DMY'/);
+ assert.match(realPg,/SET LOCAL TIME ZONE 'Pacific\/Honolulu'/);
+ assert.match(realPg,/SET LOCAL DateStyle TO 'SQL, DMY'/);
  assert.match(realPg,/otp\.verified_at=approval\.approved_at AND approval\.approved_at=approval\.decided_at/);
  assert.match(realPg,/\.\\d\{6\}Z\$/);
  assert.match(realPg,/schema preflight rejects reduced timestamp precision/);
