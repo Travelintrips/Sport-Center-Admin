@@ -3,6 +3,7 @@ import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import * as nodemailer from "nodemailer";
 import { Pool, type Pool as PgPool, type PoolClient } from "pg";
 import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail";
+import { parseReleaseApprovalTestDsn } from "../lib/releaseApprovalTestDsn";
 
 const router = Router();
 
@@ -101,10 +102,8 @@ function pool(): PgPool {
   if (process.env.NODE_ENV === "test") {
     const testUrl = process.env.RELEASE_APPROVAL_TEST_DATABASE_URL;
     if (!testUrl) throw new Error("RELEASE_APPROVAL_TEST_DATABASE_UNAVAILABLE");
-    let parsed: URL;
-    try { parsed = new URL(testUrl); } catch { throw new Error("RELEASE_APPROVAL_TEST_DATABASE_INVALID"); }
-    if (!["127.0.0.1", "localhost"].includes(parsed.hostname) || parsed.pathname !== "/release_approval_ci" || !parsed.port || parsed.search !== "" || parsed.hash !== "" || !["postgres:", "postgresql:"].includes(parsed.protocol)) throw new Error("RELEASE_APPROVAL_TEST_DATABASE_SCOPE_DENIED");
-    devPool ??= new Pool({ connectionString: testUrl, max: 2, allowExitOnIdle: true });
+    const testConfig = parseReleaseApprovalTestDsn(testUrl);
+    devPool ??= new Pool({ ...testConfig, max: 2, allowExitOnIdle: true });
     return devPool;
   }
   const raw = process.env.SUPABASE_DATABASE_URL_DEV;
@@ -233,7 +232,7 @@ async function expireOtpReservation(id: string, email: string): Promise<void> {
   let committed = false;
   let discardClient = false;
   try {
-    await client.query("BEGIN");
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [email + ":" + TARGET.purpose]);
     await client.query(
       "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp() WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL",
@@ -265,7 +264,7 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
   let otpId="";
   try {
     reservationClient=await pool().connect();
-    await reservationClient.query("BEGIN");
+    await reservationClient.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     const owner=await lockCurrentOwner(reservationClient,req);
     email=owner.email;
     await reservationClient.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+TARGET.purpose]);
@@ -333,7 +332,7 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
   let activationDiscardClient=false;
   try {
     activationClient=await pool().connect();
-    await activationClient.query("BEGIN");
+    await activationClient.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     await activationClient.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+TARGET.purpose]);
     const activated=await activationClient.query(
       "UPDATE public.bizportal_email_otp_codes SET code_hash=$1,expires_at=clock_timestamp()+interval '5 minutes' WHERE id=$2 AND email=$3 AND purpose=$4 AND code_hash IS NULL AND verified_at IS NULL AND expires_at>clock_timestamp() RETURNING id::text AS id",
@@ -359,7 +358,7 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
     const code=req.body?.code;
     if(typeof code!=="string"||! /^\d{6}$/.test(code)){res.status(400).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;}
     client=await pool().connect();
-    await client.query("BEGIN");
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     const {email,role}=await lockCurrentOwner(client,req);
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+TARGET.purpose]);
     await client.query(

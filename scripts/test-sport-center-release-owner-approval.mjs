@@ -9,6 +9,7 @@ const app=readFileSync(resolve(root,"artifacts/sport-center/src/App.tsx"),"utf8"
 const nav=readFileSync(resolve(root,"artifacts/sport-center/src/components/layout/AdminLayout.tsx"),"utf8");
 const page=readFileSync(resolve(root,"artifacts/sport-center/src/pages/admin/OwnerReleaseApprovalDev.tsx"),"utf8");
 const realPg=readFileSync(resolve(root,"artifacts/api-server/src/routes/__tests__/sportCenterReleaseOwnerApproval.realPg.test.ts"),"utf8");
+const dsnUnit=readFileSync(resolve(root,"artifacts/api-server/src/lib/__tests__/releaseApprovalTestDsn.test.ts"),"utf8");
 
 test("release approval is default-off and strictly DEV gated",()=>{
  assert.match(route,/APP_ENV === "development"/);
@@ -59,6 +60,7 @@ test("only current Owner can request and verify purpose-bound email OTP",()=>{
  assert.match(route,/createHmac\("sha256"/);
  assert.match(route,/expires_at>clock_timestamp\(\)/);
  assert.match(route,/FOR UPDATE/);
+ assert.match(route,/BEGIN ISOLATION LEVEL READ COMMITTED/);
  assert.match(route,/WITH decision AS MATERIALIZED/);
  assert.match(route,/clock_timestamp\(\)/);
  assert.match(route,/verified_at=\$5::timestamptz/);
@@ -111,7 +113,8 @@ test("concurrent Owners cannot create duplicate active approval receipts",()=>{
  assert.match(route,/release-target:/);
  assert.match(route,/pg_advisory_xact_lock\(hashtext\(\$1\)\)/);
  assert.match(route,/RELEASE_APPROVAL_ALREADY_EXISTS/);
- assert.match(realPg,/concurrent approvals from two active Owners create exactly one receipt/);
+ assert.match(realPg,/concurrent approvals remain single-receipt under a REPEATABLE READ database default/);
+ assert.match(realPg,/ALTER DATABASE release_approval_ci SET default_transaction_isolation TO 'repeatable read'/);
 });
 
 test("verified OTP creates a SHA-bound approval receipt, not an executor",()=>{
@@ -151,7 +154,8 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(route,/information_schema\.columns/);
  assert.match(route,/is_nullable/);
  assert.match(route,/metadataType/);
- assert.match(realPg,/validateReleaseApprovalFixtureDsn/);
+ assert.match(realPg,/parseReleaseApprovalTestDsn/);
+ assert.match(realPg,/fixtureConfig/);
  assert.match(realPg,/release_approval_ci/);
  assert.match(realPg,/schema preflight fails closed on missing columns and non-null OTP hash schema/);
  assert.match(realPg,/ALTER TABLE public\.bizportal_email_otp_codes ALTER COLUMN code_hash SET NOT NULL/);
@@ -160,7 +164,10 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(realPg,/DROP TABLE sport_center\.users RESTRICT/);
  assert.match(realPg,/RELEASE_APPROVAL_FIXTURE_DATABASE_NOT_EMPTY/);
  assert.match(realPg,/ownsApprovalTable/);
- assert.match(realPg,/validateReleaseApprovalFixtureDsn/);
+ assert.match(dsnUnit,/encoded credentials/);
+ assert.match(dsnUnit,/query, fragment, wrong host, wrong database, protocol and port/);
+ assert.match(realPg,/parseReleaseApprovalTestDsn/);
+ assert.match(realPg,/fixtureConfig/);
  assert.match(realPg,/fixture DSN rejects query, fragment, wrong host and wrong database before connecting/);
  assert.match(realPg,/receipt expiry remains exact UTC under alternate TimeZone and DateStyle/);
  assert.match(realPg,/schema preflight rejects reduced timestamp precision/);

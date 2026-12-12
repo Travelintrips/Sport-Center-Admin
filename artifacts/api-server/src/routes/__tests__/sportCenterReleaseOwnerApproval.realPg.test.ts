@@ -2,21 +2,9 @@ import { jest, beforeAll, beforeEach, afterAll, test, expect } from "@jest/globa
 import { createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { Pool } from "pg";
+import { parseReleaseApprovalTestDsn } from "../../lib/releaseApprovalTestDsn.js";
 
-function validateReleaseApprovalFixtureDsn(raw: string | undefined): string {
-  if (!raw) throw new Error("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
-  let parsed: URL;
-  try { parsed = new URL(raw); } catch { throw new Error("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED"); }
-  if (!["postgres:","postgresql:"].includes(parsed.protocol) ||
-      !["127.0.0.1","localhost"].includes(parsed.hostname) ||
-      !parsed.port || parsed.pathname !== "/release_approval_ci" ||
-      parsed.search !== "" || parsed.hash !== "" ||
-      !parsed.username || !parsed.password) {
-    throw new Error("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
-  }
-  return raw;
-}
-const url = validateReleaseApprovalFixtureDsn(process.env.RELEASE_APPROVAL_TEST_DATABASE_URL);
+const fixtureConfig = parseReleaseApprovalTestDsn(process.env.RELEASE_APPROVAL_TEST_DATABASE_URL ?? "");
 if (process.env.NODE_ENV !== "test" || process.env.APP_ENV !== "development") {
   throw new Error("RELEASE_APPROVAL_TEST_ENV_REQUIRED");
 }
@@ -59,7 +47,7 @@ jest.unstable_mockModule("@workspace/db", () => ({
   usersTable: {},
 }));
 
-const pool = new Pool({ connectionString: url, max: 2 });
+let pool: Pool;
 let createIssuedToken: ((userId: number, role: string, tenantId?: number | null) => string) | undefined;
 const session = (userId: number, role: string, expiresInMs?: number) => {
   if (expiresInMs === undefined && createIssuedToken) return createIssuedToken(userId, role);
@@ -73,14 +61,14 @@ const otpFromMail = (email: string): string => {
   if (!match) throw new Error("MOCK_EMAIL_OTP_MISSING");
   return match[1];
 };
-async function waitForBlockedQuery(pattern: string, blockerPid: number, timeoutMs = 3_000): Promise<void> {
+async function waitForBlockedQuery(pattern: string, blockerPid: number, timeoutMs = 3_000, expectedCount = 1): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const blocked = await pool.query(
-      "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND state='active' AND wait_event_type='Lock' AND query ILIKE $1 AND $2::int=ANY(pg_blocking_pids(pid)) LIMIT 1",
+      "SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname=current_database() AND state='active' AND wait_event_type='Lock' AND query ILIKE $1 AND $2::int=ANY(pg_blocking_pids(pid))",
       [pattern,blockerPid],
     );
-    if (blocked.rows.length) return;
+    if (Number(blocked.rows[0]?.count ?? 0) >= expectedCount) return;
     await new Promise<void>((resolve) => setTimeout(resolve, 25));
   }
   throw new Error("EXPECTED_DATABASE_LOCK_WAIT_NOT_OBSERVED");
@@ -93,11 +81,13 @@ let owner2 = "";
 let normalizeReleaseDevDsn: (raw: string) => string;
 
 let ownsSportCenterSchema = false;
+let ownsIsolationOverride = false;
 let ownsUsersTable = false;
 let ownsOtpTable = false;
 let ownsApprovalTable = false;
 
 beforeAll(async () => {
+  pool = new Pool({ ...fixtureConfig, max: 2 });
   const existing = await pool.query(
     "SELECT to_regnamespace('sport_center') IS NOT NULL AS sport_center_schema,to_regclass('public.bizportal_email_otp_codes') IS NOT NULL AS otp_table,to_regclass('public.approval_requests') IS NOT NULL AS approval_table",
   );
@@ -113,6 +103,8 @@ beforeAll(async () => {
   ownsOtpTable = true;
   await pool.query("CREATE TABLE public.approval_requests(id bigserial PRIMARY KEY,company_id integer NOT NULL,module text NOT NULL,doc_type text NOT NULL,doc_id integer NOT NULL,doc_number text NOT NULL,requested_by text NOT NULL,status text NOT NULL,approved_by text NOT NULL,approved_at timestamptz NOT NULL,approver_role text NOT NULL,approval_type text NOT NULL,metadata jsonb NOT NULL,decided_by text NOT NULL,decided_at timestamptz NOT NULL)");
   ownsApprovalTable = true;
+  await pool.query("ALTER DATABASE release_approval_ci SET default_transaction_isolation TO 'repeatable read'");
+  ownsIsolationOverride = true;
   const { createToken } = await import("../../lib/auth.js");
   createIssuedToken = createToken;
   const require = createRequire(import.meta.url);
@@ -138,26 +130,26 @@ beforeEach(async () => {
 });
 
 afterAll(async () => {
+  const cleanupErrors: unknown[] = [];
+  const cleanup = async (owned: boolean, sql: string) => {
+    if (!owned) return;
+    try { await pool.query(sql); } catch (err) { cleanupErrors.push(err); }
+  };
   try {
-    if (ownsApprovalTable) await pool.query("DROP TABLE public.approval_requests RESTRICT");
-    if (ownsOtpTable) await pool.query("DROP TABLE public.bizportal_email_otp_codes RESTRICT");
-    if (ownsUsersTable) await pool.query("DROP TABLE sport_center.users RESTRICT");
-    if (ownsSportCenterSchema) await pool.query("DROP SCHEMA sport_center RESTRICT");
+    await cleanup(ownsIsolationOverride, "ALTER DATABASE release_approval_ci RESET default_transaction_isolation");
+    await cleanup(ownsApprovalTable, "DROP TABLE public.approval_requests RESTRICT");
+    await cleanup(ownsOtpTable, "DROP TABLE public.bizportal_email_otp_codes RESTRICT");
+    await cleanup(ownsUsersTable, "DROP TABLE sport_center.users RESTRICT");
+    await cleanup(ownsSportCenterSchema, "DROP SCHEMA sport_center RESTRICT");
   } finally {
     await pool.end();
   }
+  if (cleanupErrors.length) throw new Error("RELEASE_APPROVAL_FIXTURE_CLEANUP_FAILED: " + cleanupErrors.length);
 });
 
 
 
-test("fixture DSN rejects query, fragment, wrong host and wrong database before connecting", () => {
-  const valid = "postgresql://postgres:fixture-only@127.0.0.1:5432/release_approval_ci";
-  expect(validateReleaseApprovalFixtureDsn(valid)).toBe(valid);
-  expect(() => validateReleaseApprovalFixtureDsn(valid + "?host=attacker.example")).toThrow("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
-  expect(() => validateReleaseApprovalFixtureDsn(valid + "#host=attacker.example")).toThrow("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
-  expect(() => validateReleaseApprovalFixtureDsn(valid.replace("127.0.0.1","attacker.example"))).toThrow("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
-  expect(() => validateReleaseApprovalFixtureDsn(valid.replace("/release_approval_ci","/postgres"))).toThrow("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
-});
+
 
 test("standard Owner test sessions are issued by the production auth createToken function", async () => {
   expect(createIssuedToken).toBeDefined();
@@ -220,23 +212,37 @@ test("Owner OTP route emails code and commits SHA-bound receipt in isolated Post
   expect((await request.post("/admin/release-approval/execute").set("Authorization", "Bearer " + owner).send({})).status).toBe(404);
 });
 
-test("concurrent approvals from two active Owners create exactly one receipt", async () => {
+test("concurrent approvals remain single-receipt under a REPEATABLE READ database default", async () => {
   const first = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
   const second = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner2).send({});
   expect(first.status).toBe(202);
   expect(second.status).toBe(202);
   const firstCode = otpFromMail("owner-test@example.invalid");
   const secondCode = otpFromMail("owner2-test@example.invalid");
-  const results = await Promise.all([
-    request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: firstCode }),
-    request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner2).send({ code: secondCode }),
-  ]);
-  expect(results.map((result: any) => result.status).sort((a: number, b: number) => a - b)).toEqual([200, 409]);
-  const receipts = await pool.query("SELECT id FROM public.approval_requests");
-  expect(receipts.rows).toHaveLength(1);
-  const codes = await pool.query("SELECT code_hash,verified_at FROM public.bizportal_email_otp_codes ORDER BY id");
-  expect(codes.rows).toHaveLength(2);
-  expect(codes.rows.every((row: any) => row.code_hash === null && row.verified_at !== null)).toBe(true);
+  const blocker = await pool.connect();
+  let pending: Promise<any[]> | undefined;
+  try {
+    await blocker.query("BEGIN");
+    await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["release-target:Travelintrips/Sport-Center-Admin:915:ffc291c072556209f07e1d5bfaa1d572a213c769"]);
+    const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+    pending = Promise.all([
+      request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: firstCode }),
+      request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner2).send({ code: secondCode }),
+    ]);
+    await waitForBlockedQuery("%pg_advisory_xact_lock(hashtext($1))%", blockerPid, 3_000, 2);
+    await blocker.query("COMMIT");
+    const results = await pending;
+    expect(results.map((result: any) => result.status).sort((a: number, b: number) => a - b)).toEqual([200, 409]);
+    const receipts = await pool.query("SELECT id FROM public.approval_requests");
+    expect(receipts.rows).toHaveLength(1);
+    const codes = await pool.query("SELECT code_hash,verified_at FROM public.bizportal_email_otp_codes ORDER BY id");
+    expect(codes.rows).toHaveLength(2);
+    expect(codes.rows.every((row: any) => row.code_hash === null && row.verified_at !== null)).toBe(true);
+  } finally {
+    await blocker.query("ROLLBACK").catch(() => undefined);
+    blocker.release();
+    await pending?.catch(()=>undefined);
+  }
 });
 
 test("SMTP failure persists only an inactive attempt; resend invalidates the previous code", async () => {
