@@ -3,10 +3,20 @@ import { createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { Pool } from "pg";
 
-const url = process.env.RELEASE_APPROVAL_TEST_DATABASE_URL;
-if (!url || !/^postgres(?:ql)?:\/\/[^@/]+@127\.0\.0\.1:\d+\/release_approval_ci$/.test(url)) {
-  throw new Error("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
+function validateReleaseApprovalFixtureDsn(raw: string | undefined): string {
+  if (!raw) throw new Error("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
+  let parsed: URL;
+  try { parsed = new URL(raw); } catch { throw new Error("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED"); }
+  if (!["postgres:","postgresql:"].includes(parsed.protocol) ||
+      !["127.0.0.1","localhost"].includes(parsed.hostname) ||
+      !parsed.port || parsed.pathname !== "/release_approval_ci" ||
+      parsed.search !== "" || parsed.hash !== "" ||
+      !parsed.username || !parsed.password) {
+    throw new Error("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
+  }
+  return raw;
 }
+const url = validateReleaseApprovalFixtureDsn(process.env.RELEASE_APPROVAL_TEST_DATABASE_URL);
 if (process.env.NODE_ENV !== "test" || process.env.APP_ENV !== "development") {
   throw new Error("RELEASE_APPROVAL_TEST_ENV_REQUIRED");
 }
@@ -83,6 +93,7 @@ let owner2 = "";
 let normalizeReleaseDevDsn: (raw: string) => string;
 
 let ownsSportCenterSchema = false;
+let ownsUsersTable = false;
 let ownsOtpTable = false;
 let ownsApprovalTable = false;
 
@@ -96,6 +107,7 @@ beforeAll(async () => {
   await pool.query("CREATE SCHEMA sport_center");
   ownsSportCenterSchema = true;
   await pool.query("CREATE TABLE sport_center.users(id integer PRIMARY KEY,email text NOT NULL,role text NOT NULL,account_status text NOT NULL)");
+  ownsUsersTable = true;
   await pool.query("INSERT INTO sport_center.users VALUES(1,'owner-test@example.invalid','owner','active'),(2,'admin-test@example.invalid','admin','active'),(3,'owner2-test@example.invalid','owner','active')");
   await pool.query("CREATE TABLE public.bizportal_email_otp_codes(id bigserial PRIMARY KEY,email text NOT NULL,request_ip text,purpose text NOT NULL,code_hash text,attempts integer NOT NULL DEFAULT 0,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),verified_at timestamptz)");
   ownsOtpTable = true;
@@ -127,14 +139,25 @@ beforeEach(async () => {
 
 afterAll(async () => {
   try {
-    if (ownsSportCenterSchema) await pool.query("DROP SCHEMA sport_center CASCADE");
-    if (ownsApprovalTable) await pool.query("DROP TABLE public.approval_requests");
-    if (ownsOtpTable) await pool.query("DROP TABLE public.bizportal_email_otp_codes");
+    if (ownsApprovalTable) await pool.query("DROP TABLE public.approval_requests RESTRICT");
+    if (ownsOtpTable) await pool.query("DROP TABLE public.bizportal_email_otp_codes RESTRICT");
+    if (ownsUsersTable) await pool.query("DROP TABLE sport_center.users RESTRICT");
+    if (ownsSportCenterSchema) await pool.query("DROP SCHEMA sport_center RESTRICT");
   } finally {
     await pool.end();
   }
 });
 
+
+
+test("fixture DSN rejects query, fragment, wrong host and wrong database before connecting", () => {
+  const valid = "postgresql://postgres:fixture-only@127.0.0.1:5432/release_approval_ci";
+  expect(validateReleaseApprovalFixtureDsn(valid)).toBe(valid);
+  expect(() => validateReleaseApprovalFixtureDsn(valid + "?host=attacker.example")).toThrow("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
+  expect(() => validateReleaseApprovalFixtureDsn(valid + "#host=attacker.example")).toThrow("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
+  expect(() => validateReleaseApprovalFixtureDsn(valid.replace("127.0.0.1","attacker.example"))).toThrow("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
+  expect(() => validateReleaseApprovalFixtureDsn(valid.replace("/release_approval_ci","/postgres"))).toThrow("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
+});
 
 test("standard Owner test sessions are issued by the production auth createToken function", async () => {
   expect(createIssuedToken).toBeDefined();
@@ -467,6 +490,42 @@ test("session validity is enforced at the OTP decision after a database lock wai
     await pendingVerification?.catch(()=>undefined);
   }
 }, 15_000);
+
+
+test("receipt expiry remains exact UTC under alternate TimeZone and DateStyle", async () => {
+  const sent = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+  expect(sent.status).toBe(202);
+  const code = otpFromMail("owner-test@example.invalid");
+  const reader = await pool.connect();
+  try {
+    await reader.query("SET TIME ZONE 'Pacific/Honolulu'");
+    await reader.query("SET DateStyle TO 'SQL, DMY'");
+    const verified = await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code });
+    expect(verified.status).toBe(200);
+    const result = await reader.query(
+      "SELECT metadata->>'expires_at_utc' AS expires_at_utc,(metadata->>'expires_at_utc')::timestamptz=approved_at+interval '30 minutes' AS expiry_exact,approved_at::text=decided_at::text AS decision_exact FROM public.approval_requests",
+    );
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0].expires_at_utc).toMatch(/Z$/);
+    expect(result.rows[0].expiry_exact).toBe(true);
+    expect(result.rows[0].decision_exact).toBe(true);
+  } finally {
+    await reader.query("RESET TIME ZONE");
+    await reader.query("RESET DateStyle");
+    reader.release();
+  }
+});
+
+test("schema preflight rejects reduced timestamp precision", async () => {
+  await pool.query("ALTER TABLE public.bizportal_email_otp_codes ALTER COLUMN verified_at TYPE timestamptz(0) USING verified_at");
+  try {
+    const denied = await request.get("/admin/release-approval/target").set("Authorization", "Bearer " + owner);
+    expect(denied.status).toBe(503);
+    expect(denied.body.code).toBe("RELEASE_APPROVAL_SCHEMA_UNAVAILABLE");
+  } finally {
+    await pool.query("ALTER TABLE public.bizportal_email_otp_codes ALTER COLUMN verified_at TYPE timestamptz(6) USING verified_at");
+  }
+});
 
 test("schema preflight rejects timezone-less verified_at", async () => {
   await pool.query("ALTER TABLE public.bizportal_email_otp_codes ALTER COLUMN verified_at TYPE timestamp without time zone USING verified_at AT TIME ZONE 'UTC'");

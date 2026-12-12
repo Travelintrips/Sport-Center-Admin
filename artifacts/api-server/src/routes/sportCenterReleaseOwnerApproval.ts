@@ -62,7 +62,7 @@ const REQUIRED_SCHEMA_COLUMNS = [
 
 async function assertReleaseApprovalSchema(): Promise<void> {
   const result = await pool().query(
-    "SELECT table_schema,table_name,column_name,is_nullable,data_type FROM information_schema.columns WHERE (table_schema='sport_center' AND table_name='users') OR (table_schema='public' AND table_name IN ('bizportal_email_otp_codes','approval_requests'))",
+    "SELECT table_schema,table_name,column_name,is_nullable,data_type,datetime_precision FROM information_schema.columns WHERE (table_schema='sport_center' AND table_name='users') OR (table_schema='public' AND table_name IN ('bizportal_email_otp_codes','approval_requests'))",
   );
   const actual = new Map(result.rows.map((row: any) => [`${row.table_schema}.${row.table_name}.${row.column_name}`, row]));
   if (!REQUIRED_SCHEMA_COLUMNS.every((column) => actual.has(column))) {
@@ -82,7 +82,7 @@ async function assertReleaseApprovalSchema(): Promise<void> {
     "public.approval_requests.decided_at",
   ];
   if (!(["json", "jsonb"].includes(metadataType)) || !(["integer", "smallint", "bigint"].includes(attemptsType)) ||
-      timestamptzColumns.some((column) => actual.get(column)?.data_type !== "timestamp with time zone")) {
+      timestamptzColumns.some((column) => actual.get(column)?.data_type !== "timestamp with time zone" || actual.get(column)?.datetime_precision !== 6)) {
     throw new Error("RELEASE_APPROVAL_SCHEMA_UNAVAILABLE");
   }
 }
@@ -377,7 +377,7 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
     const otp=found.rows[0];
     // All approval locks are held before taking one full-precision database decision instant.
     const decision=await client.query(
-      "WITH decision AS MATERIALIZED (SELECT clock_timestamp() AS decided_at) SELECT decided_at::text AS decided_at,floor(extract(epoch FROM decided_at)*1000)::bigint AS decision_epoch_ms FROM decision",
+      "WITH decision AS MATERIALIZED (SELECT clock_timestamp() AS decided_at) SELECT to_char(decided_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS decided_at,floor(extract(epoch FROM decided_at)*1000)::bigint AS decision_epoch_ms FROM decision",
     );
     const decisionAt=String(decision.rows[0]?.decided_at??"");
     const decisionEpochMs=Number(decision.rows[0]?.decision_epoch_ms);
@@ -402,7 +402,7 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
       res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
     }
     const consumed=await client.query(
-      "UPDATE public.bizportal_email_otp_codes SET verified_at=$5::timestamptz,code_hash=NULL WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND attempts<5 AND expires_at>$5::timestamptz AND code_hash=$4 RETURNING id::text AS id,verified_at::text AS verified_at,(verified_at+interval '30 minutes')::text AS receipt_expires_at",
+      "UPDATE public.bizportal_email_otp_codes SET verified_at=$5::timestamptz,code_hash=NULL WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND attempts<5 AND expires_at>$5::timestamptz AND code_hash=$4 RETURNING id::text AS id,verified_at::text AS verified_at,to_char((verified_at+interval '30 minutes') AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS receipt_expires_at",
       [otp.id,email,TARGET.purpose,expectedHash,decisionAt],
     );
     if(consumed.rows.length!==1){

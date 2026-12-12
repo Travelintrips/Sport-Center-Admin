@@ -66,6 +66,9 @@ test("only current Owner can request and verify purpose-bound email OTP",()=>{
  assert.match(route,/decision_epoch_ms/);
  assert.match(route,/timestamptzColumns/);
  assert.match(route,/timestamp with time zone/);
+ assert.match(route,/datetime_precision !== 6/);
+ assert.match(route,/to_char\(decided_at AT TIME ZONE 'UTC'/);
+ assert.match(route,/AT TIME ZONE 'UTC'/);
  assert.match(route,/RELEASE_APPROVAL_SESSION_INVALID/);
  assert.match(route,/attempts<5/);
  assert.match(route,/attempts=LEAST\(attempts\+1,5\)/);
@@ -154,4 +157,9 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(realPg,/DROP SCHEMA sport_center CASCADE/);
  assert.match(realPg,/RELEASE_APPROVAL_FIXTURE_DATABASE_NOT_EMPTY/);
  assert.match(realPg,/ownsApprovalTable/);
+ assert.match(realPg,/validateReleaseApprovalFixtureDsn/);
+ assert.match(realPg,/fixture DSN rejects query, fragment, wrong host and wrong database before connecting/);
+ assert.match(realPg,/receipt expiry remains exact UTC under alternate TimeZone and DateStyle/);
+ assert.match(realPg,/schema preflight rejects reduced timestamp precision/);
+ assert.match(realPg,/DROP SCHEMA sport_center RESTRICT/);
 });
