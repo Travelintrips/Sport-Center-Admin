@@ -193,7 +193,7 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
       res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
     }
     const duplicate=await client.query(
-      "SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='release_approval' AND doc_id=$1 AND status='approved' AND metadata->>'repository'=$2 AND metadata->>'head_sha'=$3 AND metadata->>'expires_at_utc'>now() LIMIT 1",
+      "SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='release_approval' AND doc_id=$1 AND status='approved' AND metadata->>'repository'=$2 AND metadata->>'head_sha'=$3 AND (metadata->>'expires_at_utc')::timestamptz>now() LIMIT 1",
       [TARGET.pullRequest,TARGET.repository,TARGET.headSha],
     );
     if(duplicate.rows.length) throw new Error("RELEASE_APPROVAL_ALREADY_EXISTS");
