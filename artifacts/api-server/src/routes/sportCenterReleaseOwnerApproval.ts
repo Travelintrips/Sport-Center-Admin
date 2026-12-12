@@ -2,7 +2,6 @@ import { Router, type Request, type Response, type NextFunction } from "express"
 import crypto from "node:crypto";
 import nodemailer from "nodemailer";
 import pg from "pg";
-import { verifyToken } from "../lib/auth";
 import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail";
 
 const router = Router();
@@ -59,10 +58,26 @@ async function currentOwnerEmail(req: Request): Promise<{email:string;role:strin
     return {email,role};
   } finally { client.release(); }
 }
+function verifyReleaseSession(token: string | null): {userId:number;role:string} | null {
+  const secret = process.env.SESSION_SECRET;
+  if (!token || !secret || secret.length < 32) return null;
+  try {
+    const [dataB64, signature, extra] = token.split(".");
+    if (!dataB64 || !signature || extra !== undefined || !/^[a-f0-9]{64}$/.test(signature)) return null;
+    const data = Buffer.from(dataB64, "base64").toString("utf8");
+    const expected = crypto.createHmac("sha256", secret).update(data).digest();
+    const actual = Buffer.from(signature, "hex");
+    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
+    const payload = JSON.parse(data);
+    if (!Number.isSafeInteger(payload.userId) || payload.userId <= 0 ||
+        typeof payload.role !== "string" || !Number.isFinite(payload.exp) || payload.exp < Date.now()) return null;
+    return {userId:payload.userId,role:payload.role};
+  } catch { return null; }
+}
 function ownerOnly(req: Request, res: Response, next: NextFunction): void {
   const authHeader = req.headers.authorization;
   const rawToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
-  const payload = rawToken ? verifyToken(rawToken) : null;
+  const payload = verifyReleaseSession(rawToken);
   if (!payload) { res.status(401).json({code:"RELEASE_APPROVAL_SESSION_INVALID"}); return; }
   let client: pg.PoolClient | null = null;
   void (async () => {

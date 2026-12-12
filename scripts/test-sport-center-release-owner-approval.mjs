@@ -23,7 +23,9 @@ test("approval target is immutable and bound to PR 915 SHA",()=>{
  assert.doesNotMatch(route,/req\.body\?\.(repository|pullRequest|headSha)/);
 });
 test("only current Owner can request and verify purpose-bound email OTP",()=>{
- assert.match(route,/verifyToken\(rawToken\)/);
+ assert.match(route,/verifyReleaseSession\(rawToken\)/);
+ assert.match(route,/crypto\.timingSafeEqual/);
+ assert.doesNotMatch(route,/from "\.\.\/lib\/auth"/);
  assert.match(route,/SELECT role::text AS role,account_status FROM sport_center\.users/);
  assert.doesNotMatch(route,/roleMiddleware/);
  assert.match(route,/account_status/);
