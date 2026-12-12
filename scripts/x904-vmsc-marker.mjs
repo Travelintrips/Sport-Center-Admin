@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { open, readFile, rename, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const MAX_MARKER_BYTES = 16 * 1024;
 const ACK_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -158,7 +159,24 @@ async function runCli() {
   process.stdout.write("MARKER_WRITE_OK\n");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href && ["read", "write"].includes(process.argv[2])) {
+export function isVmscMarkerCliEntry(moduleUrl = import.meta.url, argvPath = process.argv[1], platform = process.platform) {
+  if (typeof argvPath !== "string" || argvPath.length === 0) return false;
+  let modulePath;
+  try { modulePath = fileURLToPath(moduleUrl); } catch { return false; }
+  const canonicalPath = (candidate) => {
+    const absolute = resolve(candidate);
+    let canonical = absolute;
+    try { canonical = realpathSync.native(absolute); } catch { /* compare resolved paths if realpath is unavailable */ }
+    if (platform === "win32") {
+      if (canonical.slice(0, 4) === "\\\\?\\") canonical = canonical.slice(4);
+      canonical = canonical.toLowerCase();
+    }
+    return canonical;
+  };
+  return canonicalPath(modulePath) === canonicalPath(argvPath);
+}
+
+if (isVmscMarkerCliEntry() && ["read", "write"].includes(process.argv[2])) {
   runCli().catch((error) => {
     const safeCode = error?.code === "MARKER_USAGE_ERROR" ? error.code :
       error?.code === "MARKER_READ_FAILED" ? error.code : "MARKER_WRITE_FAILED";
