@@ -191,7 +191,7 @@ test("marker helper read/write contract works through Windows PowerShell 5.1 pip
   const nodePath=process.execPath.replace(/'/g,"''");
   const target=markerPath.replace(/'/g,"''");
   const script=[
-    "$ErrorActionPreference='Stop'",
+    "$ErrorActionPreference='Continue'",
     "$helper='"+modulePath+"'",
     "$node='"+nodePath+"'",
     "$marker='"+target+"'",

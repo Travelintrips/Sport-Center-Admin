@@ -136,8 +136,11 @@ async function runCli() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href && ["read", "write"].includes(process.argv[2])) {
   runCli().catch((error) => {
-    process.stderr.write((error?.code === "MARKER_USAGE_ERROR" ? error.code :
-      error?.code === "MARKER_READ_FAILED" ? error.code : "MARKER_WRITE_FAILED") + "\n");
+    const safeCode = error?.code === "MARKER_USAGE_ERROR" ? error.code :
+      error?.code === "MARKER_READ_FAILED" ? error.code : "MARKER_WRITE_FAILED";
+    const causeCode = typeof error?.cause?.code === "string" &&
+      /^[A-Z0-9_]+$/.test(error.cause.code) ? ":" + error.cause.code : "";
+    process.stderr.write(safeCode + causeCode + "\n");
     process.exitCode = 1;
   });
 }
