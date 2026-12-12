@@ -42,6 +42,16 @@ function ConvertFrom-X904VmscSyncResult {
     if ($result.durableDatabaseAck -isnot [bool] -or $result.durableDatabaseAck -ne $false) {
       throw 'SYNC_RESULT_INVALID_DRY_RUN_ACK'
     }
+    $dryRunProperties = @($result.PSObject.Properties.Name)
+    if ($dryRunProperties -notcontains 'storedUsers' -or
+        $dryRunProperties -notcontains 'storedLogs' -or
+        $dryRunProperties -notcontains 'snapshotId') {
+      throw 'SYNC_RESULT_DRY_RUN_RECEIPT_FIELDS_MISSING'
+    }
+    if ($null -ne $result.storedUsers -or $null -ne $result.storedLogs -or
+        $null -ne $result.snapshotId) {
+      throw 'SYNC_RESULT_DRY_RUN_HAS_STORED_RECEIPT'
+    }
     return $result
   }
 
