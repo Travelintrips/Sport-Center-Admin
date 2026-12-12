@@ -605,3 +605,41 @@ jobs:
         env:
           QRIS_CORRECTION_TEST_DATABASE_URL: postgresql://postgres:qris886_ci_only@127.0.0.1:5432/qris886_ci
         run: node --test scripts/test-posted-settlement-correction-prod-886-real-pg.mjs
+
+  owner-release-approval-real-postgres:
+    name: Owner release approval - actual HTTP and isolated PostgreSQL
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: release_approval_ci_only
+          POSTGRES_DB: release_approval_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d release_approval_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NODE_ENV: test
+      APP_ENV: development
+      RELEASE_APPROVAL_TEST_DATABASE_URL: postgresql://postgres:release_approval_ci_only@127.0.0.1:5432/release_approval_ci
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Exercise real Owner OTP HTTP routes and PostgreSQL transactions
+        run: pnpm --filter @workspace/api-server exec jest --runInBand src/routes/__tests__/sportCenterReleaseOwnerApproval.realPg.test.ts

@@ -46,6 +46,7 @@ test("verified OTP creates a SHA-bound approval receipt, not an executor",()=>{
  assert.match(route,/approval_type,metadata/);
  assert.match(route,/signed_email_otp/);
  assert.match(route,/otpEvidenceId/);
+ assert.match(route,/"Kode OTP: " \+ code/);
  assert.match(route,/expires_at_utc:expiresAt/);
  assert.match(route,/::timestamptz>now/);
  assert.match(route,/\(metadata->>'expires_at_utc'\)::timestamptz>now\(\)/);

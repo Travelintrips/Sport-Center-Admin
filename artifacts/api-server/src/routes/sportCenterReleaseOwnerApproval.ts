@@ -14,15 +14,25 @@ const TARGET = Object.freeze({
   environment: "production",
   purpose: "sport-center-release:Travelintrips/Sport-Center-Admin:915:ffc291c072556209f07e1d5bfaa1d572a213c769",
 });
-const DEV_PROJECT_REF = "xssrfshdrtdfupgqwfdw";
 let devPool: pg.Pool | null = null;
 
 function enabled(): boolean {
   return process.env.APP_ENV === "development" &&
-    process.env.SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED === "true";
+    process.env.SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED === "true" &&
+    (process.env.NODE_ENV === "development" ||
+      (process.env.NODE_ENV === "test" && Boolean(process.env.RELEASE_APPROVAL_TEST_DATABASE_URL)));
 }
 function pool(): pg.Pool {
   if (process.env.SUPABASE_DATABASE_URL) throw new Error("RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN");
+  if (process.env.NODE_ENV === "test") {
+    const testUrl = process.env.RELEASE_APPROVAL_TEST_DATABASE_URL;
+    if (!testUrl) throw new Error("RELEASE_APPROVAL_TEST_DATABASE_UNAVAILABLE");
+    let parsed: URL;
+    try { parsed = new URL(testUrl); } catch { throw new Error("RELEASE_APPROVAL_TEST_DATABASE_INVALID"); }
+    if (!["127.0.0.1", "localhost", "::1"].includes(parsed.hostname) || parsed.pathname !== "/release_approval_ci" || !["postgres:", "postgresql:"].includes(parsed.protocol)) throw new Error("RELEASE_APPROVAL_TEST_DATABASE_SCOPE_DENIED");
+    devPool ??= new pg.Pool({ connectionString: testUrl, max: 2, allowExitOnIdle: true });
+    return devPool;
+  }
   const raw = process.env.SUPABASE_DATABASE_URL_DEV;
   if (!raw) throw new Error("RELEASE_APPROVAL_DEV_DATABASE_UNAVAILABLE");
   let connectionString: string;
@@ -150,7 +160,8 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
         from:mail.from,to:email,
         subject:"OTP Owner — Persetujuan Release Sport Center PR #915",
         text:[
-          "Kode OTP khusus persetujuan release Sport Center.",
+          "Kode OTP: " + code,
+          "Persetujuan release Sport Center.",
           "Repository: "+TARGET.repository,
           "Pull Request: #"+TARGET.pullRequest,
           "Commit SHA: "+TARGET.headSha,

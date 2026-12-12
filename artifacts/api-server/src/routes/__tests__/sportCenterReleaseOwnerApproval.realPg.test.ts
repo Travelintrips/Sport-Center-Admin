@@ -1,0 +1,35 @@
+import { jest, beforeAll, afterAll, test, expect } from "@jest/globals";
+import crypto from "node:crypto";
+import pg from "pg";
+const url=process.env.RELEASE_APPROVAL_TEST_DATABASE_URL;
+if(!url||!/^postgres(?:ql)?:\/\/[^@/]+@127\.0\.0\.1:\d+\/release_approval_ci(?:\?|$)/.test(url))throw Error("RELEASE_APPROVAL_ISOLATED_POSTGRES_REQUIRED");
+if(process.env.NODE_ENV!=="test"||process.env.APP_ENV!=="development")throw Error("RELEASE_APPROVAL_TEST_ENV_REQUIRED");
+process.env.SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED="true";
+process.env.SESSION_SECRET="isolated-release-approval-test-session-secret-000000000000000000";
+process.env.SMTP_FROM="sport-center-test@example.invalid";process.env.SMTP_USER="isolated-test";process.env.SMTP_PASS="isolated-test-only";process.env.SMTP_HOST="127.0.0.1";process.env.SMTP_PORT="2525";process.env.SUPABASE_DATABASE_URL="";
+let mail:any=null;
+jest.unstable_mockModule("nodemailer",()=>({default:{createTransport:()=>({sendMail:async(m:any)=>{mail=m;return{accepted:[m.to]};},close:()=>undefined})}}));
+const pool=new pg.Pool({connectionString:url,max:2});
+const token=(id:number,role:string)=>{const data=JSON.stringify({userId:id,role,tenantId:null,exp:Date.now()+60000});return Buffer.from(data).toString("base64")+"."+crypto.createHmac("sha256",process.env.SESSION_SECRET!).update(data).digest("hex");};
+let request:any;let owner="";let admin="";
+beforeAll(async()=>{
+ await pool.query("CREATE SCHEMA sport_center");
+ await pool.query("CREATE TABLE sport_center.users(id integer PRIMARY KEY,email text NOT NULL,role text NOT NULL,account_status text NOT NULL)");
+ await pool.query("INSERT INTO sport_center.users VALUES(1,'owner-test@example.invalid','owner','active'),(2,'admin-test@example.invalid','admin','active')");
+ await pool.query("CREATE TABLE public.bizportal_email_otp_codes(id bigserial PRIMARY KEY,email text NOT NULL,request_ip text,purpose text NOT NULL,code_hash text,attempts integer NOT NULL DEFAULT 0,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),verified_at timestamptz)");
+ await pool.query("CREATE TABLE public.approval_requests(id bigserial PRIMARY KEY,company_id integer NOT NULL,module text NOT NULL,doc_type text NOT NULL,doc_id integer NOT NULL,doc_number text NOT NULL,requested_by text NOT NULL,status text NOT NULL,approved_by text NOT NULL,approved_at timestamptz NOT NULL,approver_role text NOT NULL,approval_type text NOT NULL,metadata jsonb NOT NULL,decided_by text NOT NULL,decided_at timestamptz NOT NULL)");
+ owner=token(1,"owner");admin=token(2,"admin");
+ const {default:express}=await import("express");const {default:supertest}=await import("supertest");const {default:router}=await import("../sportCenterReleaseOwnerApproval.js");const app=express();app.use(express.json());app.use((req:any,_res:any,next:any)=>{req.log={error:()=>undefined};next();});app.use(router);request=supertest(app);
+},30000);
+afterAll(async()=>{await pool.end();});
+test("Owner OTP route emails code and commits SHA-bound receipt in isolated PostgreSQL",async()=>{
+ expect((await request.get("/admin/release-approval/target")).status).toBe(401);
+ expect((await request.get("/admin/release-approval/target").set("Authorization","Bearer "+admin)).status).toBe(403);
+ const sent=await request.post("/admin/release-approval/otp/request").set("Authorization","Bearer "+owner).send({});expect(sent.status).toBe(202);
+ expect(mail.to).toBe("owner-test@example.invalid");const match=String(mail.text).match(/Kode OTP:\s*(\d{6})/);expect(match).not.toBeNull();const code=match![1];
+ const bad=await request.post("/admin/release-approval/otp/verify").set("Authorization","Bearer "+owner).send({code:code==="000000"?"000001":"000000"});expect(bad.status).toBe(401);
+ const good=await request.post("/admin/release-approval/otp/verify").set("Authorization","Bearer "+owner).send({code});expect(good.status).toBe(200);expect(good.body.status).toBe("approved");
+ const otp=await pool.query("SELECT code_hash,attempts,verified_at FROM public.bizportal_email_otp_codes");expect(otp.rows[0].code_hash).toBeNull();expect(Number(otp.rows[0].attempts)).toBe(1);expect(otp.rows[0].verified_at).not.toBeNull();
+ const receipt=await pool.query("SELECT status,approver_role,approval_type,metadata FROM public.approval_requests");expect(receipt.rows).toHaveLength(1);expect(receipt.rows[0].status).toBe("approved");expect(receipt.rows[0].approver_role).toBe("owner");expect(receipt.rows[0].metadata.head_sha).toBe("ffc291c072556209f07e1d5bfaa1d572a213c769");expect(Date.parse(receipt.rows[0].metadata.expires_at_utc)).toBeGreaterThan(Date.now());
+ expect((await request.post("/admin/release-approval/execute").set("Authorization","Bearer "+owner).send({})).status).toBe(404);
+});
