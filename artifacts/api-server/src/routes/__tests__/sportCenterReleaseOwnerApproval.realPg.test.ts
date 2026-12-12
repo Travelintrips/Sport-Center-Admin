@@ -46,8 +46,8 @@ jest.unstable_mockModule("nodemailer", () => ({
 }));
 
 const pool = new Pool({ connectionString: url, max: 2 });
-const session = (userId: number, role: string) => {
-  const data = JSON.stringify({ userId, role, tenantId: null, exp: Date.now() + 60_000 });
+const session = (userId: number, role: string, expiresInMs = 60_000) => {
+  const data = JSON.stringify({ userId, role, tenantId: null, exp: Date.now() + expiresInMs });
   return Buffer.from(data).toString("base64") + "." +
     createHmac("sha256", process.env.SESSION_SECRET!).update(data).digest("hex");
 };
@@ -57,6 +57,18 @@ const otpFromMail = (email: string): string => {
   if (!match) throw new Error("MOCK_EMAIL_OTP_MISSING");
   return match[1];
 };
+async function waitForBlockedQuery(pattern: string, blockerPid: number, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const blocked = await pool.query(
+      "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND state='active' AND wait_event_type='Lock' AND query ILIKE $1 AND $2::int=ANY(pg_blocking_pids(pid)) LIMIT 1",
+      [pattern,blockerPid],
+    );
+    if (blocked.rows.length) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("EXPECTED_DATABASE_LOCK_WAIT_NOT_OBSERVED");
+}
 
 let request: any;
 let owner = "";
@@ -186,7 +198,13 @@ test("SMTP failure persists only an inactive attempt; resend invalidates the pre
   const second = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
   expect(second.status).toBe(202);
   const currentCode = otpFromMail("owner-test@example.invalid");
-  expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: oldCode })).status).toBe(401);
+  if (oldCode !== currentCode) {
+    expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: oldCode })).status).toBe(401);
+  } else {
+    const hashes = await pool.query("SELECT code_hash FROM public.bizportal_email_otp_codes ORDER BY id");
+    expect(hashes.rows[1].code_hash).toBeNull();
+    expect(hashes.rows[2].code_hash).not.toBeNull();
+  }
   expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: currentCode })).status).toBe(200);
   const rows = await pool.query("SELECT code_hash,verified_at FROM public.bizportal_email_otp_codes ORDER BY id");
   expect(rows.rows[0].code_hash).toBeNull();
@@ -234,9 +252,10 @@ test("Owner revocation is rechecked under a row lock before approval commits", a
   try {
     await blocker.query("BEGIN");
     await blocker.query("UPDATE sport_center.users SET account_status='disabled' WHERE id=1");
+    const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
     const pendingVerification = request.post("/admin/release-approval/otp/verify")
       .set("Authorization", "Bearer " + owner).send({ code }).then((response: any) => response);
-    await pool.query("SELECT pg_sleep(0.15)");
+    await waitForBlockedQuery("%sport_center.users%FOR UPDATE%", blockerPid);
     await blocker.query("COMMIT");
     const result = await pendingVerification;
     expect(result.status).toBe(403);
@@ -257,10 +276,12 @@ test("OTP expiring while verification waits on its row lock cannot approve", asy
   const blocker = await pool.connect();
   try {
     await blocker.query("BEGIN");
-    await blocker.query("UPDATE public.bizportal_email_otp_codes SET expires_at=clock_timestamp()+interval '100 milliseconds' WHERE id=$1",[otp.rows[0].id]);
+    await blocker.query("UPDATE public.bizportal_email_otp_codes SET expires_at=clock_timestamp()+interval '3 seconds' WHERE id=$1",[otp.rows[0].id]);
+    const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
     const pendingVerification = request.post("/admin/release-approval/otp/verify")
       .set("Authorization", "Bearer " + owner).send({ code }).then((response: any) => response);
-    await pool.query("SELECT pg_sleep(0.2)");
+    await waitForBlockedQuery("%SELECT id::text AS id,code_hash,attempts FROM public.bizportal_email_otp_codes%FOR UPDATE%", blockerPid);
+    await blocker.query("SELECT pg_sleep(3.1)");
     await blocker.query("COMMIT");
     const result = await pendingVerification;
     expect(result.status).toBe(401);
@@ -271,7 +292,7 @@ test("OTP expiring while verification waits on its row lock cannot approve", asy
     await blocker.query("ROLLBACK").catch(() => undefined);
     blocker.release();
   }
-});
+}, 15_000);
 
 test("SMTP waits outside database transactions and a superseded pending email cannot reactivate", async () => {
   let markStarted!: () => void;
@@ -289,7 +310,13 @@ test("SMTP waits outside database transactions and a superseded pending email ca
   const first = await firstPromise;
   expect(first.status).toBe(409);
   expect(first.body.code).toBe("RELEASE_APPROVAL_OTP_SUPERSEDED");
-  expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: firstCode })).status).toBe(401);
+  if (firstCode !== secondCode) {
+    expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: firstCode })).status).toBe(401);
+  } else {
+    const hashes = await pool.query("SELECT code_hash FROM public.bizportal_email_otp_codes ORDER BY id");
+    expect(hashes.rows[0].code_hash).toBeNull();
+    expect(hashes.rows[1].code_hash).not.toBeNull();
+  }
   expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: secondCode })).status).toBe(200);
 });
 
@@ -332,6 +359,43 @@ test("receipt insert failure rolls back OTP consumption so verification can safe
   const retry = await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code });
   expect(retry.status).toBe(200);
   expect(typeof retry.body.approvalId).toBe("string");
+});
+
+
+test("session expiry during Owner row lock wait is rejected at decision time", async () => {
+  const sent = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+  expect(sent.status).toBe(202);
+  const code = otpFromMail("owner-test@example.invalid");
+  const expiringOwner = session(1, "owner", 5_000);
+  const blocker = await pool.connect();
+  try {
+    await blocker.query("BEGIN");
+    await blocker.query("UPDATE sport_center.users SET email=email WHERE id=1");
+    const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+    const pendingVerification = request.post("/admin/release-approval/otp/verify")
+      .set("Authorization", "Bearer " + expiringOwner).send({ code }).then((response: any) => response);
+    await waitForBlockedQuery("%sport_center.users%FOR UPDATE%", blockerPid);
+    await blocker.query("SELECT pg_sleep(5.1)");
+    await blocker.query("COMMIT");
+    const result = await pendingVerification;
+    expect(result.status).toBe(401);
+    expect(result.body.code).toBe("RELEASE_APPROVAL_SESSION_INVALID");
+    expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
+  } finally {
+    await blocker.query("ROLLBACK").catch(() => undefined);
+    blocker.release();
+  }
+}, 15_000);
+
+test("schema preflight rejects timezone-less verified_at", async () => {
+  await pool.query("ALTER TABLE public.bizportal_email_otp_codes ALTER COLUMN verified_at TYPE timestamp without time zone USING verified_at AT TIME ZONE 'UTC'");
+  try {
+    const denied = await request.get("/admin/release-approval/target").set("Authorization", "Bearer " + owner);
+    expect(denied.status).toBe(503);
+    expect(denied.body.code).toBe("RELEASE_APPROVAL_SCHEMA_UNAVAILABLE");
+  } finally {
+    await pool.query("ALTER TABLE public.bizportal_email_otp_codes ALTER COLUMN verified_at TYPE timestamp with time zone USING verified_at AT TIME ZONE 'UTC'");
+  }
 });
 
 test("schema preflight fails closed on missing columns and non-null OTP hash schema", async () => {

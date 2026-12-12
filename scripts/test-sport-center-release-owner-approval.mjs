@@ -60,6 +60,9 @@ test("only current Owner can request and verify purpose-bound email OTP",()=>{
  assert.match(route,/expires_at>clock_timestamp\(\)/);
  assert.match(route,/FOR UPDATE/);
  assert.match(route,/verified_at=clock_timestamp\(\)/);
+ assert.match(route,/timestamptzColumns/);
+ assert.match(route,/timestamp with time zone/);
+ assert.match(route,/RELEASE_APPROVAL_SESSION_INVALID/);
  assert.match(route,/attempts<5/);
  assert.match(route,/attempts=LEAST\(attempts\+1,5\)/);
  assert.match(route,/code_hash=CASE WHEN attempts\+1>=5 THEN NULL/);
@@ -82,6 +85,10 @@ test("OTP is inactive until email accepted; resend and failures fail closed",()=
  assert.match(realPg,/SMTP waits outside database transactions/);
  assert.match(realPg,/fourth OTP request within ten minutes/);
  assert.match(realPg,/receipt insert failure rolls back OTP consumption/);
+ assert.match(realPg,/waitForBlockedQuery/);
+ assert.match(realPg,/pg_blocking_pids/);
+ assert.match(realPg,/session expiry during Owner row lock wait/);
+ assert.match(realPg,/schema preflight rejects timezone-less verified_at/);
 });
 
 test("concurrent Owners cannot create duplicate active approval receipts",()=>{

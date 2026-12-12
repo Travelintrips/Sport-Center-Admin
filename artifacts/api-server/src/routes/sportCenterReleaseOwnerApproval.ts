@@ -74,10 +74,15 @@ async function assertReleaseApprovalSchema(): Promise<void> {
   }
   const metadataType = actual.get("public.approval_requests.metadata")?.data_type;
   const attemptsType = actual.get("public.bizportal_email_otp_codes.attempts")?.data_type;
-  const timestampTypes = ["timestamp with time zone", "timestamp without time zone"];
+  const timestamptzColumns = [
+    "public.bizportal_email_otp_codes.expires_at",
+    "public.bizportal_email_otp_codes.created_at",
+    "public.bizportal_email_otp_codes.verified_at",
+    "public.approval_requests.approved_at",
+    "public.approval_requests.decided_at",
+  ];
   if (!(["json", "jsonb"].includes(metadataType)) || !(["integer", "smallint", "bigint"].includes(attemptsType)) ||
-      !timestampTypes.includes(actual.get("public.bizportal_email_otp_codes.expires_at")?.data_type) ||
-      !timestampTypes.includes(actual.get("public.bizportal_email_otp_codes.created_at")?.data_type)) {
+      timestamptzColumns.some((column) => actual.get(column)?.data_type !== "timestamp with time zone")) {
     throw new Error("RELEASE_APPROVAL_SCHEMA_UNAVAILABLE");
   }
 }
@@ -125,6 +130,10 @@ async function lockCurrentOwner(client: PoolClient, req: Request): Promise<{emai
     "SELECT email,role::text AS role,account_status FROM sport_center.users WHERE id=$1 LIMIT 1 FOR UPDATE",
     [sessionUserId(req)],
   );
+  const sessionExpiresAt = Number((req as any).user?.exp);
+  if (!Number.isFinite(sessionExpiresAt) || sessionExpiresAt < Date.now()) {
+    throw new Error("RELEASE_APPROVAL_SESSION_INVALID");
+  }
   const user = result.rows[0];
   const email = String(user?.email ?? "").trim().toLowerCase();
   const role = String(user?.role ?? "").toLowerCase();
@@ -134,7 +143,7 @@ async function lockCurrentOwner(client: PoolClient, req: Request): Promise<{emai
   }
   return {email,role};
 }
-function verifyReleaseSession(token: string | null): {userId:number;role:string} | null {
+function verifyReleaseSession(token: string | null): {userId:number;role:string;exp:number} | null {
   const secret = process.env.SESSION_SECRET;
   if (!token || !secret || secret.length < 32) return null;
   try {
@@ -147,7 +156,7 @@ function verifyReleaseSession(token: string | null): {userId:number;role:string}
     const payload = JSON.parse(data);
     if (!Number.isSafeInteger(payload.userId) || payload.userId <= 0 ||
         typeof payload.role !== "string" || !Number.isFinite(payload.exp) || payload.exp < Date.now()) return null;
-    return {userId:payload.userId,role:payload.role};
+    return {userId:payload.userId,role:payload.role,exp:payload.exp};
   } catch { return null; }
 }
 function ownerOnly(req: Request, res: Response, next: NextFunction): void {
@@ -181,9 +190,10 @@ function fail(req:Request,res:any,err:unknown):void {
   const code = err instanceof Error ? err.message : "";
   req.log?.error?.({code:code.startsWith("RELEASE_APPROVAL_")?code:"UNEXPECTED"}, "Owner release approval failed");
   if (code.startsWith("RELEASE_APPROVAL_")) {
+    const unauthorized = code.endsWith("_SESSION_INVALID");
     const forbidden = code.endsWith("_REQUIRED") || code.endsWith("_FORBIDDEN");
     const unavailable = code.includes("_EMAIL_") || code.endsWith("_UNAVAILABLE") || code.endsWith("_ACTIVATION_FAILED") || code.endsWith("_PERSIST_FAILED");
-    res.status(forbidden?403:unavailable?503:409).json({code});
+    res.status(unauthorized?401:forbidden?403:unavailable?503:409).json({code});
   } else res.status(503).json({code:"RELEASE_APPROVAL_UNAVAILABLE"});
 }
 router.use("/admin/release-approval",
