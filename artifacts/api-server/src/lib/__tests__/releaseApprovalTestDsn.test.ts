@@ -25,7 +25,7 @@ test("fixture DSN parser safely decodes encoded credentials without treating the
 
 test("fixture DSN parser rejects query, fragment, wrong host, wrong database, protocol, port and credential controls", () => {
   const valid = "postgresql://postgres:fixture-only@127.0.0.1:5432/release_approval_ci";
-  const controlCharacters = ["\\u0000", "\\n", "\\r", "\\t", "\\u007f"];
+  const controlCharacters = ["\u0000", "\n", "\r", "\t", "\u007f"];
   const controlCases = controlCharacters.flatMap((control) => {
     const encoded = encodeURIComponent(control);
     return [

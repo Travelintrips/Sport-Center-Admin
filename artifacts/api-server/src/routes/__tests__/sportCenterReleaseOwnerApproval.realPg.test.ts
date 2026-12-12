@@ -177,7 +177,7 @@ test("DEV DSN parser pins the actual project and rejects libpq query overrides",
   expect(() => normalizeReleaseDevDsn(raw + "&host=attacker.example")).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   expect(() => normalizeReleaseDevDsn(raw + "&user=attacker")).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   expect(() => normalizeReleaseDevDsn(raw.replace("sslmode=require", "sslmode=disable"))).toThrow("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
-  for (const control of ["\\u0000", "\\n", "\\r", "\\t", "\\u007f"]) {
+  for (const control of ["\u0000", "\n", "\r", "\t", "\u007f"]) {
     const encoded = encodeURIComponent(control);
     for (const candidate of [
       raw.replace("fixture-only", "fixture" + control + "only"),
