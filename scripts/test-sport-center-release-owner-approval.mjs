@@ -118,7 +118,9 @@ test("verified OTP creates a SHA-bound approval receipt, not an executor",()=>{
  assert.match(route,/otpEvidenceId/);
  assert.match(route,/"Kode OTP: " \+ code/);
  assert.match(route,/expires_at_utc:expiresAt/);
- assert.match(route,/\(metadata->>'expires_at_utc'\)::timestamptz>clock_timestamp\(\)/);
+ assert.match(route,/\(metadata->>'expires_at_utc'\)::timestamptz>\$4::timestamptz/);
+ assert.match(route,/receipt_expires_at/);
+ assert.match(route,/decided_at::text AS decided_at/);
  assert.doesNotMatch(route,/router\.post\([^\n]*execute/);
  assert.doesNotMatch(route,/mergePullRequest|deployProduction|X904_SEND_ENABLED/);
  assert.match(realPg,/\/admin\/release-approval\/execute/);
@@ -148,5 +150,7 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(realPg,/schema preflight fails closed on missing columns and non-null OTP hash schema/);
  assert.match(realPg,/ALTER TABLE public\.bizportal_email_otp_codes ALTER COLUMN code_hash SET NOT NULL/);
  assert.match(realPg,/ALTER TABLE public\.approval_requests DROP COLUMN approver_role/);
- assert.match(realPg,/DROP SCHEMA IF EXISTS sport_center CASCADE/);
+ assert.match(realPg,/DROP SCHEMA sport_center CASCADE/);
+ assert.match(realPg,/RELEASE_APPROVAL_FIXTURE_DATABASE_NOT_EMPTY/);
+ assert.match(realPg,/ownsApprovalTable/);
 });
