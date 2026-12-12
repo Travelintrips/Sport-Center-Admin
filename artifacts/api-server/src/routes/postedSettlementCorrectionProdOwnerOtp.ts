@@ -117,13 +117,20 @@ router.use("/admin/settlement-corrections/prod", readGuard, onlyOwner);
 router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) => {
   let client: pg.PoolClient | null = null;
   let committed = false;
+  let otpLedgerId: number | null = null;
+  let stage = "REQUEST_VALIDATION";
   try {
     const target = scope(req.body);
+    stage = "OWNER_SESSION_LOOKUP";
     const email = await ownerEmail(req);
     // Validate exact original source in PROD before sending mail.
+    stage = "PROD_DATABASE_CONNECT";
     client = await pool().connect();
+    stage = "PROD_DATABASE_BEGIN";
     await client.query("BEGIN");
+    stage = "PROD_ADVISORY_LOCK";
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [email + ":" + target.purpose]);
+    stage = "SOURCE_PREFLIGHT";
     const check = await client.query([
       "SELECT b.id FROM sport_center.payment_settlement_batches b",
       "JOIN sport_center.payment_settlement_items i ON i.settlement_id=b.id",
@@ -141,6 +148,7 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
     if (check.rows.length !== 1) {
       // Diagnose the same production connection without exposing source values.
       // This distinguishes RLS/visibility from a genuine failed source predicate.
+      stage = "SOURCE_DIAGNOSTIC";
       const diagnostic = await client.query([
         "SELECT current_database() AS database_name, current_user AS database_role,",
         "EXISTS(SELECT 1 FROM sport_center.payment_settlement_batches b WHERE b.id=$1) AS batch_visible,",
@@ -148,7 +156,9 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
         "EXISTS(SELECT 1 FROM sport_center.payment_settlement_items i WHERE i.settlement_id=$1 AND i.payment_id=$2 AND i.item_status='active') AS item_ready,",
         "EXISTS(SELECT 1 FROM sport_center.sport_payments p WHERE p.id=$2 AND p.company_id=1 AND p.settlement_status='unsettled') AS payment_ready,",
         "EXISTS(SELECT 1 FROM sport_center.sport_payments p JOIN sport_center.payment_settlement_batches b ON b.id=$1 WHERE p.id=$2 AND p.expected_settlement_date<>b.settlement_date::text) AS date_diff_ready,",
-        "EXISTS(SELECT 1 FROM public.bank_mutations bm WHERE bm.id=$3 AND bm.company_id=1 AND bm.status='unmatched') AS mutation_ready,",
+        "EXISTS(SELECT 1 FROM public.bank_mutations bm WHERE bm.id=$3) AS mutation_visible,",
+        "EXISTS(SELECT 1 FROM public.bank_mutations bm WHERE bm.id=$3 AND bm.status='unmatched') AS mutation_status_ready,",
+        "EXISTS(SELECT 1 FROM public.bank_mutations bm WHERE bm.id=$3 AND bm.company_id=1) AS mutation_company_ready,",
         "EXISTS(SELECT 1 FROM public.bank_mutations bm JOIN sport_center.sport_payments p ON p.id=$2 WHERE bm.id=$3 AND bm.transaction_date::text=p.expected_settlement_date) AS mutation_date_ready,",
         "EXISTS(SELECT 1 FROM sport_center.payment_settlement_batches b WHERE b.id=$1 AND b.bank_mutation_id IS NULL AND b.canonical_bank_mutation_id IS NULL) AS batch_unlinked",
       ].join(" "), [target.sourceBatchId,target.sourcePaymentId,target.bankMutationId]);
@@ -158,7 +168,9 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
         : !d.item_ready ? "ACTIVE_ITEM_NOT_VISIBLE"
         : !d.payment_ready ? "PAYMENT_STATUS_OR_COMPANY"
         : !d.date_diff_ready ? "EXPECTED_DATE_NOT_DIFFERENT"
-        : !d.mutation_ready ? "MUTATION_STATUS_OR_COMPANY"
+        : !d.mutation_visible ? "MUTATION_NOT_VISIBLE"
+        : !d.mutation_status_ready ? "MUTATION_STATUS_NOT_UNMATCHED"
+        : !d.mutation_company_ready ? "MUTATION_COMPANY_NOT_CST"
         : !d.mutation_date_ready ? "MUTATION_DATE_MISMATCH"
         : !d.batch_unlinked ? "BATCH_ALREADY_LINKED"
         : "COMBINED_SOURCE_PREDICATE_MISMATCH";
@@ -170,6 +182,7 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
       }, "PROD correction source preflight rejected");
       throw new Error("POSTED_CORRECTION_PROD_SOURCE_NOT_READY_" + failed);
     }
+    stage = "OTP_RATE_LIMIT_CHECK";
     const rate = await client.query([
       "SELECT count(*)::int AS n FROM public.bizportal_email_otp_codes",
       "WHERE email=$1 AND purpose=$2 AND created_at>now()-interval '10 minutes'",
@@ -177,19 +190,25 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
     if (Number(rate.rows[0]?.n ?? 0) >= 3) {
       throw new Error("POSTED_CORRECTION_OTP_RATE_LIMIT");
     }
+    stage = "OTP_LEDGER_INSERT";
     const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
-    await client.query([
+    const insertedOtp = await client.query<{id:number}>([
       "INSERT INTO public.bizportal_email_otp_codes",
       "(email,request_ip,purpose,code_hash,attempts,expires_at)",
-      "VALUES($1,$2,$3,$4,0,now()+interval '5 minutes')",
+      "VALUES($1,$2,$3,$4,0,now()+interval '5 minutes') RETURNING id",
     ].join(" "),[
       email, String(req.ip ?? "unknown").slice(0, 255), target.purpose,
       otpHash(email, target.purpose, code),
     ]);
+    otpLedgerId = Number(insertedOtp.rows[0]?.id ?? 0) || null;
+    stage = "OTP_LEDGER_COMMIT";
     await client.query("COMMIT");
     committed = true;
+    stage = "OTP_EMAIL_CONFIGURATION";
     const mail = getPasswordResetEmailConfig();
+    stage = "OTP_EMAIL_TRANSPORT";
     const transporter = nodemailer.createTransport(mail.options);
+    stage = "OTP_EMAIL_SEND";
     try {
       const result = await transporter.sendMail({
         from: mail.from,
@@ -210,7 +229,35 @@ router.post("/admin/settlement-corrections/prod/otp/request", async (req, res) =
     res.status(202).json({ status: "otp_sent", expiresInSeconds: 300 });
   } catch (err) {
     if (client && !committed) await client.query("ROLLBACK").catch(() => undefined);
-    sendError(req, res, err, "otp request");
+    let invalidatedUndeliveredOtp = false;
+    if (client && committed && otpLedgerId && stage.startsWith("OTP_EMAIL_")) {
+      const cleanup = await client.query(
+        "UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=now() WHERE id=$1 AND purpose=$2 AND verified_at IS NULL RETURNING id",
+        [otpLedgerId, "posted-qris-date-compensation-prod:1:5738:856:434462"],
+      ).catch(() => ({rows:[] as Array<{id:number}>}));
+      invalidatedUndeliveredOtp = cleanup.rows.length === 1;
+    }
+    const pgCode = err && typeof err === "object" && "code" in err
+      ? String((err as {code?: unknown}).code ?? "").slice(0, 8) : "none";
+    const smtpCode = err && typeof err === "object" && "code" in err
+      ? String((err as {code?: unknown}).code ?? "").replace(/[^A-Za-z0-9_-]/g,"").slice(0, 32) : "none";
+    const smtpResponseCode = err && typeof err === "object" && "responseCode" in err
+      ? Number((err as {responseCode?: unknown}).responseCode) || 0 : 0;
+    req.log?.error?.({
+      event: "posted_settlement_correction_prod_otp_stage_failed",
+      stage,
+      pgCode,
+      smtpCode,
+      smtpResponseCode,
+      committed,
+      invalidatedUndeliveredOtp,
+    }, "PROD settlement correction OTP stage failed");
+    const message = err instanceof Error ? err.message : "";
+    if (message.startsWith("POSTED_CORRECTION_")) {
+      sendError(req, res, err, "otp request");
+    } else {
+      res.status(503).json({code: "POSTED_CORRECTION_SERVICE_UNAVAILABLE", stage, diagnosticCode: smtpCode, diagnosticResponseCode: smtpResponseCode});
+    }
   } finally { client?.release(); }
 });
 

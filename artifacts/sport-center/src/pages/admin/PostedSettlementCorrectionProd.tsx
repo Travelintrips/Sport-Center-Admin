@@ -11,7 +11,7 @@ const isProdHost = () => {
   return host === "sc.travelintrips.co.id";
 };
 type Stage = "ready" | "otp_sent" | "approved" | "recorded";
-type ApiResponse = { status?: string; code?: string; error?: string; approvalId?: number; correctionId?: number | null };
+type ApiResponse = { status?: string; code?: string; error?: string; stage?: string; approvalId?: number; correctionId?: number | null };
 async function post(path: string, data: Record<string, unknown>): Promise<ApiResponse> {
   const response = await fetch(API + path, {
     method: "POST",
@@ -22,7 +22,12 @@ async function post(path: string, data: Record<string, unknown>): Promise<ApiRes
     body: JSON.stringify(data),
   });
   const result: ApiResponse = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.code ?? result.error ?? "HTTP " + response.status);
+  if (!response.ok) {
+    const code = result.code ?? result.error ?? "HTTP " + response.status;
+    const stage = typeof result.stage === "string" && /^[A-Z0-9_]{1,64}$/.test(result.stage)
+      ? result.stage : "";
+    throw new Error(stage ? code + " [" + stage + "]" : code);
+  }
   return result;
 }
 export default function PostedSettlementCorrectionProd() {
