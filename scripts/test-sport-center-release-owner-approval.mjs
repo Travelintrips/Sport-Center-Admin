@@ -10,6 +10,7 @@ const nav=readFileSync(resolve(root,"artifacts/sport-center/src/components/layou
 const page=readFileSync(resolve(root,"artifacts/sport-center/src/pages/admin/OwnerReleaseApprovalDev.tsx"),"utf8");
 const realPg=readFileSync(resolve(root,"artifacts/api-server/src/routes/__tests__/sportCenterReleaseOwnerApproval.realPg.test.ts"),"utf8");
 const dsnUnit=readFileSync(resolve(root,"artifacts/api-server/src/lib/__tests__/releaseApprovalTestDsn.test.ts"),"utf8");
+const dsn=readFileSync(resolve(root,"artifacts/api-server/src/lib/releaseApprovalTestDsn.ts"),"utf8");
 
 test("release approval is default-off and strictly DEV gated",()=>{
  assert.match(route,/APP_ENV === "development"/);
