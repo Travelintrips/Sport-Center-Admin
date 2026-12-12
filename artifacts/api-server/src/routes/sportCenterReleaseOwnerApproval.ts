@@ -131,7 +131,7 @@ async function lockCurrentOwner(client: PoolClient, req: Request): Promise<{emai
     [sessionUserId(req)],
   );
   const sessionExpiresAt = Number((req as any).user?.exp);
-  if (!Number.isFinite(sessionExpiresAt) || sessionExpiresAt < Date.now()) {
+  if (!Number.isSafeInteger(sessionExpiresAt) || sessionExpiresAt <= Date.now()) {
     throw new Error("RELEASE_APPROVAL_SESSION_INVALID");
   }
   const user = result.rows[0];
@@ -155,7 +155,7 @@ function verifyReleaseSession(token: string | null): {userId:number;role:string;
     if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
     const payload = JSON.parse(data);
     if (!Number.isSafeInteger(payload.userId) || payload.userId <= 0 ||
-        typeof payload.role !== "string" || !Number.isFinite(payload.exp) || payload.exp < Date.now()) return null;
+        typeof payload.role !== "string" || !Number.isSafeInteger(payload.exp) || payload.exp <= Date.now()) return null;
     return {userId:payload.userId,role:payload.role,exp:payload.exp};
   } catch { return null; }
 }
@@ -269,7 +269,7 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
     );
     code=String(randomInt(0,1_000_000)).padStart(6,"0");
     const inserted=await reservationClient.query(
-      "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at) VALUES($1,$2,$3,NULL,0,clock_timestamp()+interval '5 minutes') RETURNING id::text AS id",
+      "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at,created_at) VALUES($1,$2,$3,NULL,0,clock_timestamp()+interval '5 minutes',clock_timestamp()) RETURNING id::text AS id",
       [email,String(req.ip??"unknown").slice(0,255),TARGET.purpose],
     );
     otpId=String(inserted.rows[0]?.id??"");
@@ -362,20 +362,26 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
       [email,TARGET.purpose],
     );
     const otp=found.rows[0];
+    // All approval locks are held before taking this single database decision instant.
+    const decision=await client.query("SELECT date_trunc('milliseconds',clock_timestamp()) AS decided_at");
+    const decisionTime=new Date(decision.rows[0]?.decided_at);
+    if(!Number.isFinite(decisionTime.getTime())) throw new Error("RELEASE_APPROVAL_DECISION_TIME_INVALID");
+    const sessionExpiresAt=Number((req as any).user?.exp);
+    if(!Number.isSafeInteger(sessionExpiresAt)||sessionExpiresAt<=decisionTime.getTime()) throw new Error("RELEASE_APPROVAL_SESSION_INVALID");
     const expectedHash=purposeHash(email,code);
     if(!otp||!matches(String(otp.code_hash??""),expectedHash)){
       if(otp){
         await client.query(
-          "UPDATE public.bizportal_email_otp_codes SET attempts=LEAST(attempts+1,5),code_hash=CASE WHEN attempts+1>=5 THEN NULL ELSE code_hash END,expires_at=CASE WHEN attempts+1>=5 THEN clock_timestamp() ELSE expires_at END WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND attempts<5 AND expires_at>clock_timestamp() AND code_hash IS NOT NULL",
-          [otp.id,email,TARGET.purpose],
+          "UPDATE public.bizportal_email_otp_codes SET attempts=LEAST(attempts+1,5),code_hash=CASE WHEN attempts+1>=5 THEN NULL ELSE code_hash END,expires_at=CASE WHEN attempts+1>=5 THEN $4::timestamptz ELSE expires_at END WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND attempts<5 AND expires_at>$4::timestamptz AND code_hash IS NOT NULL",
+          [otp.id,email,TARGET.purpose,decisionTime],
         );
       }
       await client.query("COMMIT"); committed=true;
       res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
     }
     const consumed=await client.query(
-      "UPDATE public.bizportal_email_otp_codes SET verified_at=clock_timestamp(),code_hash=NULL WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND attempts<5 AND expires_at>clock_timestamp() AND code_hash=$4 RETURNING id::text AS id,verified_at",
-      [otp.id,email,TARGET.purpose,expectedHash],
+      "UPDATE public.bizportal_email_otp_codes SET verified_at=$5::timestamptz,code_hash=NULL WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND attempts<5 AND expires_at>$5::timestamptz AND code_hash=$4 RETURNING id::text AS id,verified_at",
+      [otp.id,email,TARGET.purpose,expectedHash,decisionTime],
     );
     if(consumed.rows.length!==1){
       await client.query(
@@ -385,8 +391,7 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
       await client.query("COMMIT"); committed=true;
       res.status(401).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;
     }
-    const decisionTime=new Date(consumed.rows[0].verified_at);
-    if(!Number.isFinite(decisionTime.getTime())) throw new Error("RELEASE_APPROVAL_DECISION_TIME_INVALID");
+    if(new Date(consumed.rows[0].verified_at).getTime()!==decisionTime.getTime()) throw new Error("RELEASE_APPROVAL_DECISION_TIME_INVALID");
     const expiresAt=new Date(decisionTime.getTime()+30*60*1000).toISOString();
     const duplicate=await client.query(
       "SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='release_approval' AND doc_id=$1 AND status='approved' AND metadata->>'repository'=$2 AND metadata->>'head_sha'=$3 AND (metadata->>'expires_at_utc')::timestamptz>clock_timestamp() LIMIT 1",

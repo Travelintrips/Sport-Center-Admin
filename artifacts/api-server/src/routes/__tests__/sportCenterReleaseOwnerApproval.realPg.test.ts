@@ -82,9 +82,6 @@ beforeAll(async () => {
   await pool.query("INSERT INTO sport_center.users VALUES(1,'owner-test@example.invalid','owner','active'),(2,'admin-test@example.invalid','admin','active'),(3,'owner2-test@example.invalid','owner','active')");
   await pool.query("CREATE TABLE public.bizportal_email_otp_codes(id bigserial PRIMARY KEY,email text NOT NULL,request_ip text,purpose text NOT NULL,code_hash text,attempts integer NOT NULL DEFAULT 0,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),verified_at timestamptz)");
   await pool.query("CREATE TABLE public.approval_requests(id bigserial PRIMARY KEY,company_id integer NOT NULL,module text NOT NULL,doc_type text NOT NULL,doc_id integer NOT NULL,doc_number text NOT NULL,requested_by text NOT NULL,status text NOT NULL,approved_by text NOT NULL,approved_at timestamptz NOT NULL,approver_role text NOT NULL,approval_type text NOT NULL,metadata jsonb NOT NULL,decided_by text NOT NULL,decided_at timestamptz NOT NULL)");
-  owner = session(1, "owner");
-  admin = session(2, "admin");
-  owner2 = session(3, "owner");
   const require = createRequire(import.meta.url);
   const express = require("express");
   const supertest = require("supertest");
@@ -98,6 +95,9 @@ beforeAll(async () => {
 }, 30_000);
 
 beforeEach(async () => {
+  owner = session(1, "owner");
+  admin = session(2, "admin");
+  owner2 = session(3, "owner");
   await pool.query("TRUNCATE TABLE public.approval_requests, public.bizportal_email_otp_codes RESTART IDENTITY");
   mailByRecipient.clear();
   failMail = false;
@@ -160,6 +160,7 @@ test("Owner OTP route emails code and commits SHA-bound receipt in isolated Post
   expect(receipt.rows[0].metadata.repository).toBe("Travelintrips/Sport-Center-Admin");
   expect(receipt.rows[0].metadata.head_sha).toBe("ffc291c072556209f07e1d5bfaa1d572a213c769");
   expect(Date.parse(receipt.rows[0].metadata.expires_at_utc)).toBeGreaterThan(Date.now());
+  expect(Date.parse(receipt.rows[0].metadata.expires_at_utc)-new Date(otp.rows[0].verified_at).getTime()).toBe(30*60*1000);
   expect((await request.post("/admin/release-approval/execute").set("Authorization", "Bearer " + owner).send({})).status).toBe(404);
 });
 
@@ -320,15 +321,22 @@ test("SMTP waits outside database transactions and a superseded pending email ca
   expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: secondCode })).status).toBe(200);
 });
 
-test("fourth OTP request within ten minutes is rate limited", async () => {
-  for (let i = 0; i < 3; i++) {
-    const result = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
-    expect(result.status).toBe(202);
+test("fourth OTP request within ten minutes is rate limited even without a created_at default", async () => {
+  await pool.query("ALTER TABLE public.bizportal_email_otp_codes ALTER COLUMN created_at DROP DEFAULT");
+  try {
+    for (let i = 0; i < 3; i++) {
+      const result = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+      expect(result.status).toBe(202);
+    }
+    const denied = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+    expect(denied.status).toBe(409);
+    expect(denied.body.code).toBe("RELEASE_APPROVAL_OTP_RATE_LIMIT");
+    const rows=(await pool.query("SELECT created_at FROM public.bizportal_email_otp_codes")).rows;
+    expect(rows).toHaveLength(3);
+    expect(rows.every((row: any)=>row.created_at!==null)).toBe(true);
+  } finally {
+    await pool.query("ALTER TABLE public.bizportal_email_otp_codes ALTER COLUMN created_at SET DEFAULT now()");
   }
-  const denied = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
-  expect(denied.status).toBe(409);
-  expect(denied.body.code).toBe("RELEASE_APPROVAL_OTP_RATE_LIMIT");
-  expect((await pool.query("SELECT id FROM public.bizportal_email_otp_codes")).rows).toHaveLength(3);
 });
 
 test("expired unverified OTP hashes are cleared by bounded opportunistic cleanup", async () => {
@@ -384,6 +392,35 @@ test("session expiry during Owner row lock wait is rejected at decision time", a
   } finally {
     await blocker.query("ROLLBACK").catch(() => undefined);
     blocker.release();
+  }
+}, 15_000);
+
+test("session validity is enforced at the OTP decision after a database lock wait", async () => {
+  const sent = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
+  expect(sent.status).toBe(202);
+  const code = otpFromMail("owner-test@example.invalid");
+  const original = (await pool.query("SELECT id,code_hash,verified_at,attempts FROM public.bizportal_email_otp_codes")).rows[0];
+  const blocker = await pool.connect();
+  let pendingVerification: Promise<any> | undefined;
+  try {
+    await blocker.query("BEGIN");
+    await blocker.query("SELECT id FROM public.bizportal_email_otp_codes WHERE id=$1 FOR UPDATE",[original.id]);
+    const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+    const expiringOwner = session(1, "owner", 5_000);
+    pendingVerification = request.post("/admin/release-approval/otp/verify")
+      .set("Authorization", "Bearer " + expiringOwner).send({ code }).then((response: any) => response);
+    await waitForBlockedQuery("%SELECT id::text AS id,code_hash,attempts FROM public.bizportal_email_otp_codes%FOR UPDATE%", blockerPid);
+    await blocker.query("SELECT pg_sleep(5.1)");
+    await blocker.query("COMMIT");
+    const result = await pendingVerification;
+    expect(result.status).toBe(401);
+    expect(result.body.code).toBe("RELEASE_APPROVAL_SESSION_INVALID");
+    expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
+    expect((await pool.query("SELECT id,code_hash,verified_at,attempts FROM public.bizportal_email_otp_codes WHERE id=$1",[original.id])).rows[0]).toEqual(original);
+  } finally {
+    await blocker.query("ROLLBACK").catch(() => undefined);
+    blocker.release();
+    await pendingVerification?.catch(()=>undefined);
   }
 }, 15_000);
 

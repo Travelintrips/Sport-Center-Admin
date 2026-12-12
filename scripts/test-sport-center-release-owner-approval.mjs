@@ -59,7 +59,9 @@ test("only current Owner can request and verify purpose-bound email OTP",()=>{
  assert.match(route,/createHmac\("sha256"/);
  assert.match(route,/expires_at>clock_timestamp\(\)/);
  assert.match(route,/FOR UPDATE/);
- assert.match(route,/verified_at=clock_timestamp\(\)/);
+ assert.match(route,/date_trunc\('milliseconds',clock_timestamp\(\)\)/);
+ assert.match(route,/verified_at=\$5::timestamptz/);
+ assert.match(route,/expires_at>\$5::timestamptz/);
  assert.match(route,/timestamptzColumns/);
  assert.match(route,/timestamp with time zone/);
  assert.match(route,/RELEASE_APPROVAL_SESSION_INVALID/);
@@ -71,7 +73,7 @@ test("only current Owner can request and verify purpose-bound email OTP",()=>{
 });
 
 test("OTP is inactive until email accepted; resend and failures fail closed",()=>{
- assert.match(route,/VALUES\(\$1,\$2,\$3,NULL,0,clock_timestamp\(\)\+interval '5 minutes'\)/);
+ assert.match(route,/VALUES\(\$1,\$2,\$3,NULL,0,clock_timestamp\(\)\+interval '5 minutes',clock_timestamp\(\)\)/);
  assert.match(route,/RELEASE_APPROVAL_EMAIL_DELIVERY_FAILED/);
  assert.match(route,/RELEASE_APPROVAL_OTP_SUPERSEDED/);
  assert.match(route,/expireOtpReservation/);
@@ -88,6 +90,8 @@ test("OTP is inactive until email accepted; resend and failures fail closed",()=
  assert.match(realPg,/waitForBlockedQuery/);
  assert.match(realPg,/pg_blocking_pids/);
  assert.match(realPg,/session expiry during Owner row lock wait/);
+ assert.match(realPg,/session validity is enforced at the OTP decision after a database lock wait/);
+ assert.match(realPg,/rate limited even without a created_at default/);
  assert.match(realPg,/schema preflight rejects timezone-less verified_at/);
 });
 
