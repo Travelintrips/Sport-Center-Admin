@@ -124,7 +124,8 @@ test("verified OTP creates a SHA-bound approval receipt, not an executor",()=>{
  assert.match(route,/expires_at_utc:expiresAt/);
  assert.match(route,/\(metadata->>'expires_at_utc'\)::timestamptz>\$4::timestamptz/);
  assert.match(route,/receipt_expires_at/);
- assert.match(route,/decided_at::text AS decided_at/);
+ assert.match(route,/to_char\(decided_at AT TIME ZONE 'UTC'/);
+ assert.match(route,/to_char\(\(verified_at\+interval '30 minutes'\) AT TIME ZONE 'UTC'/);
  assert.doesNotMatch(route,/router\.post\([^\n]*execute/);
  assert.doesNotMatch(route,/mergePullRequest|deployProduction|X904_SEND_ENABLED/);
  assert.match(realPg,/\/admin\/release-approval\/execute/);
@@ -150,11 +151,13 @@ test("PostgreSQL HTTP test rejects schema drift and invalid OTP hash nullability
  assert.match(route,/information_schema\.columns/);
  assert.match(route,/is_nullable/);
  assert.match(route,/metadataType/);
- assert.match(realPg,/release_approval_ci\$/);
+ assert.match(realPg,/validateReleaseApprovalFixtureDsn/);
+ assert.match(realPg,/release_approval_ci/);
  assert.match(realPg,/schema preflight fails closed on missing columns and non-null OTP hash schema/);
  assert.match(realPg,/ALTER TABLE public\.bizportal_email_otp_codes ALTER COLUMN code_hash SET NOT NULL/);
  assert.match(realPg,/ALTER TABLE public\.approval_requests DROP COLUMN approver_role/);
- assert.match(realPg,/DROP SCHEMA sport_center CASCADE/);
+ assert.match(realPg,/DROP SCHEMA sport_center RESTRICT/);
+ assert.match(realPg,/DROP TABLE sport_center\.users RESTRICT/);
  assert.match(realPg,/RELEASE_APPROVAL_FIXTURE_DATABASE_NOT_EMPTY/);
  assert.match(realPg,/ownsApprovalTable/);
  assert.match(realPg,/validateReleaseApprovalFixtureDsn/);
