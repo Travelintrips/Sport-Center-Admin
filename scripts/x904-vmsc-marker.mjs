@@ -102,6 +102,8 @@ export async function writeVmscMarkerAtomic(markerPath, marker) {
     await handle.sync();
     await handle.close();
     handle = undefined;
+    // Node/libuv uses MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows.
+    // ACL/sharing failures still propagate; the previous marker is not pre-deleted.
     await rename(tempPath, markerPath);
   } catch (error) {
     if (handle) await handle.close().catch(() => {});

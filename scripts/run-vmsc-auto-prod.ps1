@@ -14,14 +14,32 @@ $mutex=New-Object System.Threading.Mutex($false,$mutexName,[ref]$created,$mutexS
 $owned=$false
 try {
  try {$owned=$mutex.WaitOne(0)} catch [System.Threading.AbandonedMutexException] {$owned=$true}
- if(!$owned){exit 0}
+ if(!$owned){
+  try { Add-Content -LiteralPath $log -Value ((Get-Date -Format o)+' SKIPPED_MUTEX another sync owns lock') -ErrorAction Stop } catch {}
+  Write-Output 'SKIPPED_MUTEX'
+  exit 0
+ }
  $envs=@{}
  Get-Content (Join-Path $base '.env')|Where-Object {$_ -match '^[A-Z0-9_]+='}|ForEach-Object{$pair=$_.Split('=',2);$envs[$pair[0]]=$pair[1]}
  if($envs['X904_SEND_ENABLED'] -ne 'false'){throw 'SAFETY_FLAG_NOT_FALSE'}
  $key=[IO.File]::ReadAllText((Join-Path $base 'migration\vmsc-lan-ingest-user.key'))
- $markerStateRaw = & 'C:\Program Files\nodejs\node.exe' $markerHelper read $marker
- if($LASTEXITCODE -ne 0){throw 'MARKER_READ_FAILED'}
- $markerState = $markerStateRaw | ConvertFrom-Json -ErrorAction Stop
+ $markerReadOutput = @(& 'C:\Program Files\nodejs\node.exe' $markerHelper read $marker 2>&1)
+ $markerReadExit = $LASTEXITCODE
+ $markerReadText = ($markerReadOutput | ForEach-Object { [string]$_ }) -join ([Environment]::NewLine)
+ if($markerReadExit -ne 0 -or $markerReadOutput.Count -ne 1){
+  $detail=($markerReadText -replace '[\r\n\t]+',' ').Trim()
+  if($detail.Length -gt 160){$detail=$detail.Substring(0,160)}
+  Add-Content $log ((Get-Date -Format o)+' MARKER_READ_FAILED detail='+($detail -replace '[^A-Za-z0-9_.:-]','?'))
+  throw 'MARKER_READ_FAILED'
+ }
+ try {
+  $markerState = $markerReadText | ConvertFrom-Json -ErrorAction Stop
+  $markerProperties = @($markerState.PSObject.Properties.Name)
+  if($markerProperties -notcontains 'previous' -or $markerProperties -notcontains 'recovered' -or $markerProperties -notcontains 'reason' -or $markerState.recovered -isnot [bool] -or [string]::IsNullOrWhiteSpace([string]$markerState.reason)){throw 'INVALID_MARKER_READ_OUTPUT'}
+ } catch {
+  Add-Content $log ((Get-Date -Format o)+' MARKER_READ_FAILED detail=INVALID_JSON_OR_SHAPE')
+  throw 'MARKER_READ_FAILED'
+ }
  $previous = $markerState.previous
  if($markerState.recovered){Add-Content $log ((Get-Date -Format o)+' MARKER_RECOVERED reason='+$markerState.reason)}
  $cfg=@{target='PROD';deviceIp=$envs['X904_DEVICE_IP'];commKey=$envs['X904_DEVICE_COMM_KEY'];endpoint='https://nzdweipzckfszczzqtuw.supabase.co/functions/v1/x904-lan-prod/api';serial='TDBD234200545';ingestKey=$key;previous=$previous}|ConvertTo-Json -Compress
@@ -43,8 +61,15 @@ try {
  if($raw -match 'up_to_date=true'){Add-Content $log ((Get-Date -Format o)+' UP_TO_DATE logs='+$n);exit 0}
  if($raw -notmatch 'durable_database_ack=true' -or $raw -notmatch ('stored_users='+$u) -or $raw -notmatch ('stored_logs='+$n)){throw 'ACK_FAILED'}
  $markerJson = @{users=$u;logs=$n;last_ack_utc=[DateTimeOffset]::UtcNow.ToString('o')}|ConvertTo-Json -Compress
- $markerJson | & 'C:\Program Files\nodejs\node.exe' $markerHelper write $marker
- if($LASTEXITCODE -ne 0){throw 'MARKER_WRITE_FAILED'}
+ $markerWriteOutput = @($markerJson | & 'C:\Program Files\nodejs\node.exe' $markerHelper write $marker 2>&1)
+ $markerWriteExit = $LASTEXITCODE
+ $markerWriteText = ($markerWriteOutput | ForEach-Object { [string]$_ }) -join ''
+ if($markerWriteExit -ne 0 -or $markerWriteText.Trim() -cne 'MARKER_WRITE_OK'){
+  $detail=($markerWriteText -replace '[\r\n\t]+',' ').Trim()
+  if($detail.Length -gt 160){$detail=$detail.Substring(0,160)}
+  Add-Content $log ((Get-Date -Format o)+' MARKER_WRITE_FAILED detail='+($detail -replace '[^A-Za-z0-9_.:-]','?'))
+  throw 'MARKER_WRITE_FAILED'
+ }
  Add-Content $log ((Get-Date -Format o)+' DURABLE_ACK_PASS users='+$u+' logs='+$n)
  } finally {Pop-Location}
 } catch {

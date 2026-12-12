@@ -72,6 +72,10 @@ test("production VMSC wrapper advances marker only on real completed ACK and mat
   assert.match(src,/\$markerHelper write \$marker/);
   assert.match(src,/MARKER_RECOVERED/);
   assert.match(src,/MARKER_WRITE_FAILED/);
+  assert.match(src,/SKIPPED_MUTEX/);
+  assert.match(src,/markerReadOutput/);
+  assert.match(src,/markerWriteOutput/);
+  assert.match(src,/MARKER_WRITE_OK/);
   assert.doesNotMatch(src,/Set-Content\s+\$marker/);
   assert.doesNotMatch(src,/clearAttendance|setUser|restartDevice|CMD_DISABLEDEVICE/i);
 });
@@ -167,4 +171,42 @@ test("marker CLI exposes the exact read/write contract used by the PowerShell wr
   const read=spawnSync(process.execPath,[modulePath,"read",markerPath],{encoding:"utf8"});
   assert.equal(read.status,0,read.stderr);
   assert.deepEqual(JSON.parse(read.stdout).previous,value);
+});
+test("legacy Windows PowerShell 5.1 UTF-16LE future ACK remains fail-closed",async(t)=>{
+  const {markerPath}=await markerFixture(t);
+  const future=new Date(now+60000).toISOString();
+  const legacy=markerValue(110,15768,future);
+  const encoded=Buffer.concat([Buffer.from([0xff,0xfe]),Buffer.from(JSON.stringify(legacy),"utf16le")]);
+  await writeFile(markerPath,encoded);
+  const state=await readVmscMarker(markerPath);
+  assert.equal(state.previous.last_ack_utc,future);
+  assert.equal(shouldUpload(state.previous,110,15768,now),true);
+});
+
+test("marker helper read/write contract works through Windows PowerShell 5.1 pipelines",{
+  skip:process.platform!=="win32",
+},async(t)=>{
+  const {markerPath}=await markerFixture(t);
+  const modulePath=fileURLToPath(new URL("./x904-vmsc-marker.mjs",import.meta.url)).replace(/'/g,"''");
+  const nodePath=process.execPath.replace(/'/g,"''");
+  const target=markerPath.replace(/'/g,"''");
+  const script=[
+    "$ErrorActionPreference='Stop'",
+    "$helper='"+modulePath+"'",
+    "$node='"+nodePath+"'",
+    "$marker='"+target+"'",
+    "$payload=@{users=113;logs=15771;last_ack_utc='2026-12-12T12:00:00.000Z'}|ConvertTo-Json -Compress",
+    "$written=@($payload | & $node $helper write $marker 2>&1)",
+    "if($LASTEXITCODE -ne 0 -or $written.Count -ne 1 -or [string]$written[0] -cne 'MARKER_WRITE_OK'){throw 'PS_WRITE_CONTRACT_FAILED'}",
+    "$read=@(& $node $helper read $marker 2>&1)",
+    "if($LASTEXITCODE -ne 0 -or $read.Count -ne 1){throw 'PS_READ_CONTRACT_FAILED'}",
+    "$state=[string]$read[0]|ConvertFrom-Json -ErrorAction Stop",
+    "if($state.previous.users -ne 113 -or $state.previous.logs -ne 15771 -or $state.recovered){throw 'PS_READBACK_MISMATCH'}",
+    "Write-Output 'POWERSHELL_MARKER_CONTRACT_PASS'",
+  ].join("\r\n");
+  const result=spawnSync("powershell.exe",["-NoProfile","-NonInteractive","-Command",script],{
+    encoding:"utf8",timeout:15000,
+  });
+  assert.equal(result.status,0,result.stderr||result.stdout);
+  assert.match(result.stdout,/POWERSHELL_MARKER_CONTRACT_PASS/);
 });
