@@ -7,6 +7,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 $checks=[ordered]@{}
+$stage='resolve_paths'
 try {
  $u=Join-Path $GatewayRoot 'migration\x904-almano-prod-sync.mjs'
  $w=Join-Path $GatewayRoot 'migration\run-vmsc-auto-prod.ps1'
@@ -15,15 +16,26 @@ try {
  $deviceAuthHelper=Join-Path $GatewayRoot 'migration\x904-vmsc-device-auth.mjs'
  $resultContract=Join-Path $GatewayRoot 'migration\x904-vmsc-result-contract.psm1'
  $envFile=Join-Path $GatewayRoot '.env'
- $checks['uploader_baseline_hash']=((Get-FileHash -LiteralPath $u -Algorithm SHA256).Hash -eq $ExpectedUploaderSha256)
- $checks['wrapper_baseline_hash']=((Get-FileHash -LiteralPath $w -Algorithm SHA256).Hash -eq $ExpectedWrapperSha256)
+ $stage='verify_gateway_root'
+ $checks['gateway_root_exists']=(Test-Path -LiteralPath $GatewayRoot -PathType Container)
+ $checks['uploader_file_exists']=(Test-Path -LiteralPath $u -PathType Leaf)
+ $checks['wrapper_file_exists']=(Test-Path -LiteralPath $w -PathType Leaf)
+ $checks['env_file_exists']=(Test-Path -LiteralPath $envFile -PathType Leaf)
+ $stage='verify_uploader_hash'
+ if($checks['uploader_file_exists']){$checks['uploader_baseline_hash']=((Get-FileHash -LiteralPath $u -Algorithm SHA256).Hash -eq $ExpectedUploaderSha256)}else{$checks['uploader_baseline_hash']=$false}
+ $stage='verify_wrapper_hash'
+ if($checks['wrapper_file_exists']){$checks['wrapper_baseline_hash']=((Get-FileHash -LiteralPath $w -Algorithm SHA256).Hash -eq $ExpectedWrapperSha256)}else{$checks['wrapper_baseline_hash']=$false}
  $checks['helper_absent']= !(Test-Path -LiteralPath $helper)
  $checks['marker_helper_absent']= !(Test-Path -LiteralPath $markerHelper)
  $checks['device_auth_helper_absent']= !(Test-Path -LiteralPath $deviceAuthHelper)
  $checks['result_contract_helper_absent']= !(Test-Path -LiteralPath $resultContract)
- $safety=@(Get-Content -LiteralPath $envFile | Where-Object {$_ -match '^X904_SEND_ENABLED='})
- $checks['physical_commands_disabled']=($safety.Count -eq 1 -and $safety[0] -ceq 'X904_SEND_ENABLED=false')
+ $stage='verify_safety_flag'
+ if($checks['env_file_exists']){
+  $safety=@(Get-Content -LiteralPath $envFile | Where-Object {$_ -match '^X904_SEND_ENABLED='})
+  $checks['physical_commands_disabled']=($safety.Count -eq 1 -and $safety[0] -ceq 'X904_SEND_ENABLED=false')
+ }else{$checks['physical_commands_disabled']=$false}
  if (!$FixtureMode) {
+  $stage='verify_scheduled_task'
   $task=Get-ScheduledTask -TaskName 'SportCenter-X904-Prod-Sync-VMSC'
   $action=@($task.Actions)
   $checks['task_action_pinned']=($action.Count -eq 1 -and $action[0].Execute -ieq 'powershell.exe' -and $action[0].Arguments.Contains('C:\SportCenter-X904-Gateway\migration\run-vmsc-auto-prod.ps1'))
@@ -34,6 +46,6 @@ try {
  $out|ConvertTo-Json -Depth 5
  if (!$pass){exit 2};exit 0
 } catch {
- [ordered]@{release_preflight='NO_GO';reason='MISSING_OR_INVALID_BASELINE';checks=$checks}|ConvertTo-Json -Depth 5
+ [ordered]@{release_preflight='NO_GO';reason='MISSING_OR_INVALID_BASELINE';failure_stage=$stage;checks=$checks}|ConvertTo-Json -Depth 5
  exit 2
 }
