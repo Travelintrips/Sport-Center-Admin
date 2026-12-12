@@ -2,8 +2,6 @@ import { Router, type Request } from "express";
 import crypto from "node:crypto";
 import nodemailer from "nodemailer";
 import pg from "pg";
-import { db, usersTable } from "@workspace/db";
-import { eq } from "drizzle-orm";
 import { roleMiddleware } from "../lib/auth";
 import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail";
 
@@ -48,15 +46,18 @@ function matches(saved: string, expected: string): boolean {
 async function currentOwnerEmail(req: Request): Promise<{email:string;role:string}> {
   const userId = Number((req as any).user?.userId);
   if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error("RELEASE_APPROVAL_OWNER_SESSION_REQUIRED");
-  const [user] = await db.select({email:usersTable.email,role:usersTable.role,accountStatus:usersTable.accountStatus})
-    .from(usersTable).where(eq(usersTable.id,userId)).limit(1);
-  const email = String(user?.email ?? "").trim().toLowerCase();
-  const role = String(user?.role ?? "").toLowerCase();
-  if (role !== "owner" || String(user?.accountStatus ?? "").toLowerCase() !== "active" ||
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    throw new Error("RELEASE_APPROVAL_OWNER_REQUIRED");
-  }
-  return {email,role};
+  const client = await pool().connect();
+  try {
+    const result = await client.query("SELECT email,role::text AS role,account_status FROM sport_center.users WHERE id=$1 LIMIT 1",[userId]);
+    const user = result.rows[0];
+    const email = String(user?.email ?? "").trim().toLowerCase();
+    const role = String(user?.role ?? "").toLowerCase();
+    if (role !== "owner" || String(user?.account_status ?? "").toLowerCase() !== "active" ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new Error("RELEASE_APPROVAL_OWNER_REQUIRED");
+    }
+    return {email,role};
+  } finally { client.release(); }
 }
 function fail(req:Request,res:any,err:unknown):void {
   const code = err instanceof Error ? err.message : "";
@@ -68,6 +69,7 @@ function fail(req:Request,res:any,err:unknown):void {
 }
 router.use("/admin/release-approval", (_req,res,next) => {
   if (!enabled()) { res.status(404).json({code:"RELEASE_APPROVAL_DEV_DISABLED"}); return; }
+  try { pool(); } catch (err) { res.status(503).json({code:err instanceof Error?err.message:"RELEASE_APPROVAL_DATABASE_UNAVAILABLE"}); return; }
   next();
 }, ownerOnly);
 

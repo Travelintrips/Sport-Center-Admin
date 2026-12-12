@@ -24,7 +24,9 @@ test("approval target is immutable and bound to PR 915 SHA",()=>{
 });
 test("only current Owner can request and verify purpose-bound email OTP",()=>{
  assert.match(route,/roleMiddleware\("owner"\)/);
- assert.match(route,/accountStatus/);
+ assert.match(route,/account_status/);
+ assert.match(route,/sport_center\.users/);
+ assert.doesNotMatch(route,/from "@workspace\/db"/);
  assert.match(route,/crypto\.randomInt/);
  assert.match(route,/createHmac\("sha256"/);
  assert.match(route,/timingSafeEqual/);
