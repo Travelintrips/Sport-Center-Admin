@@ -315,6 +315,8 @@ test("PowerShell 5.1 validates structured sync results and rejects mismatched du
     "$fresh='{\"schemaVersion\":1,\"status\":\"UP_TO_DATE\",\"readAuthenticated\":true,\"deviceUserCount\":110,\"deviceLogCount\":15768,\"durableDatabaseAck\":false,\"storedUsers\":null,\"storedLogs\":null,\"snapshotId\":null}'",
     "$f=ConvertFrom-X904VmscSyncResult -Json $fresh",
     "if($f.status -ne 'UP_TO_DATE'){throw 'UP_TO_DATE_RESULT_NOT_ACCEPTED'}",
+    "$missingFresh='{\"schemaVersion\":1,\"status\":\"UP_TO_DATE\",\"readAuthenticated\":true,\"deviceUserCount\":110,\"deviceLogCount\":15768,\"durableDatabaseAck\":false}'",
+    "try { ConvertFrom-X904VmscSyncResult -Json $missingFresh | Out-Null; throw 'UP_TO_DATE_MISSING_FIELDS_WERE_ACCEPTED' } catch { if($_.Exception.Message -ne 'SYNC_RESULT_UP_TO_DATE_RECEIPT_FIELDS_MISSING'){throw} }",
     "$failure='{\"schemaVersion\":1,\"status\":\"ERROR\",\"stage\":\"logs\",\"code\":\"LOG_TRANSFER_INCOMPLETE\"}'",
     "$e=ConvertFrom-X904VmscSyncResult -Json $failure",
     "if($e.status -ne 'ERROR' -or $e.code -ne 'LOG_TRANSFER_INCOMPLETE'){throw 'ERROR_RESULT_NOT_ACCEPTED'}",
