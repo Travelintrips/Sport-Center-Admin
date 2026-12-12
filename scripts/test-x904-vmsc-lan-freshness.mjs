@@ -307,6 +307,11 @@ test("PowerShell 5.1 validates structured sync results and rejects mismatched du
     "$acked='{\"schemaVersion\":1,\"status\":\"ACKED\",\"readAuthenticated\":true,\"deviceUserCount\":110,\"deviceLogCount\":15768,\"durableDatabaseAck\":true,\"storedUsers\":110,\"storedLogs\":15768,\"snapshotId\":\"fixture-1\"}'",
     "$a=ConvertFrom-X904VmscSyncResult -Json $acked",
     "if($a.status -ne 'ACKED' -or $a.storedLogs -ne 15768){throw 'ACKED_RESULT_NOT_ACCEPTED'}",
+    "$dryRun='{\"schemaVersion\":1,\"status\":\"DRY_RUN\",\"readAuthenticated\":true,\"deviceUserCount\":110,\"deviceLogCount\":15768,\"durableDatabaseAck\":false,\"storedUsers\":null,\"storedLogs\":null,\"snapshotId\":null}'",
+    "$d=ConvertFrom-X904VmscSyncResult -Json $dryRun",
+    "if($d.status -ne 'DRY_RUN'){throw 'DRY_RUN_RESULT_NOT_ACCEPTED'}",
+    "$badDryRun='{\"schemaVersion\":1,\"status\":\"DRY_RUN\",\"readAuthenticated\":true,\"deviceUserCount\":110,\"deviceLogCount\":15768,\"durableDatabaseAck\":false,\"storedUsers\":110,\"storedLogs\":null,\"snapshotId\":null}'",
+    "try { ConvertFrom-X904VmscSyncResult -Json $badDryRun | Out-Null; throw 'DRY_RUN_RECEIPT_WAS_ACCEPTED' } catch { if($_.Exception.Message -ne 'SYNC_RESULT_DRY_RUN_HAS_STORED_RECEIPT'){throw} }",
     "$fresh='{\"schemaVersion\":1,\"status\":\"UP_TO_DATE\",\"readAuthenticated\":true,\"deviceUserCount\":110,\"deviceLogCount\":15768,\"durableDatabaseAck\":false,\"storedUsers\":null,\"storedLogs\":null,\"snapshotId\":null}'",
     "$f=ConvertFrom-X904VmscSyncResult -Json $fresh",
     "if($f.status -ne 'UP_TO_DATE'){throw 'UP_TO_DATE_RESULT_NOT_ACCEPTED'}",
@@ -371,7 +376,10 @@ test("PowerShell wrapper executes a mocked uploader, retries structured errors a
       '    count += 1;',
       '    writeFileSync(file, String(count));',
       '  }',
-      '  if (scenario === "retry" && count === 1) {',
+      '  if (scenario === "stderr_diagnostic") {',
+      '    console.error("FIXTURE_STDERR_DIAGNOSTIC=present");',
+      '    emit({ status: "ACKED", readAuthenticated: true, deviceUserCount: 110, deviceLogCount: 15768, durableDatabaseAck: true, storedUsers: 110, storedLogs: 15768, snapshotId: "fixture-snapshot-1" });',
+      '  } else if (scenario === "retry" && count === 1) {',
       '    emit({ status: "ERROR", stage: "logs", code: "DEVICE_READ_TIMEOUT" });',
       '    process.exitCode = 1;',
       '  } else if (scenario === "up_to_date") {',
@@ -413,6 +421,15 @@ test("PowerShell wrapper executes a mocked uploader, retries structured errors a
   const retryLog = await readFile(join(retryRoot, "logs", "vmsc-auto-prod.log"), "utf8");
   assert.match(retryLog, /DEVICE_RETRY attempt=1 code=DEVICE_READ_TIMEOUT/);
   assert.match(retryLog, /DURABLE_ACK_PASS users=110 logs=15768/);
+
+  const diagnosticRoot = await makeFixture("stderr_diagnostic");
+  const diagnostic = run(diagnosticRoot, "stderr_diagnostic", join(diagnosticRoot, "diagnostic-count.txt"));
+  assert.equal(diagnostic.status, 0, diagnostic.stderr || diagnostic.stdout);
+  assert.doesNotMatch(diagnostic.stdout, /FIXTURE_STDERR_DIAGNOSTIC/);
+  const diagnosticMarker = await readVmscMarker(join(diagnosticRoot, "state", "vmsc-auto-prod.json"));
+  assert.equal(diagnosticMarker.previous.users, 110);
+  assert.equal(diagnosticMarker.previous.logs, 15768);
+  assert.ok(diagnosticMarker.previous.last_ack_utc);
 
   const currentRoot = await makeFixture("up_to_date");
   const currentMarkerPath = join(currentRoot, "state", "vmsc-auto-prod.json");
