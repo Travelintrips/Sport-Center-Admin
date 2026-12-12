@@ -29,9 +29,9 @@ test("release approval is default-off and strictly DEV gated",()=>{
  assert.match(route,/REQUIRED_SCHEMA_COLUMNS/);
  assert.match(route,/parseReleaseApprovalTestDsn/);
  assert.match(route,/new Pool\(\{/);
- assert.match(route,/default_transaction_isolation='repeatable read'/);
+ assert.match(route,/default_transaction_isolation=repeatable read/);
  assert.match(route,/TimeZone=Pacific\/Honolulu/);
- assert.match(route,/DateStyle='SQL, DMY'/);
+ assert.match(route,/DateStyle=SQL,DMY/);
  assert.match(route,/readReleaseApprovalTestPoolSettings/);
  assert.match(route,/ownerOnly,\s*async \(req,res,next\)/);
  assert.match(route,/RELEASE_APPROVAL_SCHEMA_UNAVAILABLE/);

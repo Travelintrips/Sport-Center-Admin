@@ -107,7 +107,7 @@ function pool(): PgPool {
       ...testConfig,
       max: 2,
       allowExitOnIdle: true,
-      options: "-c default_transaction_isolation='repeatable read' -c TimeZone=Pacific/Honolulu -c DateStyle='SQL, DMY'",
+      options: "-c \"default_transaction_isolation=repeatable read\" -c TimeZone=Pacific/Honolulu -c DateStyle=SQL,DMY",
     });
     return devPool;
   }
