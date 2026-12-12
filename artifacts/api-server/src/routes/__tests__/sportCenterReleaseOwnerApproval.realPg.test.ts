@@ -216,11 +216,11 @@ test("Owner OTP route emails code and commits SHA-bound receipt in isolated Post
   expect(verified.body.approvalId).toMatch(/^\d+$/);
   expect(verified.body.releaseReference).toBe("approval_requests:" + verified.body.approvalId);
   expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code })).status).toBe(401);
-  const otp = await pool.query("SELECT code_hash,attempts,verified_at FROM public.bizportal_email_otp_codes");
+  const otp = await pool.query("SELECT code_hash,attempts,verified_at IS NOT NULL AS is_verified,to_char(verified_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS verified_at_utc FROM public.bizportal_email_otp_codes");
   expect(otp.rows).toHaveLength(1);
   expect(otp.rows[0].code_hash).toBeNull();
   expect(Number(otp.rows[0].attempts)).toBe(1);
-  expect(otp.rows[0].verified_at).not.toBeNull();
+  expect(otp.rows[0].is_verified).toBe(true);
   const receipt = await pool.query("SELECT status,approver_role,approval_type,metadata FROM public.approval_requests");
   expect(receipt.rows).toHaveLength(1);
   expect(receipt.rows[0].status).toBe("approved");
@@ -229,7 +229,7 @@ test("Owner OTP route emails code and commits SHA-bound receipt in isolated Post
   expect(receipt.rows[0].metadata.repository).toBe("Travelintrips/Sport-Center-Admin");
   expect(receipt.rows[0].metadata.head_sha).toBe("ffc291c072556209f07e1d5bfaa1d572a213c769");
   expect(Date.parse(receipt.rows[0].metadata.expires_at_utc)).toBeGreaterThan(Date.now());
-  expect(Date.parse(receipt.rows[0].metadata.expires_at_utc)-new Date(otp.rows[0].verified_at).getTime()).toBe(30*60*1000);
+  expect(Date.parse(receipt.rows[0].metadata.expires_at_utc)-Date.parse(otp.rows[0].verified_at_utc)).toBe(30*60*1000);
   expect((await request.post("/admin/release-approval/execute").set("Authorization", "Bearer " + owner).send({})).status).toBe(404);
 });
 
@@ -256,9 +256,9 @@ test("concurrent approvals remain single-receipt under a REPEATABLE READ databas
     expect(results.map((result: any) => result.status).sort((a: number, b: number) => a - b)).toEqual([200, 409]);
     const receipts = await pool.query("SELECT id FROM public.approval_requests");
     expect(receipts.rows).toHaveLength(1);
-    const codes = await pool.query("SELECT code_hash,verified_at FROM public.bizportal_email_otp_codes ORDER BY id");
+    const codes = await pool.query("SELECT code_hash IS NULL AS hash_cleared,verified_at IS NOT NULL AS is_verified FROM public.bizportal_email_otp_codes ORDER BY id");
     expect(codes.rows).toHaveLength(2);
-    expect(codes.rows.every((row: any) => row.code_hash === null && row.verified_at !== null)).toBe(true);
+    expect(codes.rows.every((row: any) => row.hash_cleared === true && row.is_verified === true)).toBe(true);
   } finally {
     await blocker.query("ROLLBACK").catch(() => undefined);
     blocker.release();
@@ -270,10 +270,10 @@ test("SMTP failure persists only an inactive attempt; resend invalidates the pre
   failMail = true;
   const failed = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
   expect(failed.status).toBe(503);
-  const inactive = await pool.query("SELECT code_hash,expires_at FROM public.bizportal_email_otp_codes");
+  const inactive = await pool.query("SELECT code_hash,expires_at<=clock_timestamp() AS expired FROM public.bizportal_email_otp_codes");
   expect(inactive.rows).toHaveLength(1);
   expect(inactive.rows[0].code_hash).toBeNull();
-  expect(Date.parse(inactive.rows[0].expires_at)).toBeLessThanOrEqual(Date.now());
+  expect(inactive.rows[0].expired).toBe(true);
 
   failMail = false;
   const first = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
@@ -290,11 +290,11 @@ test("SMTP failure persists only an inactive attempt; resend invalidates the pre
     expect(hashes.rows[2].code_hash).not.toBeNull();
   }
   expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: currentCode })).status).toBe(200);
-  const rows = await pool.query("SELECT code_hash,verified_at FROM public.bizportal_email_otp_codes ORDER BY id");
+  const rows = await pool.query("SELECT code_hash,verified_at IS NOT NULL AS is_verified FROM public.bizportal_email_otp_codes ORDER BY id");
   expect(rows.rows[0].code_hash).toBeNull();
   expect(rows.rows[1].code_hash).toBeNull();
   expect(rows.rows[2].code_hash).toBeNull();
-  expect(rows.rows[2].verified_at).not.toBeNull();
+  expect(rows.rows[2].is_verified).toBe(true);
 });
 
 test("fifth wrong OTP attempt irreversibly invalidates the code", async () => {
@@ -307,10 +307,10 @@ test("fifth wrong OTP attempt irreversibly invalidates the code", async () => {
     expect(result.status).toBe(401);
   }
   expect((await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code })).status).toBe(401);
-  const row = await pool.query("SELECT code_hash,attempts,expires_at FROM public.bizportal_email_otp_codes");
+  const row = await pool.query("SELECT code_hash,attempts,expires_at<=clock_timestamp() AS expired FROM public.bizportal_email_otp_codes");
   expect(row.rows[0].code_hash).toBeNull();
   expect(Number(row.rows[0].attempts)).toBe(5);
-  expect(Date.parse(row.rows[0].expires_at)).toBeLessThanOrEqual(Date.now());
+  expect(row.rows[0].expired).toBe(true);
 });
 
 
@@ -493,7 +493,7 @@ test("session validity is enforced at the OTP decision after a database lock wai
   const sent = await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({});
   expect(sent.status).toBe(202);
   const code = otpFromMail("owner-test@example.invalid");
-  const original = (await pool.query("SELECT id,code_hash,verified_at,attempts FROM public.bizportal_email_otp_codes")).rows[0];
+  const original = (await pool.query("SELECT id,code_hash,verified_at IS NOT NULL AS is_verified,attempts FROM public.bizportal_email_otp_codes")).rows[0];
   const blocker = await pool.connect();
   let pendingVerification: Promise<any> | undefined;
   try {
@@ -510,7 +510,7 @@ test("session validity is enforced at the OTP decision after a database lock wai
     expect(result.status).toBe(401);
     expect(result.body.code).toBe("RELEASE_APPROVAL_SESSION_INVALID");
     expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
-    expect((await pool.query("SELECT id,code_hash,verified_at,attempts FROM public.bizportal_email_otp_codes WHERE id=$1",[original.id])).rows[0]).toEqual(original);
+    expect((await pool.query("SELECT id,code_hash,verified_at IS NOT NULL AS is_verified,attempts FROM public.bizportal_email_otp_codes WHERE id=$1",[original.id])).rows[0]).toEqual(original);
   } finally {
     await blocker.query("ROLLBACK").catch(() => undefined);
     blocker.release();
