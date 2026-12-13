@@ -101,7 +101,7 @@ export function isAllowedDevStagingRequest(method: string, rawUrl: string): bool
       /^\/api\/admin\/bookings\/groups\/[A-Za-z0-9_-]+\/sessions$/.test(path);
   }
   if (method === "POST") {
-    return /^\/api\/auth\/(?:admin-login|login|logout)$/.test(path) ||
+    return /^\/api\/auth\/(?:admin-login|admin-google|login|logout)$/.test(path) ||
       /^\/api\/(?:bookings|payments)$/.test(path) ||
       path === "/api/payments/proof-upload" ||
       /^\/api\/bookings\/[1-9]\d*\/x904-admin-card-(?:handover|return)$/.test(path);
