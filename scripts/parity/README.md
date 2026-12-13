@@ -4,7 +4,7 @@ The shared DEV database contains the deliberate Admin VIS payment guard from unm
 
 ## Keep parity and integrity distinct
 
-The existing `parity:dev:verify`, strict comparator, historical PROD manifest, and audited PROD override remain unchanged. Strict parity still rejects DEV's PR #905 definition.
+The strict comparator and historical PROD manifest remain unchanged. Both verification commands apply the two exact audited PROD releases; strict parity still rejects DEV's PR #905 definition.
 
 The new `shared-dev:integrity:verify` checks the same 45 pinned functions and 14 pinned triggers, plus the provenance of one registered DEV forward migration. It does not evaluate application compatibility or authorize application deployment or PROD release. Extra DEV helper objects retain the existing comparator's treatment; this is not an audit of every database object.
 
@@ -41,3 +41,6 @@ Pinned Node 22.23.5 passed **125/125 tests**: 118 new cases and the seven unchan
 Both workflow YAML files parse successfully. Independent source/workflow review found no remaining blocker. Live PR and final post-merge evidence are recorded in the repair pull request.
 
 This repair makes no booking, payment, refund, device command, hosted SQL or PR #905 production-promotion change.
+
+## Audited PROD PR #907 reference (13 December 2026)
+PR #907 merged as e7cdf8160496c4d2fec5a8ba8185f45776419bd1 on 9 December and was installed in PROD and subsequently aligned in DEV. Read-only inspection on 13 December proved identical canonical function SHA-256 and MD5, owner (postgres), security-definer setting, search path and execute ACL in both projects. PROD history contains the exact reviewed SQL preceded by the old-hash deployment guard; DEV history matches the reviewed SQL except the final newline. The immutable migration and catalog pins are recorded in audited-x904-reenrollment-20261209.json. No SQL is executed by this change. No other drift is waived; the registered PR #905 staging state remains held, and generic migrations and application/PROD release remain unauthorized in that state.
