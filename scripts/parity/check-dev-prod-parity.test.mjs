@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { compareParity, withAuditedX904Payment, withAuditedX904Reenrollment, withAuditedProdMigrations } from "./check-dev-prod-parity.mjs";
+import { compareParity, withAuditedX904Payment, withAuditedX904Reenrollment, withAuditedProdMigrations, withCurrentAuditedProdMigrations, withAuditedX904AdminVisCutover, auditedAdminVisCutover } from "./check-dev-prod-parity.mjs";
 const audited=JSON.parse(readFileSync(new URL("./audited-x904-payment-20261116.json",import.meta.url),"utf8"));
 const baseline=JSON.parse(readFileSync(new URL("./prod-baseline-20261114.json",import.meta.url),"utf8"));
 const fixtures=()=>({
@@ -78,4 +78,38 @@ test("PR 907 override rejects duplicate or incorrect historical identity",()=>{
  const row=baseline.functions.find(x=>x.proname===reenrollmentAudit.function&&x.args===reenrollmentAudit.args);
  assert.throws(()=>withAuditedX904Reenrollment({...baseline,functions:[...baseline.functions,row]},reenrollmentAudit),/HISTORICAL_REENROLLMENT_BASELINE_CHANGED/);
  assert.throws(()=>withAuditedX904Reenrollment({...baseline,functions:baseline.functions.map(x=>x===row?{...x,hash:"bad"}:x)},reenrollmentAudit),/HISTORICAL_REENROLLMENT_BASELINE_CHANGED/);
+});
+
+test("PR 912 cutover replaces exactly the audited predecessor without mutating the historical reference", () => {
+  const previous = withAuditedProdMigrations(baseline, audited);
+  const original = structuredClone(previous);
+  const current = withCurrentAuditedProdMigrations(baseline, audited);
+  assert.deepEqual(previous, original);
+  const changed = current.functions.filter((row, i) => row.hash !== previous.functions[i].hash);
+  assert.deepEqual(changed.map(row => [row.proname, row.args, row.hash]),
+    [["link_x904_nonmember_daily_payment", "", "79c0224dca5927044d5be763203479d7"]]);
+  assert.deepEqual(current.triggers, previous.triggers);
+  assert.equal(compareParity(current, current.functions, current.triggers).ok, true);
+  assert.equal(compareParity(current, previous.functions, previous.triggers).ok, false);
+  const drift = structuredClone(current);
+  drift.triggers[0].hash = "bad";
+  assert.equal(compareParity(current, drift.functions, drift.triggers).ok, false);
+});
+for (const field of Object.keys(auditedAdminVisCutover)) {
+  test("PR 912 audit rejects modified " + field, () => {
+    const previous = withAuditedProdMigrations(baseline, audited);
+    const value = auditedAdminVisCutover[field];
+    assert.throws(() => withAuditedX904AdminVisCutover(previous, {
+      ...auditedAdminVisCutover, [field]: typeof value === "boolean" ? !value : "bad",
+    }), /UNREVIEWED_PROD_ADMIN_VIS_CUTOVER/);
+  });
+}
+test("PR 912 override rejects missing, duplicate and changed predecessor", () => {
+  const previous = withAuditedProdMigrations(baseline, audited);
+  const row = previous.functions.find(x => x.proname === auditedAdminVisCutover.function && x.args === "");
+  for (const functions of [
+    previous.functions.filter(x => x !== row),
+    [...previous.functions, row],
+    previous.functions.map(x => x === row ? {...x, hash: "bad"} : x),
+  ]) assert.throws(() => withAuditedX904AdminVisCutover({...previous, functions}), /HISTORICAL_ADMIN_VIS_BASELINE_CHANGED/);
 });

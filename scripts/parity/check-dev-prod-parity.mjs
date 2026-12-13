@@ -59,6 +59,47 @@ export function withAuditedProdMigrations(baseline, payment) {
   return withAuditedX904Reenrollment(withAuditedX904Payment(baseline, payment), reenrollment);
 }
 
+// Exact PR #912 cutover already observed in PROD. This replaces only the
+// audited predecessor definition hash; it never establishes ACL parity.
+const PINNED_ADMIN_VIS_CUTOVER = {
+  "function": "link_x904_nonmember_daily_payment",
+  "args": "",
+  "predecessor_hash": "aeb8d6099b6da69d8f691ada9a035f04",
+  "current_prod_hash": "79c0224dca5927044d5be763203479d7",
+  "definition_sha256": "ed26de3009c686640aafec21632ee31da28cf08669cf4469b4640fbf1e09bd22",
+  "release_pull_request": 912,
+  "release_commit": "1bac27524d75b3e24f1fddc86a0799c4af42e0bf",
+  "source_commit": "75779c3f56211aaab6537e01e5005d656af46c28",
+  "source_path": "artifacts/api-server/migrations/20261209122440_x904_admin_vis_gate_after_verified_pin.sql",
+  "source_git_blob": "8e214cec96c296f17d287bcb601c9a765da18cc6",
+  "source_sha256": "393c22b4c3f802f664c45d34b83ae6f838c2c9f09c6f4b351ef3fd1264c5ef0e",
+  "prod_migration": "20261209193524",
+  "prod_migration_name": "pr912_admin_vis_atomic_cutover_75779c3f",
+  "prod_migration_sha256": "15d06a99689322945e4742b7dd2dace7f001503bedddedaf583eafd869bf4fa6",
+  "dev_migration": "20261209123259",
+  "dev_migration_name": "x904_admin_vis_gate_after_verified_pin",
+  "dev_migration_sha256": "393c22b4c3f802f664c45d34b83ae6f838c2c9f09c6f4b351ef3fd1264c5ef0e",
+  "observed_date": "2026-12-13",
+  "scope": "tracked_function_and_trigger_definitions_only",
+  "observed_acl_parity": false
+};
+export const auditedAdminVisCutover = JSON.parse(
+  readFileSync(new URL("./audited-x904-admin-vis-cutover-20261210.json", import.meta.url), "utf8"),
+);
+export function withAuditedX904AdminVisCutover(baseline, audit = auditedAdminVisCutover) {
+  if (!isDeepStrictEqual(audit, PINNED_ADMIN_VIS_CUTOVER))
+    throw new Error("UNREVIEWED_PROD_ADMIN_VIS_CUTOVER");
+  const match = row => row.proname === audit.function && row.args === audit.args;
+  const rows = baseline.functions.filter(match);
+  if (rows.length !== 1 || rows[0].hash !== audit.predecessor_hash)
+    throw new Error("HISTORICAL_ADMIN_VIS_BASELINE_CHANGED");
+  return {...baseline, functions: baseline.functions.map(row =>
+    match(row) ? {...row, hash: audit.current_prod_hash} : row)};
+}
+export function withCurrentAuditedProdMigrations(baseline, payment) {
+  return withAuditedX904AdminVisCutover(withAuditedProdMigrations(baseline, payment));
+}
+
 const functionQuery = `SELECT p.proname,pg_get_function_identity_arguments(p.oid) args, md5(pg_get_functiondef(p.oid)) hash
  FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
  WHERE n.nspname='sport_center'
@@ -111,7 +152,7 @@ export async function verifyDevParity() {
     throw new Error("PARITY_VERIFICATION_DEV_DATABASE_ONLY");
   const historicalBaseline = JSON.parse(readFileSync(baselinePath,"utf8"));
   const audited = JSON.parse(readFileSync(x904PaymentOverridePath,"utf8"));
-  const baseline = withAuditedProdMigrations(historicalBaseline,audited);
+  const baseline = withCurrentAuditedProdMigrations(historicalBaseline,audited);
   const url = rawUrl.replace("pooler.supabase.com:6543","pooler.supabase.com:5432");
   const client = new pg.Client({ connectionString:url,
     ...(/supabase\.(co|com|in)/.test(url) ? { ssl: { rejectUnauthorized:false } } : {}) });
@@ -125,7 +166,8 @@ export async function verifyDevParity() {
     console.log("[dev-parity] historical baseline",baseline.source_commit.slice(0,12),
       "audited X904 payment",audited.release_commit.slice(0,12),
       "functions",result.checkedFunctions,"triggers",result.checkedTriggers,
-      "result",result.ok ? "PASS" : "BLOCKED");
+      "PR912 cutover",auditedAdminVisCutover.release_commit.slice(0,12),
+      "definition-only result",result.ok ? "PASS" : "BLOCKED");
     if (!result.ok) {
       for(const key of result.missing) console.error("[dev-parity] missing",key);
       for(const key of result.changed) console.error("[dev-parity] drift",key);
