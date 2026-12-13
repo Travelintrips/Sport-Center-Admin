@@ -1,0 +1,16 @@
+{
+  "function": "x904_stage_new_nonmember_candidate",
+  "args": "p_command_id uuid",
+  "historical_hash": "d9c28f87ae810d893b33e509a542b46f",
+  "current_prod_hash": "b138ead51dbe55b9e4de6f905f3053f4",
+  "definition_sha256": "1437e2d08ee180fce0e4c61fd60225bb390d59793b4f61388dfe6cf42edf70fc",
+  "release_commit": "e7cdf8160496c4d2fec5a8ba8185f45776419bd1",
+  "source_commit": "f966d22da9ffc64c54478be8a5063972afc135ab",
+  "source_path": "artifacts/api-server/migrations/20261209090631_x904_auto_reenrollment_stage.sql",
+  "source_git_blob": "95b4efa9e5695767ebeedcc802966e590808826f",
+  "source_sha256": "3ad0ac7fe99e5c4c9065a92ab7745c7dcc30c8824f606d9ebc9dd0baab4127e0",
+  "prod_migration": "20261209093648",
+  "prod_migration_sha256": "5bcb2e1ac591f6f4041ab44bc9dd2139124e5d02032d13ebcded95b79b6de4ed",
+  "dev_migration": "20261210100101",
+  "dev_migration_sha256": "811b286bb6b842fa6ddaebb4bb2aceb97e15fcc34b7506a725f18583d5d3729d"
+}

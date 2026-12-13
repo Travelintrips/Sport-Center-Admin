@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { withAuditedX904Payment } from "./check-dev-prod-parity.mjs";
+import { withAuditedProdMigrations } from "./check-dev-prod-parity.mjs";
 import {
   assessSharedDevIntegrity,
   readSharedDevSnapshot,
@@ -15,7 +15,7 @@ import {
 } from "./check-shared-dev-integrity.mjs";
 
 const readJson = name => JSON.parse(readFileSync(new URL(name, import.meta.url), "utf8"));
-const baseline = withAuditedX904Payment(
+const baseline = withAuditedProdMigrations(
   readJson("./prod-baseline-20261114.json"),
   readJson("./audited-x904-payment-20261116.json"),
 );
@@ -549,3 +549,15 @@ for (const [name, makeCase] of verificationFailures) {
     assert.equal(state.ended, 1);
   });
 }
+
+test("PR 907 audited PROD function and held PR 905 DEV guard coexist without migration or release authority",()=>{
+ const input=fixture();
+ const row=input.functions.find(x=>x.proname==="x904_stage_new_nonmember_candidate");
+ assert.equal(row.hash,"b138ead51dbe55b9e4de6f905f3053f4");
+ const result=assessSharedDevIntegrity(input);
+ assert.equal(result.reason,"HELD_SHARED_DEV_CANDIDATE");
+ assert.equal(result.automaticMigrationsAllowed,false);
+ assertNoReleaseAuthority(result);
+ row.hash="d9c28f87ae810d893b33e509a542b46f";
+ assert.equal(assertBlocked(input).reason,"ADDITIONAL_DEV_BASELINE_DRIFT");
+});

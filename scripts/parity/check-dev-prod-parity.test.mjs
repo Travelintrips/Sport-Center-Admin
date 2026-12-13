@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { compareParity, withAuditedX904Payment } from "./check-dev-prod-parity.mjs";
+import { compareParity, withAuditedX904Payment, withAuditedX904Reenrollment, withAuditedProdMigrations } from "./check-dev-prod-parity.mjs";
 const audited=JSON.parse(readFileSync(new URL("./audited-x904-payment-20261116.json",import.meta.url),"utf8"));
 const baseline=JSON.parse(readFileSync(new URL("./prod-baseline-20261114.json",import.meta.url),"utf8"));
 const fixtures=()=>({
@@ -54,4 +54,28 @@ test("DEV-only helper functions do not count as PROD behavior drift",()=>{
 test("malformed or partial manifest is rejected",()=>{
  const {functions,triggers}=fixtures();
  assert.throws(()=>compareParity({...baseline,functions:baseline.functions.slice(1)},functions,triggers),/INVALID_PINNED_BASELINE/);
+});
+
+const reenrollmentAudit=JSON.parse(readFileSync(new URL("./audited-x904-reenrollment-20261209.json",import.meta.url),"utf8"));
+test("exact PR 907 audited PROD release is recognized without waiving other drift",()=>{
+ const expected=withAuditedProdMigrations(baseline,audited);
+ const actual=structuredClone(expected);
+ assert.equal(expected.functions.find(x=>x.proname==="x904_stage_new_nonmember_candidate").hash,"b138ead51dbe55b9e4de6f905f3053f4");
+ assert.equal(baseline.functions.find(x=>x.proname==="x904_stage_new_nonmember_candidate").hash,"d9c28f87ae810d893b33e509a542b46f");
+ assert.equal(compareParity(expected,actual.functions,actual.triggers).ok,true);
+ actual.functions.find(x=>x.proname==="x904_stage_new_nonmember_candidate").hash="bad";
+ assert.equal(compareParity(expected,actual.functions,actual.triggers).ok,false);
+ actual.functions.find(x=>x.proname==="x904_stage_new_nonmember_candidate").hash=reenrollmentAudit.current_prod_hash;
+ actual.triggers[0].hash="bad";
+ assert.equal(compareParity(expected,actual.functions,actual.triggers).ok,false);
+});
+for(const field of Object.keys(reenrollmentAudit)){
+ test("PR 907 audit rejects modified "+field,()=>{
+  assert.throws(()=>withAuditedX904Reenrollment(baseline,{...reenrollmentAudit,[field]:"bad"}),/UNREVIEWED_PROD_REENROLLMENT_OVERRIDE/);
+ });
+}
+test("PR 907 override rejects duplicate or incorrect historical identity",()=>{
+ const row=baseline.functions.find(x=>x.proname===reenrollmentAudit.function&&x.args===reenrollmentAudit.args);
+ assert.throws(()=>withAuditedX904Reenrollment({...baseline,functions:[...baseline.functions,row]},reenrollmentAudit),/HISTORICAL_REENROLLMENT_BASELINE_CHANGED/);
+ assert.throws(()=>withAuditedX904Reenrollment({...baseline,functions:baseline.functions.map(x=>x===row?{...x,hash:"bad"}:x)},reenrollmentAudit),/HISTORICAL_REENROLLMENT_BASELINE_CHANGED/);
 });

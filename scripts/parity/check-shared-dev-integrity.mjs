@@ -4,10 +4,10 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
-import { compareParity, withAuditedX904Payment } from "./check-dev-prod-parity.mjs";
+import { compareParity, withAuditedProdMigrations } from "./check-dev-prod-parity.mjs";
 
 // This is a read-only inventory check for shared DEV, never a release gate.
-// Keep the strict parity command and both audited PROD manifests unchanged.
+// Preserve the strict comparator and apply only the pinned, audited PROD releases.
 
 const PINNED_DEV_MIGRATION = {
   "schema_version": 1,
@@ -230,7 +230,7 @@ export async function verifySharedDevIntegrity({
   requireReviewedContract(reviewedDevMigration);
   const historical = JSON.parse(readFileSync(new URL("./prod-baseline-20261114.json", import.meta.url), "utf8"));
   const audit = JSON.parse(readFileSync(new URL("./audited-x904-payment-20261116.json", import.meta.url), "utf8"));
-  const baseline = withAuditedX904Payment(historical, audit);
+  const baseline = withAuditedProdMigrations(historical, audit);
   const client = createClient({connectionString: url,
     options: "-c default_transaction_read_only=on",
     ssl: {rejectUnauthorized: false}});
