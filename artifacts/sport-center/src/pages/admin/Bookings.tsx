@@ -1,4 +1,5 @@
 import { getBookingPaymentCapture } from "@/lib/bookingPaymentCapture";
+import { isRestrictedBookingQa } from "@/lib/bookingQaMode";
 import { bookingTableQrisMdr } from "@/lib/bookingTableQrisMdr";
 import { useState, useMemo, useEffect, useCallback } from "react";
 import { useLocation } from "wouter";
@@ -4375,8 +4376,10 @@ export default function AdminBookings() {
   const bookingErrorMessage =
     (bookingsError as any)?.message ?? "Gagal mengambil data booking dari server.";
 
+  const bookingQa = isRestrictedBookingQa(import.meta.env.VITE_SC_BOOKING_QA, typeof window === "undefined" ? undefined : window.location.origin);
   const { data: paymentSettings } = useQuery<any>({
     queryKey: ["paylabs-settings-payment-methods"],
+    enabled: !bookingQa,
     queryFn: async () => {
       const response = await fetch("/api/admin/paylabs/settings", {
         headers: { Authorization: `Bearer ${getToken()}` },
@@ -4393,7 +4396,7 @@ export default function AdminBookings() {
       { value: "QRIS", label: "QRIS" },
       { value: "Cash", label: "Cash / Tunai" },
     ];
-    const configured = Array.isArray(paymentSettings?.paymentMethodsConfig)
+    const configured = !bookingQa && Array.isArray(paymentSettings?.paymentMethodsConfig)
       ? paymentSettings.paymentMethodsConfig
       : [];
 
@@ -4406,7 +4409,7 @@ export default function AdminBookings() {
       }
     }
     return options;
-  }, [paymentSettings]);
+  }, [paymentSettings, bookingQa]);
 
   const {
     data: waUnnotified = [],
