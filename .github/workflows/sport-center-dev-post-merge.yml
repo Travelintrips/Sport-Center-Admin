@@ -62,9 +62,9 @@ jobs:
           SESSION_SECRET: ${{ secrets.SESSION_SECRET_TEST }}
         run: pnpm --filter scripts migrate:dev
 
-      - name: Preserve the registered DEV staging candidate
+      - name: Preserve registered DEV migration provenance
         if: steps.preflight.outputs.known_dev_migration == 'true'
-        run: echo "::notice::HELD_SHARED_DEV_CANDIDATE — generic migrations were not run; application compatibility and PROD release are not authorized by this integrity check."
+        run: echo "::notice::Registered DEV migration retained — generic migrations were not run; definition parity does not authorize application deployment or PROD release."
 
       - name: Verify shared DEV integrity after the migration decision
         if: always() && steps.preflight.outcome == 'success'
