@@ -71,6 +71,8 @@ try {
   $syncResult=$null
   $exitCode=1
   for($attempt=1;$attempt -le 3;$attempt++){
+   # Never accept an ACK from an earlier, failed native process.
+   $syncResult=$null
    $LASTEXITCODE=0
    # Keep native stderr out of the one-line JSON stdout contract.
    $attemptOutput = @($cfg | & $nodePath 'migration\x904-almano-prod-sync.mjs' --auto --json 2>$null | ForEach-Object { [string]$_ })

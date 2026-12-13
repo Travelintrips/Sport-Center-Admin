@@ -381,6 +381,14 @@ test("PowerShell wrapper executes a mocked uploader, retries structured errors a
       '  if (scenario === "stderr_diagnostic") {',
       '    console.error("FIXTURE_STDERR_DIAGNOSTIC=present");',
       '    emit({ status: "ACKED", readAuthenticated: true, deviceUserCount: 110, deviceLogCount: 15768, durableDatabaseAck: true, storedUsers: 110, storedLogs: 15768, snapshotId: "fixture-snapshot-1" });',
+      '  } else if (scenario === "stale_ack_empty" || scenario === "stale_ack_multiple") {',
+      '    if (count === 1) {',
+      '      emit({ status: "ACKED", readAuthenticated: true, deviceUserCount: 110, deviceLogCount: 15768, durableDatabaseAck: true, storedUsers: 110, storedLogs: 15768, snapshotId: "fixture-stale-ack" });',
+      '      process.exitCode = 1;',
+      '    } else if (scenario === "stale_ack_multiple") {',
+      '      console.log("unexpected stdout");',
+      '      console.log("another unexpected line");',
+      '    }',
       '  } else if (scenario === "retry" && count === 1) {',
       '    emit({ status: "ERROR", stage: "logs", code: "DEVICE_READ_TIMEOUT" });',
       '    process.exitCode = 1;',
@@ -432,6 +440,21 @@ test("PowerShell wrapper executes a mocked uploader, retries structured errors a
   assert.equal(diagnosticMarker.previous.users, 110);
   assert.equal(diagnosticMarker.previous.logs, 15768);
   assert.ok(diagnosticMarker.previous.last_ack_utc);
+
+  for (const scenario of ["stale_ack_empty", "stale_ack_multiple"]) {
+    const staleRoot = await makeFixture(scenario);
+    const staleMarker = join(staleRoot, "state", "vmsc-auto-prod.json");
+    const staleCounter = join(staleRoot, "counter.txt");
+    await writeVmscMarkerAtomic(staleMarker, markerValue(110, 15768));
+    const staleBefore = await readFile(staleMarker);
+    const stale = run(staleRoot, scenario, staleCounter);
+    assert.notEqual(stale.status, 0, "an ACK from a failed attempt must not be reused: " + scenario);
+    assert.equal(await readFile(staleCounter, "utf8"), "3");
+    assert.deepEqual(await readFile(staleMarker), staleBefore);
+    const staleLog = await readFile(join(staleRoot, "logs", "vmsc-auto-prod.log"), "utf8");
+    assert.match(staleLog, /FAILED reason=SYNC_RESULT_INVALID/);
+    assert.doesNotMatch(staleLog, /DURABLE_ACK_PASS/);
+  }
 
   const currentRoot = await makeFixture("up_to_date");
   const currentMarkerPath = join(currentRoot, "state", "vmsc-auto-prod.json");
