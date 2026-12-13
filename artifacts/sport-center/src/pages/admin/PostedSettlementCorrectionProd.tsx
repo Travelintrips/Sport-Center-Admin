@@ -11,7 +11,7 @@ const isProdHost = () => {
   return host === "sc.travelintrips.co.id";
 };
 type Stage = "ready" | "otp_sent" | "approved" | "recorded";
-type ApiResponse = { status?: string; code?: string; error?: string; stage?: string; approvalId?: number; correctionId?: number | null };
+type ApiResponse = { status?: string; code?: string; error?: string; stage?: string; diagnosticCode?: string; diagnosticResponseCode?: number; approvalId?: number; correctionId?: number | null };
 async function post(path: string, data: Record<string, unknown>): Promise<ApiResponse> {
   const response = await fetch(API + path, {
     method: "POST",
@@ -26,7 +26,14 @@ async function post(path: string, data: Record<string, unknown>): Promise<ApiRes
     const code = result.code ?? result.error ?? "HTTP " + response.status;
     const stage = typeof result.stage === "string" && /^[A-Z0-9_]{1,64}$/.test(result.stage)
       ? result.stage : "";
-    throw new Error(stage ? code + " [" + stage + "]" : code);
+    const diagnosticCode = typeof result.diagnosticCode === "string"
+      && /^[A-Za-z0-9_-]{1,32}$/.test(result.diagnosticCode) ? result.diagnosticCode : "";
+    const responseCode = Number.isInteger(result.diagnosticResponseCode)
+      && Number(result.diagnosticResponseCode) >= 400
+      && Number(result.diagnosticResponseCode) <= 599
+      ? String(result.diagnosticResponseCode) : "";
+    const details = [stage, diagnosticCode, responseCode].filter(Boolean);
+    throw new Error(details.length ? code + " [" + details.join(" / ") + "]" : code);
   }
   return result;
 }
