@@ -10,6 +10,7 @@ import { getFonnteConfig } from "../lib/fonnteConfig";
 import { getBaseUrl } from "../lib/appUrl";
 import { createPasswordResetLimiter, createPasswordResetToken, isValidResetPassword, matchesPasswordResetUser, verifyPasswordResetToken } from "../lib/passwordReset";
 import { getPasswordResetEmailConfig, sendPasswordResetEmail } from "../lib/passwordResetEmail";
+import { shouldAllowReadOnlyDevGoogleAdminLogin } from "../lib/adminGoogleReadOnlyFallback";
 
 const router = Router();
 
@@ -237,15 +238,27 @@ router.post("/auth/admin-google", async (req, res) => {
       if (existing && adminRoles.includes(existing.role) &&
           (!existing.accountStatus || existing.accountStatus === "active") &&
           !existing.googleId) {
-        const [linked] = await db.update(usersTable)
-          .set({ googleId: payload.sub, updatedAt: new Date() })
-          .where(and(eq(usersTable.id, existing.id), sql`lower(trim(${usersTable.email})) = ${verifiedEmail}`,
-            isNull(usersTable.googleId), eq(usersTable.role, existing.role),
-            existing.accountStatus === null ? isNull(usersTable.accountStatus) : eq(usersTable.accountStatus, "active")))
-          .returning();
-        if (linked) {
-          user = linked;
-          req.log.info({ route: "admin-google", userId: linked.id }, "Existing admin Google identity linked");
+        if (shouldAllowReadOnlyDevGoogleAdminLogin()) {
+          // DEV staging is intentionally read-only. Google has already verified
+          // the ID token and email; issue a session only for this exact,
+          // pre-existing active admin row without persisting a Google link.
+          // No account is created, promoted, or modified by this fallback.
+          user = existing;
+          req.log.info(
+            { route: "admin-google", userId: existing.id, mode: "verified_email_read_only_dev" },
+            "Existing admin accepted by verified Google email in read-only DEV",
+          );
+        } else {
+          const [linked] = await db.update(usersTable)
+            .set({ googleId: payload.sub, updatedAt: new Date() })
+            .where(and(eq(usersTable.id, existing.id), sql`lower(trim(${usersTable.email})) = ${verifiedEmail}`,
+              isNull(usersTable.googleId), eq(usersTable.role, existing.role),
+              existing.accountStatus === null ? isNull(usersTable.accountStatus) : eq(usersTable.accountStatus, "active")))
+            .returning();
+          if (linked) {
+            user = linked;
+            req.log.info({ route: "admin-google", userId: linked.id }, "Existing admin Google identity linked");
+          }
         }
       }
     }
