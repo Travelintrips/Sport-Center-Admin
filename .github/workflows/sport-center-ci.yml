@@ -131,6 +131,8 @@ jobs:
           node --test artifacts/api-server/scripts/cst-dev-connection.test.mjs
 
       - name: Verify real DEV Gym X904 RLS checkout policy parity (read-only)
+        env:
+          NODE_USE_SYSTEM_CA: "1"
         run: pnpm --filter @workspace/api-server exec node scripts/verify-dev-x904-checkout-rls.mjs
 
       - name: Verify Gym X904 admin isolation and navigation
