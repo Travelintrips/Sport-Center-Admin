@@ -962,17 +962,58 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       && p75?.status==="confirmed" && p75?.settlement_status==="settled"
       && p51?.period_start==="2026-10-09" && p51?.period_end==="2026-11-09"
       && p75?.period_start==="2026-11-10" && p75?.period_end==="2026-12-10";
-    const reversalExists=Boolean(p51?.duplicate_journal_reversed);
-    const novemberMatched=p51?.november_candidate_status==="matched";
-    // Matched alone is insufficient: issuer/acquirer provenance remains mandatory.
+    // Independently check source accounting and source-specific bank claim.
+    // No automatic reconciliation follows from near-identical timestamps.
+    const checks=await db.execute(sql`
+      SELECT
+        (SELECT COUNT(*) FROM sport_center.accounting_journals
+         WHERE id=1128 AND booking_id=791 AND payment_id=540
+           AND status='posted' AND is_reversal=FALSE AND debit_amount=300000
+           AND credit_revenue_amount=270270.27 AND credit_ppn_amount=29729.73)
+          AS original_journal_count,
+        (SELECT COUNT(*) FROM sport_center.accounting_journals
+         WHERE reversal_of_id=1128) AS reversal_count,
+        (SELECT COUNT(*) FROM sport_center.bank_mutations
+         WHERE matched_order_id=1347 AND credit_amount=300000
+           AND provider_order_id='SC-MBP-75') AS october_bank_claim_count,
+        (SELECT COUNT(*) FROM sport_center.qris_email_transactions
+         WHERE id=16 AND amount=300000 AND match_status='unmatched'
+           AND provider_reference='630648744192') AS november_candidate_count,
+        (SELECT COUNT(*) FROM sport_center.sport_membership_payments
+         WHERE membership_id=80 AND status IN ('pending_payment','waiting_confirmation'))
+          AS pending_payment_count
+    `);
+    if (checks.rows.length!==1) throw new Error("GYM_CORRECTION_SOURCE_INCOMPLETE");
+    const check=checks.rows[0] as any;
+    const journalExact=Number(check.original_journal_count)===1;
+    const reversalCount=Number(check.reversal_count);
+    const octoberClaimExact=Number(check.october_bank_claim_count)===1;
+    const novemberCandidateExact=Number(check.november_candidate_count)===1;
+    const pendingCount=Number(check.pending_payment_count);
+    const blockers:string[]=[];
+    if (!sourceReady) blockers.push("SOURCE_STATE_DRIFT");
+    if (!journalExact) blockers.push("ORIGINAL_JOURNAL_DRIFT");
+    if (reversalCount>1) blockers.push("DUPLICATE_REVERSAL_DETECTED");
+    if (reversalCount===0) blockers.push("REVERSAL_NOT_POSTED");
+    if (!octoberClaimExact) blockers.push("OCTOBER_BANK_CLAIM_UNRESOLVED");
+    if (!novemberCandidateExact) blockers.push("NOVEMBER_CANDIDATE_CHANGED");
+    if (pendingCount!==0) blockers.push("PENDING_MEMBER_PAYMENT_EXISTS");
+    // Even if a candidate becomes 'matched', an independently evidenced
+    // issuer/acquirer cross-reference and signed Owner receipt are still
+    // required before any money or access is changed.
+    blockers.push("NOVEMBER_ISSUER_ACQUIRER_PROVENANCE_REQUIRED");
+    blockers.push("OWNER_RELEASE_APPROVAL_REQUIRED");
+    blockers.push("ATOMIC_CORRECTION_EXECUTOR_NOT_DEPLOYED");
     res.json({
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
-      decision:"NO_GO",
+      decision:"NO_GO", blockers,
       sourceState:sourceReady?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
-      journalReversal:reversalExists?"PRESENT_VERIFY_ACCOUNTS":"MISSING",
-      novemberMerchantCandidate:novemberMatched?"MATCHED_REQUIRES_PROVENANCE":"UNVERIFIED",
+      originalJournal:journalExact?"VERIFIED":"DRIFT_REVIEW_REQUIRED",
+      journalReversal:reversalCount===0?"MISSING":reversalCount===1?"PRESENT_VERIFY_ACCOUNTS":"DUPLICATE",
+      octoberBankClaim:octoberClaimExact?"ONE_INTERNAL_CLAIM":"REVIEW_REQUIRED",
+      novemberMerchantCandidate:novemberCandidateExact?"UNMATCHED_REQUIRES_ACQUIRER_PROVENANCE":"CHANGED_OR_UNAVAILABLE",
+      pendingPaymentCount:pendingCount,
       historicalBookingEnabled:false, bankReceiptCreationAllowed:false,
-      requires:["INDEPENDENT_BANK_REFERENCE","ATOMIC_REVERSAL","CANONICAL_PROJECTION_PASS","OWNER_RELEASE_APPROVAL"],
     });
   } catch(err) {
     req.log.error({err},"Historical gym correction preflight unavailable");
