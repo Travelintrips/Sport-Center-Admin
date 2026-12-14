@@ -32,4 +32,15 @@ fi
 for marker in PASS_BANK_FAILURE_CAUSES_SUBTRANSACTION_ROLLBACK PASS_NO_PARTIAL_CORRECTION PASS_ATOMIC_CORRECTION_FINANCIAL_ZERO_SUM PASS_REPLAY_REJECTED PASS_BANK_RECEIPT_UNIQUE; do
  grep -q "$marker" "$log" || { tail -30 "$log"; echo "MISSING:$marker"; exit 1; }
 done
+# Validate the distinct Sport Center and public/BizPortal posted-ledger
+# compensating lines with their different tax rounding (isolated schema only).
+dual_log=$(mktemp)
+if ! docker exec -i "$container" psql -v ON_ERROR_STOP=1 -U postgres -d postgres < "$(dirname "$0")/bayu-dual-ledger-pg17-contract.sql" > "$dual_log" 2>&1; then
+  echo "BAYU_DUAL_LEDGER_PG17_FAILED" >&2; tail -30 "$dual_log" >&2; rm -f "$dual_log"; exit 1
+fi
+for marker in PASS_BOTH_LEDGERS_ROLLBACK_ON_MISSING_BANK_EVIDENCE PASS_BOTH_SOURCE_JOURNALS_UNCHANGED_ON_REJECT PASS_DUAL_LEDGER_REVERSAL_BALANCED_INDEPENDENT_VAT_ROUNDING PASS_VALID_46_PRESERVED_DUPLICATE_51_COMPENSATED PASS_DUAL_LEDGER_REPLAY_REJECTED; do
+ grep -q "$marker" "$dual_log" || { tail -25 "$dual_log" >&2; rm -f "$dual_log"; exit 1; }
+done
+rm -f "$dual_log"
+echo "BAYU_DUAL_LEDGER_PG17_MODEL=PASS (5 controls)"
 echo "BAYU_PG17_ATOMIC_E2E=PASS (5 controls)"

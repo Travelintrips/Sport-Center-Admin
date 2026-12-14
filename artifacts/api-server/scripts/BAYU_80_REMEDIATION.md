@@ -47,3 +47,9 @@ Read-only PROD snapshot confirms:
 ## Dedicated correction release authorization contract
 The new source-only module bayu-release-authorization.mjs binds PR SHA, 64-digit evidence digest, signed independent review receipt metadata, a separate Owner email OTP purpose and single-use state, and an independently sourced Mandiri issuer-to-acquirer statement for 2 November. It is **deliberately non-executable and always returns NO_GO** because these source-side fields are not an independently signed receipt or verified bank settlement by themselves. It does not issue/consume an OTP or write a ledger row.
 An executor must query and cryptographically verify immutable reviewer and merchant evidence, consume the OTP once under row locks, implement dual-ledger compensating entries and status reconciliation atomically, and prove real PostgreSQL outbox + BizPortal + tax + X904 E2E before PROD can ever be authorized.
+
+## Isolated two-ledger compensating transaction contract
+The new bayu-dual-ledger-pg17-contract.sql runs in the same disposable PostgreSQL 17 CI container. It models the exact posted original Sport Center journal 1128 and public accounting entries 33443/33462 under shared public journal 8194.
+It tests five conditions: automatic rollback of both ledger changes when merchant evidence is missing; unchanged source journals after rejection; balanced *independently rounded* Sport Center and public entry reversals; preservation of valid #46 public entry 33443; and rejection of duplicate/replayed reversal.
+The public compensating entry debits revenue 270270 and VAT 29730 and credits clearing 300000, whereas Sport Center reverses 270270.27 and 29729.73; no reversal should target entire journal 8194.
+**Important limitation:** the fixture is a disposable schema model, not a live app executor or actual posting against existing public accounting entries. No PROD/DEV shared write path exists yet and no financial approval has been granted.
