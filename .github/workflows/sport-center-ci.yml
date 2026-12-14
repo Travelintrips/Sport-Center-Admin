@@ -76,6 +76,9 @@ jobs:
       - name: Bayu historical correction PostgreSQL 17 disposable E2E
         run: bash artifacts/api-server/scripts/run-bayu-atomic-pg17-e2e.sh
 
+      - name: Bayu historical correction preflight real HTTP with synthetic ledger
+        run: NODE_ENV=test NODE_OPTIONS=--experimental-vm-modules pnpm --filter @workspace/api-server exec jest --runInBand --runTestsByPath src/routes/__tests__/bayuHistoricalPreflightHttp.test.ts
+
       - name: Guard pinned PROD-to-DEV SQL parity contract
         run: pnpm --filter @workspace/scripts run parity:dev:test
 

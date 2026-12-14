@@ -1,0 +1,115 @@
+import { jest, beforeAll, beforeEach, test, expect } from "@jest/globals";
+import express from "express";
+import request from "supertest";
+
+type MockRow={ [key:string]:unknown };
+let capturedSql=0;
+let writes=0;
+let sandbox=false;
+let drift=false;
+const payments:MockRow[]=[
+ {id:46,period_start:"2026-09-08",period_end:"2026-10-08",status:"confirmed",payment_proof_url:"proof-46",
+  canonical_payment_id:530,canonical_booking_id:758,source_booking_id:758,settlement_status:"settled"},
+ {id:51,period_start:"2026-10-09",period_end:"2026-11-09",status:"confirmed",payment_proof_url:"proof-51",
+  canonical_payment_id:540,canonical_booking_id:791,source_booking_id:791,settlement_status:"unsettled"},
+ {id:75,period_start:"2026-11-10",period_end:"2026-12-10",status:"confirmed",payment_proof_url:"proof-75",
+  canonical_payment_id:731,canonical_booking_id:1347,source_booking_id:1347,settlement_status:"settled"},
+];
+const checks={
+ original_journal_count:1,journal_status:"posted",journal_booking_id:791,journal_payment_id:540,
+ journal_is_reversal:false,journal_gross:"300000",journal_revenue:"270270.27",journal_tax:"29729.73",
+ reversal_count:0,october_bank_claim_count:1,october_bank_claim_id:688,pending_payment_count:0
+};
+const qris={
+ id:16,amount:"300000",match_status:"unmatched",provider_reference:"630648744192",
+ issuer_rrn:null,acquirer:"MANDIRI",
+};
+const transaction=jest.fn(async (fn:(tx:{execute:(query:unknown)=>Promise<{rows:MockRow[]}>})=>Promise<unknown>)=>{
+ let step=0;
+ return fn({execute:async()=>{
+   capturedSql++;step++;
+   if(step===1)return {rows:[]}; // SET TRANSACTION ... READ ONLY
+   if(step===2)return {rows:drift?[...payments.slice(0,2),{...payments[2],period_start:"2026-10-09"}]:payments};
+   if(step===3)return {rows:[checks]};
+   if(step===4)return {rows:[{canonical:sandbox?null:"sport_center.qris_email_transactions",
+      sandbox:sandbox?"sport_center.qris_email_transactions_dev":null}]};
+   if(step===5)return {rows:[qris]};
+   throw new Error("UNEXPECTED_SQL_CALL_"+step);
+ }});
+});
+jest.unstable_mockModule("@workspace/db",()=>Object.fromEntries([
+ "db","usersTable","gymMembershipsTable","membershipPaymentsTable","publicMembershipsTable",
+ "gymCheckinsTable","bookingsTable","bookingHistoryTable","facilitiesTable"
+].map(n=>[n,n==="db"?{transaction,insert:()=>{writes++;throw Error("UNEXPECTED_WRITE")},update:()=>{writes++;throw Error("UNEXPECTED_WRITE")},delete:()=>{writes++;throw Error("UNEXPECTED_WRITE")}}:{}])));
+jest.unstable_mockModule("../../lib/auth",()=>({
+ adminMiddleware:(req:any,_res:any,next:any)=>{req.user={role:String(req.headers["x-test-role"]||"anonymous")};next();}
+}));
+jest.unstable_mockModule("../../lib/bizportalSync",()=>({syncMembershipToBizportal:jest.fn(),syncBookingToBizportal:jest.fn(),pushMembershipPaymentAsBankMutation:jest.fn()}));
+jest.unstable_mockModule("../../lib/rekapPemakaian",()=>({sendRekapPemakaianToAdmin:jest.fn()}));
+jest.unstable_mockModule("../../lib/notifications",()=>({notifyMembershipPaymentProofUploaded:jest.fn()}));
+jest.unstable_mockModule("../../lib/gymMembershipWaReport",()=>({notifyGymMembershipWa:jest.fn()}));
+jest.unstable_mockModule("../../lib/appUrl",()=>({getBaseUrl:jest.fn()}));
+jest.unstable_mockModule("../../lib/orderNumber",()=>({generateBookingOrderNumber:jest.fn()}));
+jest.unstable_mockModule("../../lib/supabaseStorage",()=>({downloadFromStorageUrl:jest.fn()}));
+jest.unstable_mockModule("../../lib/storage",()=>({uploadFile:jest.fn(),BUCKETS:{}}));
+jest.unstable_mockModule("../../services/gymMembershipEntitlement",()=>({isWithinGymGracePeriod:jest.fn(),resolveGymRenewalStart:jest.fn()}));
+jest.unstable_mockModule("../../services/x904AutomationDecision",()=>({x904PaymentConfirmedEventKey:jest.fn()}));
+jest.unstable_mockModule("../../lib/x904NewMemberPin",()=>({chooseThreeDigitX904Pin:jest.fn()}));
+let app:ReturnType<typeof express>;
+beforeAll(async ()=>{
+ const {default:route}=await import("../memberships.js");
+ app=express();
+ app.use((req:any,_res,next)=>{req.log={error:()=>{}};next();});
+ app.use(route);
+});
+beforeEach(()=>{capturedSql=0;writes=0;sandbox=false;drift=false;transaction.mockClear()});
+test("non-financial role is denied before SQL",async()=>{
+ const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","admin");
+ expect(r.status).toBe(403);expect(r.body.code).toBe("FINANCE_ROLE_REQUIRED");
+ expect(capturedSql).toBe(0);
+});
+test("unknown membership ID is denied before SQL",async()=>{
+ const r=await request(app).get("/memberships/81/historical-correction-preflight").set("x-test-role","owner");
+ expect(r.status).toBe(404);expect(capturedSql).toBe(0);
+});
+test("Owner receives a read-only NO_GO with exact source and fingerprint",async()=>{
+ const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+ expect(r.status).toBe(200);expect(r.body.readOnly).toBe(true);
+ expect(r.body.decision).toBe("NO_GO");expect(r.body.reviewFingerprint).toMatch(/^[a-f0-9]{64}$/);
+ expect(r.body.reviewFingerprintVersion).toBe("v2");
+ expect(r.body.correctionPreview.executable).toBe(false);
+ expect(r.body.correctionPreview.prodWritesAllowed).toBe(false);
+ expect(r.body.bankReceiptCreationAllowed).toBe(false);
+ expect(r.body.blockers).toContain("REVERSAL_NOT_POSTED");
+ expect(r.body.blockers).toContain("OWNER_RELEASE_APPROVAL_REQUIRED");
+ expect(capturedSql).toBe(5);expect(writes).toBe(0);
+});
+test("finance role can review but not execute",async()=>{
+ const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","finance");
+ expect(r.status).toBe(200);expect(r.body.historicalBookingEnabled).toBe(false);expect(writes).toBe(0);
+});
+test("DEV QRIS sandbox is not accepted as merchant bank provenance",async()=>{
+ sandbox=true;
+ const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+ expect(r.status).toBe(200);expect(r.body.merchantSource).toBe("DEV_SANDBOX");
+ expect(r.body.blockers).toContain("NOVEMBER_MERCHANT_SOURCE_NOT_CANONICAL");
+ expect(r.body.novemberMerchantCandidate).toBe("CHANGED_OR_UNAVAILABLE");
+ expect(writes).toBe(0);
+});
+test("changed payment 75 blocks the correction preview",async()=>{
+ drift=true;
+ const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+ expect(r.status).toBe(200);expect(r.body.sourceState).toBe("DRIFT_REVIEW_REQUIRED");
+ expect(r.body.correctionPreview).toBeNull();expect(writes).toBe(0);
+});
+test("a POST cannot execute financial correction",async()=>{
+ const r=await request(app).post("/memberships/80/historical-correction-preflight")
+   .set("x-test-role","owner").send({approve:true,execute:true});
+ expect(r.status).toBe(404);expect(capturedSql).toBe(0);expect(writes).toBe(0);
+});
+test("super admin receives a NO_GO preview without mutating ledger",async()=>{
+ const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","super_admin");
+ expect(r.status).toBe(200);expect(r.body.decision).toBe("NO_GO");
+ expect(r.body.correctionPreviewIsExecutable).toBe(false);
+ expect(r.body.bankReceiptCreationAllowed).toBe(false);expect(writes).toBe(0);
+});
