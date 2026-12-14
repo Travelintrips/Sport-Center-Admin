@@ -1026,7 +1026,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     const journalExact=Number(check.original_journal_count)===1;
     const reversalCount=Number(check.reversal_count);
     const octoberClaimExact=Number(check.october_bank_claim_count)===1;
-    const novemberCandidateExact=merchantSource==="PROD_CANONICAL" &&
+    const validNov=merchantSource==="PROD_CANONICAL" &&
       Number(merchantCandidate?.id)===16 &&
       Number(merchantCandidate?.amount)===300000 &&
       merchantCandidate?.match_status==="unmatched" &&
@@ -1039,7 +1039,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     if (reversalCount===0) blockers.push("REVERSAL_NOT_POSTED");
     if (!octoberClaimExact) blockers.push("OCTOBER_BANK_CLAIM_UNRESOLVED");
     if (merchantSource!=="PROD_CANONICAL") blockers.push("NOVEMBER_MERCHANT_SOURCE_NOT_CANONICAL");
-    if (!novemberCandidateExact) blockers.push("NOVEMBER_CANDIDATE_CHANGED");
+    if (!validNov) blockers.push("NOVEMBER_CANDIDATE_CHANGED");
     if (pendingCount!==0) blockers.push("PENDING_MEMBER_PAYMENT_EXISTS");
     // Even if a candidate becomes 'matched', an independently evidenced
     // issuer/acquirer cross-reference and signed Owner receipt are still
@@ -1100,7 +1100,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       originalJournal:journalExact?"VERIFIED":"DRIFT_REVIEW_REQUIRED",
       journalReversal:reversalCount===0?"MISSING":reversalCount===1?"PRESENT_VERIFY_ACCOUNTS":"DUPLICATE",
       octoberBankClaim:octoberClaimExact?"ONE_INTERNAL_CLAIM":"REVIEW_REQUIRED",
-      novemberMerchantCandidate:novemberCandidateExact?"UNMATCHED_REQUIRES_ACQUIRER_PROVENANCE":"CHANGED_OR_UNAVAILABLE",
+      novemberMerchantCandidate:validNov?"UNMATCHED_REQUIRES_ACQUIRER_PROVENANCE":"CHANGED_OR_UNAVAILABLE",
       merchantSource, pendingPaymentCount:pendingCount,
       historicalBookingEnabled:false, bankReceiptCreationAllowed:false,
       };
