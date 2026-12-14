@@ -3,9 +3,10 @@ set -euo pipefail
 # Deliberately nonempty fixture in a wholly disposable localhost PostgreSQL.
 # A failed beforeAll must never cause test afterAll to remove non-owned objects.
 container="sc-bayu-refusal-ci-$$"
+qa_password="qa17"
 cleanup(){ docker rm -f "$container" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
-docker run --rm -d --name "$container" -e POSTGRES_PASSWORD=bayu_only_disposable -p 127.0.0.1:55486:5432 postgres:17-alpine >/dev/null
+docker run --rm -d --name "$container" -e POSTGRES_PASSWORD="$qa_password" -p 127.0.0.1:55486:5432 postgres:17-alpine >/dev/null
 ready=false
 for i in $(seq 1 40); do
  if docker logs "$container" 2>&1 | grep -q "PostgreSQL init process complete; ready for start up." &&
@@ -19,7 +20,7 @@ docker exec "$container" psql -U postgres -d bayu_preflight_ci -v ON_ERROR_STOP=
  CREATE TABLE sport_center.operator_sentinel(id integer PRIMARY KEY);
  INSERT INTO sport_center.operator_sentinel VALUES(1);" >/dev/null
 export NODE_ENV=test NODE_OPTIONS=--experimental-vm-modules
-export BAYU_PREFLIGHT_REALPG_TEST_URL="postgresql://postgres:bayu_only_disposable@127.0.0.1:55486/bayu_preflight_ci"
+export BAYU_PREFLIGHT_REALPG_TEST_URL="postgresql://postgres:${qa_password}@127.0.0.1:55486/bayu_preflight_ci"
 out=$(mktemp)
 trap 'rm -f "$out"; cleanup' EXIT
 if npx --yes pnpm@10.33.0 --filter @workspace/api-server exec jest --runInBand --runTestsByPath src/routes/__tests__/bayuHistoricalPreflight.realPg.test.ts >"$out" 2>&1; then
