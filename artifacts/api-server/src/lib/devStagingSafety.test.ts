@@ -81,6 +81,7 @@ describe("database URL query overrides", () => {
 describe("DEV request boundary", () => {
   it.each([
     ["POST", "/api/auth/admin-login"],
+    ["POST", "/api/auth/admin-google"],
     ["GET", "/api/auth/me"],
     ["GET", "/api/settings"],
     ["GET", "/api/admin/gym-x904/users"],

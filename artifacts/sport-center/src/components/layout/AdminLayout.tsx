@@ -47,6 +47,7 @@ import { Button } from "@/components/ui/button";
 import { useState } from "react";
 import AiAsistenWidget from "@/components/admin/AiAsistenWidget";
 import { useToast } from "@/hooks/use-toast";
+import { isRestrictedBookingQa } from "@/lib/bookingQaMode";
 
 const ADMIN_BOOKING_ALLOWED_PATHS = [
   "/admin/dashboard",
@@ -158,6 +159,7 @@ async function fetchPendingApprovals(): Promise<PendingApprovalSummary> {
 
 export default function AdminLayout({ children }: { children: ReactNode }) {
   const [location, setLocation] = useLocation();
+  const bookingQa = isRestrictedBookingQa(import.meta.env.VITE_SC_BOOKING_QA, typeof window === "undefined" ? undefined : window.location.origin);
   const [isMobileOpen, setIsMobileOpen] = useState(false);
   const { toast } = useToast();
   const previousApprovalCount = useRef<number | null>(null);
@@ -192,7 +194,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
   const { data: healthData } = useQuery<HealthSummary>({
     queryKey: ["system-connections-health"],
     queryFn: fetchHealthSummary,
-    enabled: !!user && user?.role !== "admin_booking",
+    enabled: !bookingQa && !!user && user?.role !== "admin_booking",
     staleTime: 5 * 60 * 1000,
     refetchInterval: 5 * 60 * 1000,
     refetchOnWindowFocus: false,
@@ -254,8 +256,8 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
     };
   }, [pendingApprovalCount, user]);
 
-  const connectionErrors = (healthData?.summary.error ?? 0) + (healthData?.summary.changed ?? 0);
-  const connectionWarnings = healthData?.summary.warning ?? 0;
+  const connectionErrors = bookingQa ? 0 : (healthData?.summary.error ?? 0) + (healthData?.summary.changed ?? 0);
+  const connectionWarnings = bookingQa ? 0 : healthData?.summary.warning ?? 0;
 
   const logoutMutation = useLogout({
     mutation: {
@@ -300,7 +302,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
         <Link href="/admin" className="font-bold text-lg text-primary flex items-center gap-2">
           <div className="w-6 h-6 rounded bg-primary text-primary-foreground flex items-center justify-center text-xs">S</div>
           Admin Portal
-          {import.meta.env.DEV && (
+          {(bookingQa || import.meta.env.DEV) && (
             <span className="text-[10px] font-black tracking-widest px-2 py-0.5 rounded-full bg-amber-400/15 text-amber-500 border border-amber-400/30 uppercase">
               DEV
             </span>
@@ -324,7 +326,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
             <img src={logoUrl} alt="Logo" className="w-7 h-7 rounded object-cover shrink-0" />
             <span className="truncate">Admin Portal</span>
           </Link>
-          {import.meta.env.DEV && (
+          {(bookingQa || import.meta.env.DEV) && (
             <span className="ml-2 shrink-0 text-[10px] font-black tracking-widest px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 border border-amber-400/30 uppercase">
               DEV
             </span>
@@ -347,6 +349,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
                 </div>
                 <div className="space-y-0.5">
                   {group.items.filter((item) =>
+                    (!bookingQa || !["/admin/data-connections", "/admin/paylabs"].includes(item.href)) &&
                     (item.href !== "/admin/user-roles" || String(user?.role) === "owner" || user?.role === "super_admin") &&
                     (item.href !== "/admin/release-approval" || (releaseApprovalSession?.eligible === true && isReleaseApprovalDevHost))
                   ).map((item) => {
@@ -397,7 +400,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
         </div>
 
         <div className="p-3 border-t border-sidebar-border">
-          {import.meta.env.DEV && (
+          {(bookingQa || import.meta.env.DEV) && (
             <div className="mb-2 flex items-center gap-2 px-3 py-2 rounded-md bg-amber-400/10 border border-amber-400/20">
               <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0 animate-pulse" />
               <div className="min-w-0">
@@ -430,6 +433,11 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
 
       {/* Main Content */}
       <main className="flex-1 flex flex-col min-w-0 h-[100dvh] overflow-y-auto bg-background">
+        {bookingQa && (
+          <div role="status" className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+            DEV — Uji booking. Monitoring koneksi dan konfigurasi gateway Paylabs tidak tersedia pada lingkungan ini.
+          </div>
+        )}
         {pendingApprovalCount > 0 && (
           <Link href="/admin/wa-bookings">
             <div className="flex items-center gap-3 px-4 py-3 bg-red-600 text-white text-sm font-semibold cursor-pointer hover:bg-red-700 transition-colors shadow-sm">

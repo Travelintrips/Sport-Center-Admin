@@ -1,0 +1,22 @@
+{
+  "function": "link_x904_nonmember_daily_payment",
+  "args": "",
+  "predecessor_hash": "aeb8d6099b6da69d8f691ada9a035f04",
+  "current_prod_hash": "79c0224dca5927044d5be763203479d7",
+  "definition_sha256": "ed26de3009c686640aafec21632ee31da28cf08669cf4469b4640fbf1e09bd22",
+  "release_pull_request": 912,
+  "release_commit": "1bac27524d75b3e24f1fddc86a0799c4af42e0bf",
+  "source_commit": "75779c3f56211aaab6537e01e5005d656af46c28",
+  "source_path": "artifacts/api-server/migrations/20261209122440_x904_admin_vis_gate_after_verified_pin.sql",
+  "source_git_blob": "8e214cec96c296f17d287bcb601c9a765da18cc6",
+  "source_sha256": "393c22b4c3f802f664c45d34b83ae6f838c2c9f09c6f4b351ef3fd1264c5ef0e",
+  "prod_migration": "20261209193524",
+  "prod_migration_name": "pr912_admin_vis_atomic_cutover_75779c3f",
+  "prod_migration_sha256": "15d06a99689322945e4742b7dd2dace7f001503bedddedaf583eafd869bf4fa6",
+  "dev_migration": "20261209123259",
+  "dev_migration_name": "x904_admin_vis_gate_after_verified_pin",
+  "dev_migration_sha256": "393c22b4c3f802f664c45d34b83ae6f838c2c9f09c6f4b351ef3fd1264c5ef0e",
+  "observed_date": "2026-12-13",
+  "scope": "tracked_function_and_trigger_definitions_only",
+  "observed_acl_parity": false
+}

@@ -4,10 +4,10 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
-import { compareParity, withAuditedX904Payment } from "./check-dev-prod-parity.mjs";
+import { compareParity, withAuditedProdMigrations, withAuditedX904AdminVisCutover } from "./check-dev-prod-parity.mjs";
 
 // This is a read-only inventory check for shared DEV, never a release gate.
-// Keep the strict parity command and both audited PROD manifests unchanged.
+// Preserve the strict comparator and apply only the pinned, audited PROD releases.
 
 const PINNED_DEV_MIGRATION = {
   "schema_version": 1,
@@ -63,6 +63,8 @@ const objectId = row => row.proname + "(" + row.args + ")";
 const triggerId = row => row.table_name + "." + row.tgname;
 const unique = (rows, key) => new Set(rows.map(key)).size === rows.length;
 
+// Historical predecessor assessment, retained to validate the original DEV
+// forward-migration evidence without erasing its provenance.
 export function assessSharedDevIntegrity({
   baseline, functions, triggers, migrations, contract = reviewedDevMigration,
 }) {
@@ -123,6 +125,32 @@ export function assessSharedDevIntegrity({
     reason: "HELD_SHARED_DEV_CANDIDATE",
     registeredMigration: contract.migration.version,
     sourceCommit: contract.source.commit, sourcePullRequest: contract.source.pull_request};
+}
+
+// Current live assessment uses the independently audited PR #912 production
+// definition reference, but still requires the exact registered DEV history.
+// No historical or reconciled state may grant new migration/release authority.
+export function assessCurrentSharedDevIntegrity(input) {
+  const historical = assessSharedDevIntegrity(input);
+  const expected = withAuditedX904AdminVisCutover(input.baseline);
+  const catalogValid = Array.isArray(input.functions) && Array.isArray(input.triggers) &&
+    unique(input.functions, objectId) && unique(input.triggers, triggerId);
+  const parity = catalogValid
+    ? compareParity(expected, input.functions, input.triggers)
+    : null;
+  const reconciled = historical.sharedDevIntegrity && historical.knownDevMigration &&
+    parity?.ok === true;
+  return {
+    ...historical,
+    sharedDevIntegrity: reconciled,
+    strictProdParity: parity?.ok === true,
+    automaticMigrationsAllowed: false,
+    definitionScope: "tracked_function_and_trigger_definitions_only",
+    aclParity: "not_evaluated",
+    reason: reconciled ? "AUDITED_PR912_DEFINITION_PARITY_HELD" :
+      (historical.sharedDevIntegrity ? "PR912_CURRENT_BASELINE_OR_PROVENANCE_REQUIRED" : historical.reason),
+    ...(parity ? {missing: parity.missing, changed: parity.changed} : {}),
+  };
 }
 
 export function validateDevTarget(env = process.env) {
@@ -212,9 +240,10 @@ function recordSuccessfulResult(result, env) {
       "",
       "- Result: " + result.reason,
       "- Tracked scope: " + result.checkedFunctions + " functions and " + result.checkedTriggers + " triggers.",
-      "- Strict equality with pinned PROD: **" + result.strictProdParity + "**.",
+      "- Tracked definition equality with audited PROD: **" + result.strictProdParity + "**.",
       "- Registered DEV forward migration: **" + result.knownDevMigration + "**.",
       "- Generic DEV migrations allowed: **" + result.automaticMigrationsAllowed + "**.",
+      "- ACL parity: **not evaluated**; a definition match is not permission equivalence.",
       "- Application compatibility: **not evaluated**.",
       "- Application deployment and PROD release authorized: **false**.",
       "",
@@ -230,14 +259,14 @@ export async function verifySharedDevIntegrity({
   requireReviewedContract(reviewedDevMigration);
   const historical = JSON.parse(readFileSync(new URL("./prod-baseline-20261114.json", import.meta.url), "utf8"));
   const audit = JSON.parse(readFileSync(new URL("./audited-x904-payment-20261116.json", import.meta.url), "utf8"));
-  const baseline = withAuditedX904Payment(historical, audit);
+  const baseline = withAuditedProdMigrations(historical, audit);
   const client = createClient({connectionString: url,
     options: "-c default_transaction_read_only=on",
     ssl: {rejectUnauthorized: false}});
   try {
     await client.connect();
     const snapshot = await readSharedDevSnapshot(client);
-    const result = assessSharedDevIntegrity({baseline, ...snapshot});
+    const result = assessCurrentSharedDevIntegrity({baseline, ...snapshot});
     log("[shared-dev-integrity] " + JSON.stringify(result));
     recordSuccessfulResult(result, env);
     return result;

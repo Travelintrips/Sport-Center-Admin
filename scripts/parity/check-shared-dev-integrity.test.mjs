@@ -5,9 +5,10 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { withAuditedX904Payment } from "./check-dev-prod-parity.mjs";
+import { withAuditedProdMigrations } from "./check-dev-prod-parity.mjs";
 import {
   assessSharedDevIntegrity,
+  assessCurrentSharedDevIntegrity,
   readSharedDevSnapshot,
   reviewedDevMigration,
   validateDevTarget,
@@ -15,7 +16,7 @@ import {
 } from "./check-shared-dev-integrity.mjs";
 
 const readJson = name => JSON.parse(readFileSync(new URL(name, import.meta.url), "utf8"));
-const baseline = withAuditedX904Payment(
+const baseline = withAuditedProdMigrations(
   readJson("./prod-baseline-20261114.json"),
   readJson("./audited-x904-payment-20261116.json"),
 );
@@ -481,10 +482,9 @@ function githubFiles(t) {
   return {output, summary, env: {...devEnv(), GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary}};
 }
 
-for (const staged of [false, true]) {
-  test("successful " + (staged ? "staged" : "strict") + " verification writes explicit limited workflow authority", async t => {
+test("current PR912 definition parity writes explicit held migration and release authority", async t => {
     const files = githubFiles(t);
-    const {client, state} = mockClient(fixture(staged));
+    const {client, state} = mockClient(fixture());
     const configs = [], logs = [];
     const result = await verifySharedDevIntegrity({
       env: files.env,
@@ -502,9 +502,9 @@ for (const staged of [false, true]) {
     assert.equal(output, [
       "previous_step=kept",
       "shared_dev_integrity=true",
-      "strict_prod_parity=" + !staged,
-      "known_dev_migration=" + staged,
-      "automatic_migrations_allowed=" + !staged,
+      "strict_prod_parity=true",
+      "known_dev_migration=true",
+      "automatic_migrations_allowed=false",
       "application_deployment_authorized=false",
       "prod_release_authorized=false",
       "",
@@ -513,10 +513,15 @@ for (const staged of [false, true]) {
     assert.match(summary, /Application compatibility: \*\*not evaluated\*\*/);
     assert.match(summary, /Application deployment and PROD release authorized: \*\*false\*\*/);
     assert.ok(logs.every(message => !message.includes("test-only-password")));
-  });
-}
+    assert.equal(result.reason, "AUDITED_PR912_DEFINITION_PARITY_HELD");
+    assert.equal(result.aclParity, "not_evaluated");
+    assert.match(summary, /ACL parity: \*\*not evaluated\*\*/);
+});
 
 const verificationFailures = [
+  ["historical predecessor without forward evidence", () => ({
+    input: fixture(false), options: {}, expected: /PR912_CURRENT_BASELINE_OR_PROVENANCE_REQUIRED/,
+  })],
   ["catalog drift", () => {
     const input = fixture();
     input.triggers[0].hash = "bad";
@@ -547,5 +552,48 @@ for (const [name, makeCase] of verificationFailures) {
     assert.equal(readFileSync(files.output, "utf8"), "previous_step=kept\n");
     assert.equal(readFileSync(files.summary, "utf8"), "# Previous step\n");
     assert.equal(state.ended, 1);
+  });
+}
+
+test("PR 907 audited PROD function and held PR 905 DEV guard coexist without migration or release authority",()=>{
+ const input=fixture();
+ const row=input.functions.find(x=>x.proname==="x904_stage_new_nonmember_candidate");
+ assert.equal(row.hash,"b138ead51dbe55b9e4de6f905f3053f4");
+ const result=assessSharedDevIntegrity(input);
+ assert.equal(result.reason,"HELD_SHARED_DEV_CANDIDATE");
+ assert.equal(result.automaticMigrationsAllowed,false);
+ assertNoReleaseAuthority(result);
+ row.hash="d9c28f87ae810d893b33e509a542b46f";
+ assert.equal(assertBlocked(input).reason,"ADDITIONAL_DEV_BASELINE_DRIFT");
+});
+
+test("exact PR 912 definition parity retains the DEV history and holds every authority", () => {
+  const input = fixture();
+  const before = structuredClone(input);
+  const result = assessCurrentSharedDevIntegrity(input);
+  assert.deepEqual(input, before);
+  assert.equal(result.sharedDevIntegrity, true);
+  assert.equal(result.strictProdParity, true);
+  assert.equal(result.knownDevMigration, true);
+  assert.equal(result.automaticMigrationsAllowed, false);
+  assert.equal(result.reason, "AUDITED_PR912_DEFINITION_PARITY_HELD");
+  assert.equal(result.aclParity, "not_evaluated");
+  assertNoReleaseAuthority(result);
+});
+test("the historical predecessor cannot authorize current generic migrations", () => {
+  const result = assessCurrentSharedDevIntegrity(fixture(false));
+  assert.equal(result.sharedDevIntegrity, false);
+  assert.equal(result.strictProdParity, false);
+  assert.equal(result.automaticMigrationsAllowed, false);
+  assertNoReleaseAuthority(result);
+});
+for (const [name, mutate] of [...ledgerCases, ...catalogCases]) {
+  test("current PR912 assessment still blocks " + name, () => {
+    const input = fixture();
+    mutate(input);
+    const result = assessCurrentSharedDevIntegrity(input);
+    assert.equal(result.sharedDevIntegrity, false);
+    assert.equal(result.automaticMigrationsAllowed, false);
+    assertNoReleaseAuthority(result);
   });
 }
