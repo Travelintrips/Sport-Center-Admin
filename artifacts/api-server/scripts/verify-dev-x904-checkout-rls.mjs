@@ -1,27 +1,24 @@
 // Read-only CI gate: the real DEV pooler must expose the same checkout RLS
 // repairs proven necessary in PROD. Never connect to PROD or mutate rows.
 import pg from "pg";
-import { normalizeCstDevTransactionPooler } from "./cst-dev-connection.mjs";
-import { verifiedCstDevTlsOptions } from "./cst-dev-trust.mjs";
+import { createCstDevTransactionPoolerClientConfig } from "./cst-dev-connection.mjs";
 
 const raw = process.env.SUPABASE_DATABASE_URL_DEV || "";
 let connection;
 try {
-  connection = normalizeCstDevTransactionPooler(raw);
+  connection = createCstDevTransactionPoolerClientConfig(raw);
 } catch {
   console.error("DEV_X904_RLS_BLOCKED: refusing wrong-project or malformed DEV database URL");
   process.exit(1);
 }
 let client;
 try {
-  client = new pg.Client({
-    ...verifiedCstDevTlsOptions(connection.connectionString),
-    connectionTimeoutMillis: 8000,
-    statement_timeout: 5000,
-    query_timeout: 8000,
-  });
+  client = new pg.Client(connection);
   await client.connect();
-  console.log("DEV_X904_RLS_POOLER_CONNECTED: CST-DEV shared transaction mode");
+  if (client.connection.stream.encrypted !== true || client.connection.stream.authorized !== true) {
+    throw new Error("CST_DEV_TLS_PEER_UNVERIFIED");
+  }
+  console.log("DEV_X904_RLS_POOLER_CONNECTED: CST-DEV shared transaction mode, verified TLS");
   await client.query("BEGIN READ ONLY");
   const result = await client.query(`
     SELECT tablename,policyname,cmd,roles,qual,with_check

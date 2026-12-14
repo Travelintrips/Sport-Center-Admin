@@ -1,5 +1,5 @@
 import pg from "pg";
-import { createHash } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -179,6 +179,30 @@ export function validateDevTarget(env = process.env) {
   return parsed.toString();
 }
 
+// Match the public Supabase CA already pinned by the Sport Center CI RLS gate.
+const DEV_CA_FINGERPRINT =
+  "80:70:25:AD:50:D4:ED:21:9D:2C:9C:7D:29:9C:00:4F:82:4E:B0:0C:F7:F6:5A:FE:F6:07:D0:7B:72:E6:CA:FA";
+
+export function createSharedDevIntegrityClientConfig(env = process.env) {
+  const url = new URL(validateDevTarget(env));
+  // The validator admits only a known SSL mode. Remove it before handing the
+  // URL to pg: query parameters would replace the explicit TLS trust object.
+  url.search = "";
+  const ca = readFileSync(new URL(
+    "../../artifacts/api-server/scripts/supabase-root-ca-2021.crt", import.meta.url), "utf8");
+  const certificate = new X509Certificate(ca);
+  if (!certificate.ca || certificate.fingerprint256 !== DEV_CA_FINGERPRINT ||
+      (ca.match(/-----BEGIN CERTIFICATE-----/g) || []).length !== 1) {
+    throw new Error("INTEGRITY_VERIFICATION_DEV_CA_DENIED");
+  }
+  return {
+    connectionString: url.toString(),
+    options: "-c default_transaction_read_only=on",
+    ssl: {ca, rejectUnauthorized: true},
+    connectionTimeoutMillis: 8000,
+  };
+}
+
 const functionQuery = [
   "SELECT p.proname,pg_get_function_identity_arguments(p.oid) args,",
   "md5(pg_get_functiondef(p.oid)) hash,",
@@ -255,14 +279,12 @@ export async function verifySharedDevIntegrity({
   env = process.env, createClient = config => new pg.Client(config),
   log = value => console.log(value),
 } = {}) {
-  const url = validateDevTarget(env);
+  const clientConfig = createSharedDevIntegrityClientConfig(env);
   requireReviewedContract(reviewedDevMigration);
   const historical = JSON.parse(readFileSync(new URL("./prod-baseline-20261114.json", import.meta.url), "utf8"));
   const audit = JSON.parse(readFileSync(new URL("./audited-x904-payment-20261116.json", import.meta.url), "utf8"));
   const baseline = withAuditedProdMigrations(historical, audit);
-  const client = createClient({connectionString: url,
-    options: "-c default_transaction_read_only=on",
-    ssl: {rejectUnauthorized: false}});
+  const client = createClient(clientConfig);
   try {
     await client.connect();
     const snapshot = await readSharedDevSnapshot(client);

@@ -70,10 +70,10 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Bayu historical Gym reconciliation fail-closed contracts
+      - name: Bayu historical correction contract tests (source-only)
         run: node --test artifacts/api-server/scripts/bayu-*.test.mjs
 
-      - name: Bayu historical Gym atomic PostgreSQL 17 E2E (disposable)
+      - name: Bayu historical correction PostgreSQL 17 disposable E2E
         run: bash artifacts/api-server/scripts/run-bayu-atomic-pg17-e2e.sh
 
       - name: Guard pinned PROD-to-DEV SQL parity contract
@@ -133,13 +133,13 @@ jobs:
           NODE
           node --test artifacts/api-server/scripts/cst-dev-connection.test.mjs
 
-      - name: Verify pinned Supabase DEV TLS root and strict hostname
-        run: node --test artifacts/api-server/scripts/cst-dev-trust.test.mjs
-
       - name: Verify real DEV Gym X904 RLS checkout policy parity (read-only)
-        env:
-          NODE_USE_SYSTEM_CA: "1"
         run: pnpm --filter @workspace/api-server exec node scripts/verify-dev-x904-checkout-rls.mjs
+
+      - name: Verify shared DEV SQL integrity before merge (read-only)
+        env:
+          PARITY_TARGET: DEV
+        run: pnpm --filter @workspace/scripts run shared-dev:integrity:verify
 
       - name: Verify Gym X904 admin isolation and navigation
         run: node scripts/verify-gym-x904-admin-contract.mjs
@@ -178,6 +178,9 @@ jobs:
 
       - name: Verify Issue 886 Owner OTP issuance route is strictly DEV and purpose scoped
         run: node --test scripts/test-posted-correction-owner-otp-api-886.mjs
+
+      - name: Verify Sport Center PR 915 Owner release approval is DEV-only and SHA-bound
+        run: node --test scripts/test-sport-center-release-owner-approval.mjs
 
       - name: Verify Issue 886 Owner correction page requires explicit OTP and DEV execution
         run: node --test scripts/test-qris-correction-dev-page-886.mjs
@@ -628,3 +631,42 @@ jobs:
           node-version: 22
       - name: Verify marker replacement, recovery and PowerShell 5.1 CLI
         run: node --test scripts/test-x904-vmsc-lan-freshness.mjs
+
+  owner-release-approval-real-postgres:
+    name: Owner release approval - actual HTTP and isolated PostgreSQL
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: release_approval_ci_only
+          POSTGRES_DB: release_approval_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d release_approval_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NODE_ENV: test
+      NODE_OPTIONS: --experimental-vm-modules
+      APP_ENV: development
+      RELEASE_APPROVAL_TEST_DATABASE_URL: postgresql://postgres:release_approval_ci_only@127.0.0.1:5432/release_approval_ci
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Exercise real Owner OTP HTTP routes and PostgreSQL transactions
+        run: pnpm --filter @workspace/api-server exec jest --runInBand src/routes/__tests__/sportCenterReleaseOwnerApproval.realPg.test.ts

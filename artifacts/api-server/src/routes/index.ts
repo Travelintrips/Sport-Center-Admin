@@ -86,6 +86,7 @@ import qrisEmailDevRouter from "./qrisEmailDev";
 import qrisAdminDetectionRouter from "./qrisAdminDetection";
 import postedSettlementCorrectionOwnerOtpRouter from "./postedSettlementCorrectionOwnerOtp";
 import postedSettlementCorrectionProdOwnerOtpRouter from "./postedSettlementCorrectionProdOwnerOtp";
+import sportCenterReleaseOwnerApprovalRouter from "./sportCenterReleaseOwnerApproval";
 
 const router: IRouter = Router();
 
@@ -176,5 +177,6 @@ router.use(qrisEmailDevRouter);
 router.use(qrisAdminDetectionRouter);
 router.use(postedSettlementCorrectionOwnerOtpRouter);
 router.use(postedSettlementCorrectionProdOwnerOtpRouter);
+router.use(sportCenterReleaseOwnerApprovalRouter);
 
 export default router;
