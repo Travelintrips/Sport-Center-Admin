@@ -1,0 +1,10 @@
+import test from "node:test"; import assert from "node:assert/strict";
+import {evaluateBayuCorrection as gate} from "./bayu-reconciliation-guard.mjs";
+const fixture=()=>({membershipId:80,payments:[{id:46,status:"confirmed",qrRef:"609086145850",settlementStatus:"settled"},{id:51,status:"confirmed",qrRef:"609086145850",settlementStatus:"unsettled",period:["2026-10-09","2026-11-09"]},{id:75,status:"confirmed",qrRef:"610057641525",settlementStatus:"settled",period:["2026-11-10","2026-12-10"]}],journal:{id:1128,status:"posted",gross:300000,revenue:270270.27,tax:29729.73},reversalCount:0,november:{issuerRef:"611021030026",candidateId:16,matchStatus:"unmatched"}});
+test("verified historical source is eligible for independent review, not production write",()=>{const result=gate(fixture());assert.equal(result.decision,"READY_FOR_INDEPENDENT_REVIEW");assert.equal(result.novemberBooking,"HOLD_UNTIL_MERCHANT_REFERENCE_MATCH")});
+test("reject different QR receipt for 51",()=>{const x=fixture();x.payments[1].qrRef="DIFFERENT";assert.ok(gate(x).errors.includes("DUPLICATE_QRIS_NOT_PROVEN"))});
+test("reject already-reversed journal",()=>{const x=fixture();x.reversalCount=1;assert.ok(gate(x).errors.includes("REVERSAL_ALREADY_EXISTS"))});
+test("reject mismatched journal",()=>{const x=fixture();x.journal.revenue=270000;assert.ok(gate(x).errors.includes("JOURNAL_NOT_BALANCED"))});
+test("reject changed original period",()=>{const x=fixture();x.payments[2].period=["2026-10-09","2026-11-09"];assert.ok(gate(x).errors.includes("EXISTING_PERIODS_CHANGED"))});
+test("reject already matched candidate",()=>{const x=fixture();x.november.matchStatus="matched";assert.ok(gate(x).errors.includes("NOVEMBER_CANDIDATE_STATE_CHANGED"))});
+test("reject wrong membership",()=>{const x=fixture();x.membershipId=81;assert.ok(gate(x).errors.includes("WRONG_MEMBERSHIP"))});
