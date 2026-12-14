@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 // Canonical, non-PII financial evidence digest for independent reviewer/Owner gating.
 // Only stable, explicitly named fields enter the digest. Untrusted extra keys ignored.
 export function bayuEvidenceFingerprint(rows) {
-  const required=['membershipId','payment46','payment51','payment75','originalJournal','originalJournalCount','reversalCount','octoberClaimCount','octoberBankClaim','merchantSource','novemberCandidate','pendingCount'];
+  const required=['membershipId','payment46','payment51','payment75','originalJournal','originalJournalCount','reversalCount','octoberClaimCount','octoberBankClaim','merchantSource','novemberCandidate','pendingCount','publicPosting'];
   for (const key of required) if (!(key in rows)) throw new Error('BAYU_EVIDENCE_MISSING_'+key);
   const integer=(x,name)=>{if(!Number.isSafeInteger(Number(x)) || Number(x)<0) throw new Error('BAYU_BAD_'+name);return Number(x)};
   const payment=(x,id)=>({
@@ -16,7 +16,7 @@ export function bayuEvidenceFingerprint(rows) {
   });
   if(typeof rows.originalJournal?.isReversal !== 'boolean') throw Error('BAYU_INVALID_REVERSAL_FLAG');
   const canonical={
-    case:'SC-BAYU-80-20261214-v2',
+    case:'SC-BAYU-80-20261214-v3',
     membershipId:integer(rows.membershipId,'membershipId'),
     payments:[payment(rows.payment46,46),payment(rows.payment51,51),payment(rows.payment75,75)],
     journal:{id:integer(rows.originalJournal?.id,'journalId'),status:String(rows.originalJournal?.status??''),
@@ -36,6 +36,17 @@ export function bayuEvidenceFingerprint(rows) {
       issuerRrn:String(rows.novemberCandidate?.issuerRrn??''),
       acquirer:String(rows.novemberCandidate?.acquirer??'')},
     pendingCount:integer(rows.pendingCount,'pendingCount'),
+    publicPosting:{
+      publicPaymentCount:integer(rows.publicPosting?.publicPaymentCount,'publicPaymentCount'),
+      accountingPaymentCount:integer(rows.publicPosting?.accountingPaymentCount,'accountingPaymentCount'),
+      duplicateEntryCount:integer(rows.publicPosting?.duplicateEntryCount,'duplicateEntryCount'),
+      validEntryCount:integer(rows.publicPosting?.validEntryCount,'validEntryCount'),
+      duplicateLineCount:integer(rows.publicPosting?.duplicateLineCount,'duplicateLineCount'),
+      debit:String(rows.publicPosting?.debit??''),credit:String(rows.publicPosting?.credit??''),
+      revenue:String(rows.publicPosting?.revenue??''),tax:String(rows.publicPosting?.tax??''),
+      clearing:String(rows.publicPosting?.clearing??''),
+      accountingPaymentId:11628,duplicateEntryId:33462,validEntryId:33443,sharedJournalId:8194,
+    },
   };
   for(const [index,p] of canonical.payments.entries()) if(p.id!==[46,51,75][index])throw Error('BAYU_UNEXPECTED_PAYMENT_ID');
   if(!['PROD_CANONICAL','DEV_SANDBOX','UNAVAILABLE'].includes(canonical.merchantSource))

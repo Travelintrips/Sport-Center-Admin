@@ -1001,7 +1001,37 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
            AND provider_order_id='SC-MBP-75') AS october_bank_claim_id,
         (SELECT COUNT(*) FROM sport_center.sport_membership_payments
          WHERE membership_id=80 AND status IN ('pending_payment','waiting_confirmation'))
-          AS pending_payment_count
+          AS pending_payment_count,
+        (SELECT COUNT(*) FROM public.sport_payments
+         WHERE id=205515 AND payment_number='SCPAY-SC-540'
+           AND posting_status='posted' AND accounting_payment_id=11628 AND amount=300000)
+          AS public_payment_count,
+        (SELECT COUNT(*) FROM public.accounting_payments
+         WHERE id=11628 AND entry_id=33462 AND journal_id=8194
+           AND status::text='posted' AND void_entry_id IS NULL AND amount=300000)
+          AS public_accounting_payment_count,
+        (SELECT COUNT(*) FROM public.accounting_entries
+         WHERE id=33462 AND journal_id=8194 AND source_id=540
+           AND status::text='posted' AND total_debit=300000 AND total_credit=300000
+           AND COALESCE(is_voided,FALSE)=FALSE AND COALESCE(is_reversed,FALSE)=FALSE)
+          AS duplicate_public_entry_count,
+        (SELECT COUNT(*) FROM public.accounting_entries
+         WHERE id=33443 AND journal_id=8194 AND source_id=530
+           AND status::text='posted' AND total_debit=300000 AND total_credit=300000
+           AND COALESCE(is_voided,FALSE)=FALSE AND COALESCE(is_reversed,FALSE)=FALSE)
+          AS valid_public_entry_count,
+        (SELECT COUNT(*) FROM public.accounting_entry_lines WHERE entry_id=33462)
+          AS duplicate_public_line_count,
+        (SELECT COALESCE(SUM(debit),0) FROM public.accounting_entry_lines WHERE entry_id=33462)
+          AS duplicate_public_debits,
+        (SELECT COALESCE(SUM(credit),0) FROM public.accounting_entry_lines WHERE entry_id=33462)
+          AS duplicate_public_credits,
+        (SELECT COALESCE(SUM(credit),0) FROM public.accounting_entry_lines
+         WHERE entry_id=33462 AND account_id=49109) AS duplicate_public_tax,
+        (SELECT COALESCE(SUM(credit),0) FROM public.accounting_entry_lines
+         WHERE entry_id=33462 AND account_id=72354) AS duplicate_public_revenue,
+        (SELECT COALESCE(SUM(debit),0) FROM public.accounting_entry_lines
+         WHERE entry_id=33462 AND account_id=75590) AS duplicate_public_clearing
     `);
     if (checks.rows.length!==1) throw new Error("GYM_CORRECTION_SOURCE_INCOMPLETE");
     const check=checks.rows[0] as any;
@@ -1032,12 +1062,29 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       merchantCandidate?.match_status==="unmatched" &&
       merchantCandidate?.provider_reference==="630648744192";
     const pendingCount=Number(check.pending_payment_count);
+    // The public accounting journal 8194 is shared by valid #46 and duplicate
+    // #51. Reverse only entry 33462; never reverse shared journal 8194.
+    // Public ledger rounds at whole-rupiah precision (270270 + 29730),
+    // distinct from Sport Center's fractional PPN journal 1128.
+    const publicPostingExact =
+      Number(check.public_payment_count)===1 &&
+      Number(check.public_accounting_payment_count)===1 &&
+      Number(check.duplicate_public_entry_count)===1 &&
+      Number(check.valid_public_entry_count)===1 &&
+      Number(check.duplicate_public_line_count)===3 &&
+      Number(check.duplicate_public_debits)===300000 &&
+      Number(check.duplicate_public_credits)===300000 &&
+      Number(check.duplicate_public_tax)===29730 &&
+      Number(check.duplicate_public_revenue)===270270 &&
+      Number(check.duplicate_public_clearing)===300000;
     const blockers:string[]=[];
     if (!sourceReady) blockers.push("SOURCE_STATE_DRIFT");
     if (!journalExact) blockers.push("ORIGINAL_JOURNAL_DRIFT");
     if (reversalCount>1) blockers.push("DUPLICATE_REVERSAL_DETECTED");
     if (reversalCount===0) blockers.push("REVERSAL_NOT_POSTED");
     if (!octoberClaimExact) blockers.push("OCTOBER_BANK_CLAIM_UNRESOLVED");
+    if (!publicPostingExact) blockers.push("PUBLIC_ACCOUNTING_POSTING_DRIFT");
+    else blockers.push("PUBLIC_ENTRY_33462_REVERSAL_REQUIRED_PRESERVE_33443");
     if (merchantSource!=="PROD_CANONICAL") blockers.push("NOVEMBER_MERCHANT_SOURCE_NOT_CANONICAL");
     if (!validNov) blockers.push("NOVEMBER_CANDIDATE_CHANGED");
     if (pendingCount!==0) blockers.push("PENDING_MEMBER_PAYMENT_EXISTS");
@@ -1091,10 +1138,22 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
         amount:String(merchantCandidate?.amount??""),
         issuerRrn:String(merchantCandidate?.issuer_rrn??""),acquirer:String(merchantCandidate?.acquirer??"")},
       pendingCount,
+      publicPosting:{
+        publicPaymentCount:Number(check.public_payment_count),
+        accountingPaymentCount:Number(check.public_accounting_payment_count),
+        duplicateEntryCount:Number(check.duplicate_public_entry_count),
+        validEntryCount:Number(check.valid_public_entry_count),
+        duplicateLineCount:Number(check.duplicate_public_line_count),
+        debit:String(check.duplicate_public_debits??''),
+        credit:String(check.duplicate_public_credits??''),
+        revenue:String(check.duplicate_public_revenue??''),
+        tax:String(check.duplicate_public_tax??''),
+        clearing:String(check.duplicate_public_clearing??''),
+      },
     });
       return {
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
-      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v2",
+      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v3",
       correctionPreview, correctionPreviewIsExecutable:false,
       sourceState:sourceReady?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
       originalJournal:journalExact?"VERIFIED":"DRIFT_REVIEW_REQUIRED",
@@ -1102,6 +1161,15 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       octoberBankClaim:octoberClaimExact?"ONE_INTERNAL_CLAIM":"REVIEW_REQUIRED",
       novemberMerchantCandidate:validNov?"UNMATCHED_REQUIRES_ACQUIRER_PROVENANCE":"CHANGED_OR_UNAVAILABLE",
       merchantSource, pendingPaymentCount:pendingCount,
+      publicAccounting:{
+        exact:publicPostingExact,
+        duplicatePaymentNumber:"SCPAY-SC-540",
+        duplicateAccountingPaymentId:11628,duplicateEntryId:33462,
+        validAccountingEntryId:33443,sharedJournalId:8194,
+        reversalMustTargetEntryId:33462,
+        doNotReverseWholeJournal:true,
+        grossRupiah:300000, revenueRupiah:270270, taxRupiah:29730,
+      },
       historicalBookingEnabled:false, bankReceiptCreationAllowed:false,
       };
     });

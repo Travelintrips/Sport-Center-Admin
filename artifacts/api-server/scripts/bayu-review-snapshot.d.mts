@@ -7,5 +7,10 @@ export type BayuReviewSnapshot = {
   reversalCount:number;octoberClaimCount:number;octoberBankClaim:{id:number;amount:string;matchedOrderId:number};merchantSource:string;
   novemberCandidate:{id:number;status:string;providerRef:string;amount:string;issuerRrn:string;acquirer:string};
   pendingCount:number;
+  publicPosting:{
+    publicPaymentCount:number;accountingPaymentCount:number;duplicateEntryCount:number;
+    validEntryCount:number;duplicateLineCount:number;
+    debit:string;credit:string;revenue:string;tax:string;clearing:string;
+  };
 };
 export declare function bayuEvidenceFingerprint(rows:BayuReviewSnapshot):string;

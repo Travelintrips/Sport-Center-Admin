@@ -58,6 +58,14 @@ beforeAll(async()=>{
  if(!empty.rows[0]?.empty)throw Error("BAYU_REALPG_FIXTURE_NOT_EMPTY");
  await pool.query(`
  CREATE SCHEMA sport_center;
+ CREATE TABLE public.sport_payments(id integer PRIMARY KEY,payment_number text,posting_status text,
+   accounting_payment_id integer,amount numeric);
+ CREATE TABLE public.accounting_payments(id integer PRIMARY KEY,entry_id integer,journal_id integer,
+   status text,void_entry_id integer,amount numeric);
+ CREATE TABLE public.accounting_entries(id integer PRIMARY KEY,journal_id integer,source_id integer,
+   status text,total_debit numeric,total_credit numeric,is_voided boolean,is_reversed boolean);
+ CREATE TABLE public.accounting_entry_lines(id integer PRIMARY KEY,entry_id integer,account_id integer,
+   debit numeric,credit numeric);
  CREATE TABLE sport_center.sport_membership_payments (
   id integer PRIMARY KEY, membership_id integer NOT NULL, period_start text NOT NULL,
   period_end text NOT NULL, status text NOT NULL, payment_proof_url text);
@@ -83,6 +91,17 @@ beforeAll(async()=>{
  INSERT INTO sport_center.bank_mutations VALUES(688,1347,300000,'SC-MBP-75');
  INSERT INTO sport_center.qris_email_transactions_dev VALUES
  (16,300000,'unmatched','630648744192',NULL,'MANDIRI');
+ INSERT INTO public.sport_payments VALUES
+ (205515,'SCPAY-SC-540','posted',11628,300000);
+ INSERT INTO public.accounting_payments VALUES
+ (11628,33462,8194,'posted',NULL,300000);
+ INSERT INTO public.accounting_entries VALUES
+ (33443,8194,530,'posted',300000,300000,false,false),
+ (33462,8194,540,'posted',300000,300000,false,false);
+ INSERT INTO public.accounting_entry_lines VALUES
+ (1,33462,49109,0,29730),
+ (2,33462,72354,0,270270),
+ (3,33462,75590,300000,0);
  `);
  const {default:route}=await import("../memberships.js");
  app=express();
@@ -90,7 +109,10 @@ beforeAll(async()=>{
  app.use(route);
 },20000);
 afterAll(async()=>{
- try{await pool.query("DROP SCHEMA IF EXISTS sport_center CASCADE")}finally{await pool.end()}
+ try{
+  await pool.query("DROP SCHEMA IF EXISTS sport_center CASCADE");
+  await pool.query("DROP TABLE IF EXISTS public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments");
+ }finally{await pool.end()}
 },10000);
 beforeEach(()=>{queried=0;writeAttempted=false;lastTransactionWasReadOnly=false;txMock.mockClear()});
 test("actual HTTP Owner preflight uses read-only repeatable-read PostgreSQL and never writes",async()=>{
@@ -101,6 +123,10 @@ test("actual HTTP Owner preflight uses read-only repeatable-read PostgreSQL and 
  expect(result.body.correctionPreview.executable).toBe(false);
  expect(result.body.merchantSource).toBe("DEV_SANDBOX");
  expect(result.body.blockers).toContain("NOVEMBER_MERCHANT_SOURCE_NOT_CANONICAL");
+ expect(result.body.blockers).toContain("PUBLIC_ENTRY_33462_REVERSAL_REQUIRED_PRESERVE_33443");
+ expect(result.body.publicAccounting.exact).toBe(true);
+ expect(result.body.publicAccounting.duplicateEntryId).toBe(33462);
+ expect(result.body.publicAccounting.validAccountingEntryId).toBe(33443);
  expect(lastTransactionWasReadOnly).toBe(true);
  expect(queried).toBe(5);expect(writeAttempted).toBe(false);
  const after=await pool.query("SELECT period_start,period_end,status FROM sport_center.sport_membership_payments WHERE id=75");
@@ -132,3 +158,29 @@ test("issuer/acquirer fixture absent prevents November confirmation",async()=>{
  expect(r.body.blockers).toContain("NOVEMBER_ISSUER_ACQUIRER_PROVENANCE_REQUIRED");
  expect(writeAttempted).toBe(false);
 });
+
+test("actual PG detects changed posted BizPortal VAT entry and invalidates evidence digest",async()=>{
+ const original=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+ await pool.query("UPDATE public.accounting_entry_lines SET credit=29729 WHERE entry_id=33462 AND account_id=49109");
+ try{
+  const changed=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+  expect(changed.status).toBe(200);
+  expect(changed.body.blockers).toContain("PUBLIC_ACCOUNTING_POSTING_DRIFT");
+  expect(changed.body.publicAccounting.exact).toBe(false);
+  expect(changed.body.reviewFingerprint).not.toBe(original.body.reviewFingerprint);
+  expect(changed.body.historicalBookingEnabled).toBe(false);
+ }finally{
+  await pool.query("UPDATE public.accounting_entry_lines SET credit=29730 WHERE entry_id=33462 AND account_id=49109");
+ }
+},15000);
+test("actual PG protects valid #46 entry in shared journal 8194",async()=>{
+ await pool.query("UPDATE public.accounting_entries SET is_reversed=true WHERE id=33443");
+ try{
+  const result=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+  expect(result.status).toBe(200);
+  expect(result.body.blockers).toContain("PUBLIC_ACCOUNTING_POSTING_DRIFT");
+  expect(result.body.publicAccounting.exact).toBe(false);
+ }finally{
+  await pool.query("UPDATE public.accounting_entries SET is_reversed=false WHERE id=33443");
+ }
+},15000);

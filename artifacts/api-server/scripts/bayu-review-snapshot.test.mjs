@@ -8,7 +8,11 @@ const fixture=()=>({membershipId:80,
  originalJournalCount:1,reversalCount:0,octoberClaimCount:1,
  octoberBankClaim:{id:688,amount:'300000',matchedOrderId:1347},merchantSource:'PROD_CANONICAL',
  novemberCandidate:{id:16,status:'unmatched',providerRef:'630648744192',amount:'300000',issuerRrn:'',acquirer:'MANDIRI'},
- pendingCount:0});
+ pendingCount:0,
+ publicPosting:{
+  publicPaymentCount:1,accountingPaymentCount:1,duplicateEntryCount:1,validEntryCount:1,
+  duplicateLineCount:3,debit:'300000',credit:'300000',revenue:'270270',tax:'29730',clearing:'300000',
+ }});
 test('stable fingerprint independent of extraneous values',()=>{const a=fixture(),b=fixture();b.dangerousIgnoredKey='ignored';assert.match(fingerprint(a),/^[a-f0-9]{64}$/);assert.equal(fingerprint(a),fingerprint(b))});
 test('reversal immediately invalidates the reviewed snapshot',()=>{const a=fixture(),b=fixture();b.reversalCount=1;assert.notEqual(fingerprint(a),fingerprint(b))});
 test('changing October period invalidates approval',()=>{const a=fixture(),b=fixture();b.payment75.start='2026-10-09';assert.notEqual(fingerprint(a),fingerprint(b))});
@@ -29,3 +33,7 @@ test('canonical payment ID change invalidates review hash',()=>{const a=fixture(
 test('proof object change invalidates review hash',()=>{const a=fixture(),b=fixture();b.payment51.proofRef='different-proof';assert.notEqual(fingerprint(a),fingerprint(b))});
 
 test('missing reversal classification fails closed',()=>{const x=fixture();delete x.originalJournal.isReversal;assert.throws(()=>fingerprint(x),/INVALID_REVERSAL_FLAG/)});
+
+test('posted BizPortal entry-level tax drift invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.tax='29729.73';assert.notEqual(fingerprint(a),fingerprint(b))});
+test('posted valid #46 shared journal change invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.validEntryCount=0;assert.notEqual(fingerprint(a),fingerprint(b))});
+test('posted duplicate entry count change invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.duplicateEntryCount=0;assert.notEqual(fingerprint(a),fingerprint(b))});

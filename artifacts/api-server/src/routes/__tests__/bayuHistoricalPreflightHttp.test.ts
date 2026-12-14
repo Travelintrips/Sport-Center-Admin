@@ -16,6 +16,7 @@ const payments:MockRow[]=[
   canonical_payment_id:731,canonical_booking_id:1347,source_booking_id:1347,settlement_status:"settled"},
 ];
 const checks={
+ public_payment_count:1,public_accounting_payment_count:1,duplicate_public_entry_count:1,valid_public_entry_count:1,duplicate_public_line_count:3,duplicate_public_debits:"300000",duplicate_public_credits:"300000",duplicate_public_tax:"29730",duplicate_public_revenue:"270270",duplicate_public_clearing:"300000",
  original_journal_count:1,journal_status:"posted",journal_booking_id:791,journal_payment_id:540,
  journal_is_reversal:false,journal_gross:"300000",journal_revenue:"270270.27",journal_tax:"29729.73",
  reversal_count:0,october_bank_claim_count:1,october_bank_claim_id:688,pending_payment_count:0
@@ -76,11 +77,13 @@ test("Owner receives a read-only NO_GO with exact source and fingerprint",async(
  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  expect(r.status).toBe(200);expect(r.body.readOnly).toBe(true);
  expect(r.body.decision).toBe("NO_GO");expect(r.body.reviewFingerprint).toMatch(/^[a-f0-9]{64}$/);
- expect(r.body.reviewFingerprintVersion).toBe("v2");
+ expect(r.body.reviewFingerprintVersion).toBe("v3");
  expect(r.body.correctionPreview.executable).toBe(false);
  expect(r.body.correctionPreview.prodWritesAllowed).toBe(false);
  expect(r.body.bankReceiptCreationAllowed).toBe(false);
  expect(r.body.blockers).toContain("REVERSAL_NOT_POSTED");
+ expect(r.body.blockers).toContain("PUBLIC_ENTRY_33462_REVERSAL_REQUIRED_PRESERVE_33443");
+ expect(r.body.publicAccounting.doNotReverseWholeJournal).toBe(true);
  expect(r.body.blockers).toContain("OWNER_RELEASE_APPROVAL_REQUIRED");
  expect(capturedSql).toBe(5);expect(writes).toBe(0);
 });
