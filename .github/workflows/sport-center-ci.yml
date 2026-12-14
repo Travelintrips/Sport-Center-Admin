@@ -73,6 +73,9 @@ jobs:
       - name: Bayu historical Gym reconciliation fail-closed contracts
         run: node --test artifacts/api-server/scripts/bayu-*.test.mjs
 
+      - name: Bayu historical Gym atomic PostgreSQL 17 E2E (disposable)
+        run: bash artifacts/api-server/scripts/run-bayu-atomic-pg17-e2e.sh
+
       - name: Guard pinned PROD-to-DEV SQL parity contract
         run: pnpm --filter @workspace/scripts run parity:dev:test
 
