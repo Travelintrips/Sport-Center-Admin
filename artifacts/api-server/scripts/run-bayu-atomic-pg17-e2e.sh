@@ -5,13 +5,30 @@ container="sc-bayu-atomic-ci-$$"
 cleanup() { docker rm -f "$container" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 docker run --rm -d --name "$container" -e POSTGRES_PASSWORD=disposable_ci_only postgres:17-alpine >/dev/null
-for i in $(seq 1 25); do
- if docker exec "$container" pg_isready -U postgres >/dev/null 2>&1; then break; fi
+# pg_isready can report the temporary bootstrap server before the final
+# postgres entrypoint restart. Wait for final init completion and SQL readback.
+ready=false
+for i in $(seq 1 40); do
+ if docker logs "$container" 2>&1 | grep -q "PostgreSQL init process complete; ready for start up." &&
+    docker exec "$container" psql -U postgres -d postgres -Atqc "SELECT 1" 2>/dev/null | grep -qx 1; then
+   ready=true
+   break
+ fi
  sleep 1
 done
+if [ "$ready" != true ]; then
+ echo "BAYU_PG17_NOT_READY" >&2
+ docker logs "$container" 2>&1 | tail -25 >&2
+ exit 1
+fi
 log=$(mktemp)
 trap 'rm -f "$log"; cleanup' EXIT
-docker exec -i "$container" psql -v ON_ERROR_STOP=1 -U postgres -d postgres < "$(dirname "$0")/bayu-atomic-pg17-e2e.sql" > "$log" 2>&1
+if ! docker exec -i "$container" psql -v ON_ERROR_STOP=1 -U postgres -d postgres < "$(dirname "$0")/bayu-atomic-pg17-e2e.sql" > "$log" 2>&1; then
+ echo "BAYU_PG17_SQL_FAILED" >&2
+ tail -35 "$log" >&2
+ docker logs "$container" 2>&1 | tail -12 >&2
+ exit 1
+fi
 for marker in PASS_BANK_FAILURE_CAUSES_SUBTRANSACTION_ROLLBACK PASS_NO_PARTIAL_CORRECTION PASS_ATOMIC_CORRECTION_FINANCIAL_ZERO_SUM PASS_REPLAY_REJECTED PASS_BANK_RECEIPT_UNIQUE; do
  grep -q "$marker" "$log" || { tail -30 "$log"; echo "MISSING:$marker"; exit 1; }
 done
