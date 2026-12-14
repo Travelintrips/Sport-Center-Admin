@@ -9,6 +9,26 @@ import { recoverUnallocatedPaidGymVis } from "./x904GymVisitorCardReservations";
  */
 let running = false;
 let rerunRequested = false;
+const pendingFastWakeTasks = new Set<Promise<unknown>>();
+
+// Preserve the original promise and error semantics. Track the complete
+// detached operation (including an eligibility read that may schedule a wake),
+// not individual SQL calls: a gap between queries is not a quiescent worker.
+export function trackX904FastWakeTask<T>(task: Promise<T>): Promise<T> {
+  pendingFastWakeTasks.add(task);
+  const settled = () => { pendingFastWakeTasks.delete(task); };
+  void task.then(settled, settled);
+  return task;
+}
+
+// A lifecycle observer for callers that require quiescence (e.g. fixture
+// reset or controlled shutdown). Never starts, retries or cancels work.
+// Recheck after settling because an admission task may have queued a wake.
+export async function waitForX904FastWakeIdle(): Promise<void> {
+  while (pendingFastWakeTasks.size > 0) {
+    await Promise.allSettled([...pendingFastWakeTasks]);
+  }
+}
 
 export function wakeX904PaidGymAfterConfirmation(
   eligibleCommittedPayment: boolean,
@@ -31,7 +51,7 @@ export function wakeX904PaidGymAfterConfirmation(
     return true;
   }
   running = true;
-  void Promise.resolve().then(async () => {
+  void trackX904FastWakeTask(Promise.resolve().then(async () => {
     try {
       // A failed first cycle must not drop a second confirmed payment that
       // arrived while it was running. Each cycle stays inside the existing
@@ -55,6 +75,6 @@ export function wakeX904PaidGymAfterConfirmation(
       running = false;
       rerunRequested = false;
     }
-  });
+  }));
   return true;
 }
