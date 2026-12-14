@@ -3,7 +3,7 @@ import nodemailer from "nodemailer";
 export function getPasswordResetEmailConfig() {
   const from = process.env.SMTP_FROM?.trim();
   const user = process.env.SMTP_USER?.trim() || from;
-  const pass = process.env.SMTP_PASS ?? process.env.SMTP_PASSWORD;
+  const pass = (process.env.SMTP_PASS ?? process.env.SMTP_PASSWORD)?.trim();
   if (!from || !/^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/.test(from) || !user || !pass) {
     throw new Error("Password reset SMTP configuration is incomplete");
   }
