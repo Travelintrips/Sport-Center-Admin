@@ -29,6 +29,7 @@ import { downloadFromStorageUrl } from "../lib/supabaseStorage";
 import { uploadFile, BUCKETS } from "../lib/storage";
 import { isWithinGymGracePeriod, resolveGymRenewalStart } from "../services/gymMembershipEntitlement";
 import { x904PaymentConfirmedEventKey } from "../services/x904AutomationDecision";
+import { bayuEvidenceFingerprint } from "../../scripts/bayu-review-snapshot.mjs";
 import { chooseThreeDigitX904Pin } from "../lib/x904NewMemberPin";
 
 const router = Router();
@@ -970,6 +971,10 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
            AND status='posted' AND is_reversal=FALSE AND debit_amount=300000
            AND credit_revenue_amount=270270.27 AND credit_ppn_amount=29729.73)
           AS original_journal_count,
+        (SELECT status FROM sport_center.accounting_journals WHERE id=1128) AS journal_status,
+        (SELECT debit_amount FROM sport_center.accounting_journals WHERE id=1128) AS journal_gross,
+        (SELECT credit_revenue_amount FROM sport_center.accounting_journals WHERE id=1128) AS journal_revenue,
+        (SELECT credit_ppn_amount FROM sport_center.accounting_journals WHERE id=1128) AS journal_tax,
         (SELECT COUNT(*) FROM sport_center.accounting_journals
          WHERE reversal_of_id=1128) AS reversal_count,
         (SELECT COUNT(*) FROM sport_center.bank_mutations
@@ -1023,9 +1028,29 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     blockers.push("NOVEMBER_ISSUER_ACQUIRER_PROVENANCE_REQUIRED");
     blockers.push("OWNER_RELEASE_APPROVAL_REQUIRED");
     blockers.push("ATOMIC_CORRECTION_EXECUTOR_NOT_DEPLOYED");
+    // The digest binds the reviewer to a concrete immutable *reading* of
+    // payment periods, journal, bank claim and candidate state. It does NOT
+    // authorize financial posting and is not an Owner OTP receipt.
+    const reviewFingerprint=bayuEvidenceFingerprint({
+      membershipId,
+      payment46:{id:46,status:String(p46?.status??"missing"),start:String(p46?.period_start??""),
+        end:String(p46?.period_end??""),settlement:String(p46?.settlement_status??"missing")},
+      payment51:{id:51,status:String(p51?.status??"missing"),start:String(p51?.period_start??""),
+        end:String(p51?.period_end??""),settlement:String(p51?.settlement_status??"missing")},
+      payment75:{id:75,status:String(p75?.status??"missing"),start:String(p75?.period_start??""),
+        end:String(p75?.period_end??""),settlement:String(p75?.settlement_status??"missing")},
+      originalJournal:{id:1128,status:String(check.journal_status??"missing"),
+        gross:String(check.journal_gross??""),revenue:String(check.journal_revenue??""),
+        tax:String(check.journal_tax??"")},
+      reversalCount,octoberClaimCount:Number(check.october_bank_claim_count),
+      novemberCandidate:{id:16,status:String(merchantCandidate?.match_status??"missing"),
+        providerRef:String(merchantCandidate?.provider_reference??""),
+        amount:String(merchantCandidate?.amount??"")},
+      pendingCount,
+    });
     res.json({
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
-      decision:"NO_GO", blockers,
+      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",
       sourceState:sourceReady?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
       originalJournal:journalExact?"VERIFIED":"DRIFT_REVIEW_REQUIRED",
       journalReversal:reversalCount===0?"MISSING":reversalCount===1?"PRESENT_VERIFY_ACCOUNTS":"DUPLICATE",
