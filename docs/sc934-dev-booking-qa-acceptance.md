@@ -18,6 +18,27 @@ A separately approved DEV provisioning change should give the existing dedicated
 
 Required acceptance: a synthetic blocked row is visible to the intended scoped login, an unrelated principal cannot read it, and writes are denied. Verify the true database decision rather than accepting an empty RLS-filtered result as success. Availability must return 200 with the blocked interval unavailable, adjacent slots available, and no new booking/payment rows. Test on an isolated database before controlled DEV readback. Maintain 500 on denied reads; do not disguise a security failure as availability.
 
+## Exact proposal for independent review
+
+The separate file `scripts/sql/sc934-dev-blocked-schedules-read-scope.sql` is a
+non-automatic DEV provisioning proposal. It does not run as a startup migration.
+It checks the observed role/table/column/ACL baseline, grants only the seven
+required SELECT columns to the existing dedicated writer, and retains RLS with a
+SELECT-only policy restricted to the direct runtime login. The role names and
+catalog assertions are not substitutes for verification of the actual CST-DEV
+project by the established managed administrator connection.
+
+Before applying, an independent DBA must confirm the schedule reason field is
+appropriate for the existing public availability response, the direct login
+identity matches the application connection, the expected baseline still holds,
+and no other authority has been introduced. Owner authorization must identify
+the reviewed change and target. The transaction must fail closed on baseline or
+postcondition mismatch. A rollback must remove only the newly introduced policy
+and the exact new column grants after verifying that they still match this
+change; do not revoke unrelated rights or drop existing policies. Verify with
+the actual dedicated runtime and a negative principal. No authorization to
+execute this proposal is implied by merging it.
+
 ## Mandiri: keep the default staging boundary
 
 The existing DEV allowlist tests now explicitly record denial of public facility, identity-routing, proof-scan, and booking endpoints. Do not use another service or direct database write to bypass this. A separately reviewed isolated QA path must demonstrate synthetic data, no actual bank/QRIS settlement, no external WA, no real device commands and no cross-environment credentials. Existing real HTTP/isolated database tests cover public PIN and VIS logic. They do not prove those routes are enabled at the shared DEV origin.
