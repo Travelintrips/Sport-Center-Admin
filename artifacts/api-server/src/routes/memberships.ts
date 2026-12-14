@@ -946,8 +946,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
              sp.settlement_status,
              EXISTS (SELECT 1 FROM sport_center.accounting_journals j
                       WHERE j.reversal_of_id=1128) AS duplicate_journal_reversed,
-             (SELECT q.match_status FROM sport_center.qris_email_transactions q
-              WHERE q.id=16) AS november_candidate_status
+             NULL::text AS november_candidate_status
       FROM sport_center.sport_membership_payments p
       LEFT JOIN sport_center.sport_payments sp
              ON sp.source_membership_payment_id=p.id
@@ -976,19 +975,38 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
         (SELECT COUNT(*) FROM sport_center.bank_mutations
          WHERE matched_order_id=1347 AND credit_amount=300000
            AND provider_order_id='SC-MBP-75') AS october_bank_claim_count,
-        (SELECT COUNT(*) FROM sport_center.qris_email_transactions
-         WHERE id=16 AND amount=300000 AND match_status='unmatched'
-           AND provider_reference='630648744192') AS november_candidate_count,
         (SELECT COUNT(*) FROM sport_center.sport_membership_payments
          WHERE membership_id=80 AND status IN ('pending_payment','waiting_confirmation'))
           AS pending_payment_count
     `);
     if (checks.rows.length!==1) throw new Error("GYM_CORRECTION_SOURCE_INCOMPLETE");
     const check=checks.rows[0] as any;
+    // DEV uses a separate sanitized fixture table. Never treat DEV rows as
+    // independent bank provenance or permit historical booking release.
+    const tableLookup=await db.execute(sql`
+      SELECT to_regclass('sport_center.qris_email_transactions')::text AS canonical,
+             to_regclass('sport_center.qris_email_transactions_dev')::text AS sandbox
+    `);
+    const canonicalAvailable=Boolean(tableLookup.rows[0]?.canonical);
+    const sandboxAvailable=Boolean(tableLookup.rows[0]?.sandbox);
+    const merchantSource=canonicalAvailable?"PROD_CANONICAL":
+      sandboxAvailable?"DEV_SANDBOX":"UNAVAILABLE";
+    const qris=canonicalAvailable
+      ? await db.execute(sql`SELECT id,amount,match_status,provider_reference
+          FROM sport_center.qris_email_transactions WHERE id=16`)
+      : sandboxAvailable
+        ? await db.execute(sql`SELECT id,amount,match_status,provider_reference
+            FROM sport_center.qris_email_transactions_dev WHERE id=16`)
+        : {rows:[] as any[]};
+    const merchantCandidate=qris.rows[0] as any | undefined;
     const journalExact=Number(check.original_journal_count)===1;
     const reversalCount=Number(check.reversal_count);
     const octoberClaimExact=Number(check.october_bank_claim_count)===1;
-    const novemberCandidateExact=Number(check.november_candidate_count)===1;
+    const novemberCandidateExact=merchantSource==="PROD_CANONICAL" &&
+      Number(merchantCandidate?.id)===16 &&
+      Number(merchantCandidate?.amount)===300000 &&
+      merchantCandidate?.match_status==="unmatched" &&
+      merchantCandidate?.provider_reference==="630648744192";
     const pendingCount=Number(check.pending_payment_count);
     const blockers:string[]=[];
     if (!sourceReady) blockers.push("SOURCE_STATE_DRIFT");
@@ -996,6 +1014,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     if (reversalCount>1) blockers.push("DUPLICATE_REVERSAL_DETECTED");
     if (reversalCount===0) blockers.push("REVERSAL_NOT_POSTED");
     if (!octoberClaimExact) blockers.push("OCTOBER_BANK_CLAIM_UNRESOLVED");
+    if (merchantSource!=="PROD_CANONICAL") blockers.push("NOVEMBER_MERCHANT_SOURCE_NOT_CANONICAL");
     if (!novemberCandidateExact) blockers.push("NOVEMBER_CANDIDATE_CHANGED");
     if (pendingCount!==0) blockers.push("PENDING_MEMBER_PAYMENT_EXISTS");
     // Even if a candidate becomes 'matched', an independently evidenced
@@ -1012,7 +1031,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       journalReversal:reversalCount===0?"MISSING":reversalCount===1?"PRESENT_VERIFY_ACCOUNTS":"DUPLICATE",
       octoberBankClaim:octoberClaimExact?"ONE_INTERNAL_CLAIM":"REVIEW_REQUIRED",
       novemberMerchantCandidate:novemberCandidateExact?"UNMATCHED_REQUIRES_ACQUIRER_PROVENANCE":"CHANGED_OR_UNAVAILABLE",
-      pendingPaymentCount:pendingCount,
+      merchantSource, pendingPaymentCount:pendingCount,
       historicalBookingEnabled:false, bankReceiptCreationAllowed:false,
     });
   } catch(err) {
