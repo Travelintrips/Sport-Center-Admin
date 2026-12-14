@@ -19,6 +19,7 @@ import { registerGymIdentityEntryRegressionTests } from "./gymIdentityEntry.regr
 import { registerBookingPrivacyTests } from "./bookingPrivacy.regressions";
 import { registerPaymentSubmissionRegressionTests } from "./paymentSubmission.regressions";
 import { processX904NonmemberDailyAccess } from "../../services/x904NonmemberDailyAccessWorker";
+import { waitForX904FastWakeIdle } from "../../services/x904PaidGymFastWake";
 import {
   pool as appPool,
   db,
@@ -390,17 +391,22 @@ suite(
     }, 30000);
     afterAll(async () => {
       jest.useRealTimers();
-      try { await appPool.end(); } finally {
-        try {
-          if (isolatedClock) {
-            const proof = await isolatedClock.restore();
-            console.info("ISOLATED_CLOCK_RESTORED", JSON.stringify(proof));
-            if (process.env.GYM_PIN_PIPELINE_CLOCK_REPORT) writeFileSync(process.env.GYM_PIN_PIPELINE_CLOCK_REPORT,JSON.stringify(proof,null,2));
-          }
-        } finally { await pool.end(); }
+      try { await waitForX904FastWakeIdle(); } finally {
+        try { await appPool.end(); } finally {
+          try {
+            if (isolatedClock) {
+              const proof = await isolatedClock.restore();
+              console.info("ISOLATED_CLOCK_RESTORED", JSON.stringify(proof));
+              if (process.env.GYM_PIN_PIPELINE_CLOCK_REPORT) writeFileSync(process.env.GYM_PIN_PIPELINE_CLOCK_REPORT,JSON.stringify(proof,null,2));
+            }
+          } finally { await pool.end(); }
+        }
       }
-    });
+    }, 30000);
     beforeEach(async () => {
+      // Real post-commit worker tasks outlive the HTTP response. Do not
+      // change the fixture clock or acquire TRUNCATE locks until they finish.
+      await waitForX904FastWakeIdle();
       await setTestTime(clock);
       storageFailure = false;
       scanAmount = 30000;
@@ -420,7 +426,10 @@ suite(
         await pool.query(`TRUNCATE ${ident(cfg.schema!)}.${ident(cfg.name)} CASCADE`);
       }
       await pool.query("UPDATE sport_center.gym_x904_lan_state SET last_complete_at=now(),stored_log_count=0,device_log_count=0,user_count=0");
-    });
+    }, 30000);
+    afterEach(async () => {
+      await waitForX904FastWakeIdle();
+    }, 30000);
     async function submit(attach = true, bookingDate = today, customerName = "TEST AUTO SUSPEND", machinePin = "", snapshotReady = true, customerPhone = "628111222333") {
       // The frontend only accepts booking when the inventory is freshly read.
       // Clear fixture afterward to exercise separate payment-time and worker
@@ -1354,6 +1363,7 @@ suite(
       let previousTokens: { staff: string; finance: string };
       let matrixAdminToken = "";
       beforeAll(async () => {
+        await waitForX904FastWakeIdle();
         // Previous focused tests intentionally use permissive/inconsistent VIS
         // fixtures. These new full-route cases use the actual existing schema,
         // constraints and application-role RLS instead of weakening those cases.
@@ -1406,7 +1416,8 @@ suite(
             ('TDBD234200545','78',338,'VIS 001',0)`);
         await matrixSnapshot(new Date(matrixStart.getTime() - 1000));
       });
-      afterEach(() => {
+      afterEach(async () => {
+        await waitForX904FastWakeIdle();
         if (previousTokens) { token = previousTokens.staff; adminToken = previousTokens.finance; }
         for (const [key, value] of [
           ["GYM_X904_NONMEMBER_ONLY_PIN", oldOnlyPin],
@@ -1415,11 +1426,12 @@ suite(
         ] as const) {
           if (value === undefined) delete process.env[key]; else process.env[key] = value;
         }
-      });
+      }, 30000);
       afterAll(async () => {
+        await waitForX904FastWakeIdle();
         await pool.query("DROP TABLE sport_center.gym_vis_card_reservations");
         await pool.query("ALTER TABLE sport_center.gym_vis_card_reservations_focused_fixture RENAME TO gym_vis_card_reservations");
-      });
+      }, 30000);
       async function matrixSnapshot(at: Date, activePin = "", group = 2, nameOverride?: string) {
         const { rows } = await pool.query("SELECT user_pin,display_name,device_role FROM sport_center.gym_x904_lan_users ORDER BY user_pin");
         const users = rows.map(row => ({
@@ -2903,6 +2915,7 @@ suite(
         let savedMatrixStart: Date;
         const commandCancellationMigration = "migrations/20261209_verified_booking_refunds_command_cancellation.sql";
         beforeAll(async () => {
+          await waitForX904FastWakeIdle();
           // The financial suite intentionally uses historical JS booking time
           // and the real SQL transaction clock. Its genuine command RLS needs
           // now()=transaction_timestamp(); preserve all fixture dependencies.
