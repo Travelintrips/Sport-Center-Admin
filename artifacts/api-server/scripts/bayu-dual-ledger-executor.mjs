@@ -93,20 +93,20 @@ export async function executeBayuCandidateOnIsolatedPg(client, {receiptId=1}={})
     const invalidate=await client.query("UPDATE bayu_dual_qa.member_periods SET status='cancelled' WHERE id=51 AND status='confirmed' RETURNING id");
     const remap=await client.query("UPDATE bayu_dual_qa.member_periods SET starts='2026-10-09',ends='2026-11-09' WHERE id=75 AND starts='2026-11-10' AND ends='2026-12-10' RETURNING id");
     must(invalidate.rowCount===1&&remap.rowCount===1,'MEMBERSHIP_REALLOCATION_FAILED');
-    await client.query("INSERT INTO bayu_dual_qa.member_periods(id,starts,ends,status) VALUES(125,'2026-11-10','2026-12-10','confirmed')");
-    const claim=await client.query("UPDATE bayu_dual_qa.bank_claim SET allocated_payment_id=125 WHERE ref='611021030026' AND amount=300000 AND allocated_payment_id IS NULL RETURNING ref");
-    must(claim.rowCount===1,'NOVEMBER_ALLOCATION_FAILED');
+    // Owner creates the November booking separately. The correction may not
+    // create a payment, a booking or a bank claim, even in the approved QA path.
+    // Verify the existing bank claim is unallocated after the correction.
     const proof=await client.query(
       "SELECT (SELECT COALESCE(sum(CASE WHEN side='debit' THEN amount ELSE -amount END),0) FROM bayu_dual_qa.sport_lines WHERE journal_id=1129)::numeric AS sport_net,"+
       "(SELECT COALESCE(sum(debit-credit),0) FROM bayu_dual_qa.public_lines WHERE entry_id=33463)::numeric AS public_net,"+
       "(SELECT count(*) FROM bayu_dual_qa.public_lines WHERE entry_id=33443)::int AS untouched_valid_lines,"+
-      "(SELECT count(*) FROM bayu_dual_qa.bank_claim WHERE ref='611021030026' AND allocated_payment_id=125)::int AS bank_claim_count");
+      "(SELECT count(*) FROM bayu_dual_qa.bank_claim WHERE ref='611021030026' AND allocated_payment_id IS NULL)::int AS bank_claim_count");
     must(Number(proof.rows[0].sport_net)===0 && Number(proof.rows[0].public_net)===0 &&
       proof.rows[0].untouched_valid_lines===3 && proof.rows[0].bank_claim_count===1,'POST_WRITE_READBACK_FAILED');
     const consumed=await client.query("UPDATE bayu_dual_qa.release_evidence SET consumed_at=now() WHERE id=$1 AND consumed_at IS NULL RETURNING id",[receiptId]);
     must(consumed.rowCount===1,'RECEIPT_CONSUMPTION_FAILED');
     await client.query('COMMIT'); committed=true;
-    return {status:'SANDBOX_CORRECTED',bookingPaymentId:125,
+    return {status:'SANDBOX_CORRECTED',ownerManualBookingRequired:true,bookingPaymentId:null,
       sportReversalJournalId:1129,publicReversalEntryId:33463,validPublicEntryId:33443};
   }catch(error){
     if(!committed)await client.query('ROLLBACK').catch(()=>{});

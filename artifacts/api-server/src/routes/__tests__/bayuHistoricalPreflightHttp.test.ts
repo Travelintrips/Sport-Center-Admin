@@ -7,6 +7,7 @@ let capturedSql=0;
 let writes=0;
 let sandbox=false;
 let drift=false;
+let septemberDrift=false;
 const payments:MockRow[]=[
  {id:46,period_start:"2026-09-08",period_end:"2026-10-08",status:"confirmed",payment_proof_url:"proof-46",
   canonical_payment_id:530,canonical_booking_id:758,source_booking_id:758,settlement_status:"settled"},
@@ -34,7 +35,7 @@ const transaction=jest.fn(async (fn:(tx:{execute:(query:unknown)=>Promise<{rows:
  return fn({execute:async()=>{
    capturedSql++;step++;
    if(step===1)return {rows:[]}; // SET TRANSACTION ... READ ONLY
-   if(step===2)return {rows:drift?[...payments.slice(0,2),{...payments[2],period_start:"2026-10-09"}]:payments};
+   if(step===2)return {rows:drift?[...payments.slice(0,2),{...payments[2],period_start:"2026-10-09"}]:septemberDrift?[{...payments[0],period_end:"2026-10-09"},...payments.slice(1)]:payments};
    if(step===3)return {rows:[checks]};
    if(step===4)return {rows:[{canonical:sandbox?null:"sport_center.qris_email_transactions",
       sandbox:sandbox?"sport_center.qris_email_transactions_dev":null}]};
@@ -67,7 +68,7 @@ beforeAll(async ()=>{
  app.use((req:any,_res,next)=>{req.log={error:()=>{}};next();});
  app.use(route);
 });
-beforeEach(()=>{capturedSql=0;writes=0;sandbox=false;drift=false;transaction.mockClear()});
+beforeEach(()=>{capturedSql=0;writes=0;sandbox=false;drift=false;septemberDrift=false;transaction.mockClear()});
 test("non-financial role is denied before SQL",async()=>{
  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","admin");
  expect(r.status).toBe(403);expect(r.body.code).toBe("FINANCE_ROLE_REQUIRED");
@@ -84,6 +85,8 @@ test("Owner receives a read-only NO_GO with exact source and fingerprint",async(
  expect(r.body.reviewFingerprintVersion).toBe("v4");
  expect(r.body.correctionPreview.executable).toBe(false);
  expect(r.body.correctionPreview.prodWritesAllowed).toBe(false);
+ expect(r.body.correctionPreview.corrections.map((c:any)=>c.kind)).toEqual(["VOID_DUPLICATE_ENTITLEMENT","REMAP_PERIOD_ONLY"]);
+ expect(r.body.correctionPreview.ownerManualBooking).toMatchObject({membershipId:80,paymentDate:"2026-11-02",periodStart:"2026-11-10",periodEnd:"2026-12-10",autoCreateAllowed:false,ready:false,receiptCreationAllowed:false});
  expect(r.body.bankReceiptCreationAllowed).toBe(false);
  expect(r.body.blockers).toContain("REVERSAL_NOT_POSTED");
  expect(r.body.blockers).toContain("PUBLIC_ENTRY_33462_REVERSAL_REQUIRED_PRESERVE_33443");
@@ -119,4 +122,11 @@ test("super admin receives a NO_GO preview without mutating ledger",async()=>{
  expect(r.status).toBe(200);expect(r.body.decision).toBe("NO_GO");
  expect(r.body.correctionPreviewIsExecutable).toBe(false);
  expect(r.body.bankReceiptCreationAllowed).toBe(false);expect(writes).toBe(0);
+});
+
+test("September source period drift fails closed as read-only NO_GO",async()=>{
+ septemberDrift=true;
+ const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+ expect(r.status).toBe(200);expect(r.body.sourceState).toBe("DRIFT_REVIEW_REQUIRED");
+ expect(r.body.correctionPreview).toBeNull();expect(writes).toBe(0);
 });

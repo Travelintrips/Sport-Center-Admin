@@ -9,7 +9,8 @@ export function buildBayuCorrectionPreview(snapshot) {
     throw new Error('BAYU_PREVIEW_SOURCE_CHANGED');
   if (p[0].status !== 'confirmed' || p[1].status !== 'confirmed' || p[2].status !== 'confirmed')
     throw new Error('BAYU_PREVIEW_PAYMENT_STATE_CHANGED');
-  if (p[1].start !== '2026-10-09' || p[1].end !== '2026-11-09' ||
+  if (p[0].start !== '2026-09-08' || p[0].end !== '2026-10-08' ||
+      p[1].start !== '2026-10-09' || p[1].end !== '2026-11-09' ||
       p[2].start !== '2026-11-10' || p[2].end !== '2026-12-10')
     throw new Error('BAYU_PREVIEW_PERIOD_STATE_CHANGED');
   if (snapshot.reversalCount !== 0) throw new Error('BAYU_PREVIEW_ALREADY_REVERSED');
@@ -32,10 +33,12 @@ export function buildBayuCorrectionPreview(snapshot) {
     corrections:[
       {kind:'VOID_DUPLICATE_ENTITLEMENT',paymentId:51,originalProofRetained:true},
       {kind:'REMAP_PERIOD_ONLY',paymentId:75,periodStart:'2026-10-09',periodEnd:'2026-11-09',originalPaymentDateUnchanged:true},
-      {kind:'HISTORICAL_BOOKING_WITH_EXISTING_MERCHANT_CLAIM',membershipId:80,
-        periodStart:'2026-11-10',periodEnd:'2026-12-10', issuerQrReference:'611021030026',
-        merchantCandidateId:16, receiptCreationAllowed:false},
+
     ],
+    ownerManualBooking:{membershipId:80,kind:'OWNER_CREATES_AFTER_CORRECTION',paymentDate:'2026-11-02',
+      periodStart:'2026-11-10',periodEnd:'2026-12-10',amountRupiah:300000,
+      issuerQrReference:'611021030026',merchantCandidateId:16,receiptCreationAllowed:false,
+      autoCreateAllowed:false,ready:false},
     x904ChangesAllowed:false, bizportalPostingAllowed:false, prodWritesAllowed:false,
     requiredGates:[
       'CROSS_REFERENCE_VERIFIED_BY_ACQUIRER',

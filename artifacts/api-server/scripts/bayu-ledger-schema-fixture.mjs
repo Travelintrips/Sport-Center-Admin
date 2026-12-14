@@ -11,8 +11,12 @@ const take=(start,end)=> {
 const parts=[
  "DO $$ BEGIN IF current_database() <> 'bayu_schema_ci' THEN RAISE EXCEPTION 'QA_DATABASE_ONLY'; END IF; END $$;",
  'CREATE SCHEMA sport_center;',
- 'CREATE TABLE sport_center.sport_bookings(id integer PRIMARY KEY);',
- 'CREATE TABLE sport_center.sport_payments(id integer PRIMARY KEY);',
+ // Column subset follows the checked-in Drizzle membership, booking and
+ // payment schemas. No production booking/settlement triggers are installed.
+ 'CREATE TABLE sport_center.sport_memberships(id integer PRIMARY KEY,start_date text NOT NULL,end_date text NOT NULL,status text NOT NULL,updated_at timestamptz NOT NULL DEFAULT now());',
+ 'CREATE TABLE sport_center.sport_membership_payments(id integer PRIMARY KEY,membership_id integer NOT NULL REFERENCES sport_center.sport_memberships(id),period_start text NOT NULL,period_end text NOT NULL,amount numeric(14,2) NOT NULL,status text NOT NULL,payment_date text,payment_proof_url text,confirmed_at timestamptz,mutation_key text UNIQUE,accounting_ref text UNIQUE,updated_at timestamptz NOT NULL DEFAULT now());',
+ 'CREATE TABLE sport_center.sport_bookings(id integer PRIMARY KEY,membership_id integer NOT NULL REFERENCES sport_center.sport_memberships(id),membership_payment_id integer NOT NULL UNIQUE REFERENCES sport_center.sport_membership_payments(id),booking_date text NOT NULL,status text NOT NULL,paid_at timestamptz,notes text,updated_at timestamptz NOT NULL DEFAULT now());',
+ 'CREATE TABLE sport_center.sport_payments(id integer PRIMARY KEY,booking_id integer NOT NULL REFERENCES sport_center.sport_bookings(id),source_membership_payment_id integer NOT NULL UNIQUE REFERENCES sport_center.sport_membership_payments(id),amount numeric(14,2) NOT NULL,status text NOT NULL,settlement_status text NOT NULL,paid_at timestamptz,confirmed_at timestamptz);',
  'CREATE TABLE sport_center.bayu_schema_qa_marker(id integer PRIMARY KEY CHECK(id=1)); INSERT INTO sport_center.bayu_schema_qa_marker VALUES(1);'
 ];
 for(const name of ['accounting_entry_source','accounting_entry_status','account_type','journal_type']) {

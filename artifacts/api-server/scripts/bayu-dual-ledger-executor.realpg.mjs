@@ -47,7 +47,7 @@ test('actual executable PG17 sandbox transaction fails closed, commits atomicall
   const noPartial=await count("SELECT (SELECT count(*)::int FROM bayu_dual_qa.sport_journals WHERE reversal_of_id=1128) sport,(SELECT count(*)::int FROM bayu_dual_qa.public_entries WHERE reversed_from_id=33462) public,(SELECT consumed_at FROM bayu_dual_qa.release_evidence WHERE id=1) consumed");
   assert.deepEqual(noPartial,{sport:0,public:0,consumed:null});
   // A real DB trigger fails at the final mutation, after BOTH ledgers,
-  // period changes and the bank claim have been written in this transaction.
+  // period changes have been written in this transaction.
   // Comparing every row of all eight fixture tables proves full rollback.
   const snapshot=async()=> {
     const tables=['sport_journals','sport_lines','public_entries','public_lines',
@@ -84,13 +84,17 @@ test('actual executable PG17 sandbox transaction fails closed, commits atomicall
   assert.match(String(rejected[0].reason),/BAYU_EXEC_EVIDENCE_NOT_VERIFIED/);
   const receipt=accepted[0].value;
   assert.equal(receipt.status,'SANDBOX_CORRECTED');
+  assert.equal(receipt.ownerManualBookingRequired,true);
+  assert.equal(receipt.bookingPaymentId,null);
+  assert.deepEqual(await snapshot().then(x=>x.bank_claim),beforeFailure.bank_claim);
+  console.log('PASS_BAYU_OWNER_MANUAL_BOOKING_NO_AUTO_ALLOCATION');
   console.log('PASS_BAYU_EXECUTOR_CONCURRENT_SINGLE_COMMIT');
   const result=await count(
    "SELECT (SELECT count(*)::int FROM bayu_dual_qa.sport_journals WHERE reversal_of_id=1128) sport,"+
    "(SELECT count(*)::int FROM bayu_dual_qa.public_entries WHERE reversed_from_id=33462) public,"+
    "(SELECT void_entry_id FROM bayu_dual_qa.public_payments WHERE id=11628) duplicate_void,"+
    "(SELECT void_entry_id FROM bayu_dual_qa.public_payments WHERE id=11619) valid_void,"+
-   "(SELECT count(*)::int FROM bayu_dual_qa.bank_claim WHERE ref='611021030026' AND allocated_payment_id=125) bank_count,"+
+   "(SELECT count(*)::int FROM bayu_dual_qa.bank_claim WHERE ref='611021030026' AND allocated_payment_id IS NULL) bank_count,"+
    "(SELECT count(*)::int FROM bayu_dual_qa.release_evidence WHERE consumed_at IS NOT NULL) consumed");
   assert.deepEqual(result,{sport:1,public:1,duplicate_void:33463,valid_void:null,bank_count:1,consumed:1});
   await assert.rejects(run(1),/BAYU_EXEC_EVIDENCE_NOT_VERIFIED/);
@@ -106,8 +110,7 @@ test('actual executable PG17 sandbox transaction fails closed, commits atomicall
   assert.deepEqual(periods.rows,[
     {id:46,starts:'2026-09-08',ends:'2026-10-08',status:'confirmed'},
     {id:51,starts:'2026-10-09',ends:'2026-11-09',status:'cancelled'},
-    {id:75,starts:'2026-10-09',ends:'2026-11-09',status:'confirmed'},
-    {id:125,starts:'2026-11-10',ends:'2026-12-10',status:'confirmed'}
+    {id:75,starts:'2026-10-09',ends:'2026-11-09',status:'confirmed'}
   ]);
   // Replays with another synthetic approval must not bypass source state.
   await pool.query("INSERT INTO bayu_dual_qa.release_evidence(id,scope,merchant_issuer_ref,merchant_acquirer_ref,status) SELECT 2,scope,merchant_issuer_ref,merchant_acquirer_ref,status FROM bayu_dual_qa.release_evidence WHERE id=1");

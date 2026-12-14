@@ -967,6 +967,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       && p46?.status==="confirmed" && p46?.settlement_status==="settled"
       && p51?.status==="confirmed" && p51?.settlement_status==="unsettled"
       && p75?.status==="confirmed" && p75?.settlement_status==="settled"
+      && p46?.period_start==="2026-09-08" && p46?.period_end==="2026-10-08"
       && p51?.period_start==="2026-10-09" && p51?.period_end==="2026-11-09"
       && p75?.period_start==="2026-11-10" && p75?.period_end==="2026-12-10"
       && Number(p46?.canonical_payment_id)===530 && Number(p46?.canonical_booking_id)===758

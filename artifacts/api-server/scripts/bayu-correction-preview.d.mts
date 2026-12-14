@@ -7,6 +7,8 @@ export type BayuCorrectionPreviewSource = {
 export declare function buildBayuCorrectionPreview(snapshot:BayuCorrectionPreviewSource):{
   type:'PROPOSAL_ONLY';executable:boolean;sourcePaymentIds:number[];originalJournalId:number;
   correctiveJournal:{originalUnchanged:boolean;lines:Array<{account:string;direction:string;amount:number}>};
-  corrections:Array<Record<string,string|number|boolean>>;x904ChangesAllowed:boolean;
+  corrections:Array<Record<string,string|number|boolean>>;
+  ownerManualBooking:{membershipId:number;kind:string;paymentDate:string;periodStart:string;periodEnd:string;amountRupiah:number;issuerQrReference:string;merchantCandidateId:number;receiptCreationAllowed:false;autoCreateAllowed:false;ready:false};
+  x904ChangesAllowed:boolean;
   bizportalPostingAllowed:boolean;prodWritesAllowed:boolean;requiredGates:string[]
 };

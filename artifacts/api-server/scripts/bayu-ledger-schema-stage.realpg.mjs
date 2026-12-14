@@ -9,15 +9,25 @@ const run=async()=>{const c=await pool.connect();try{return await postBayuLedger
 const q=(s,p)=>pool.query(s,p);
 const snapshot=async()=>{
  const result={};
- for(const t of ['sport_center.accounting_journals','sport_center.accounting_journal_lines','public.accounting_entries','public.accounting_entry_lines','public.fleet_ledger_entries']){
+ for(const t of ['sport_center.accounting_journals','sport_center.accounting_journal_lines','public.accounting_entries','public.accounting_entry_lines','public.fleet_ledger_entries','sport_center.sport_memberships','sport_center.sport_membership_payments','sport_center.sport_bookings','sport_center.sport_payments']){
   result[t]=(await q(`SELECT to_jsonb(t) AS r FROM ${t} t ORDER BY to_jsonb(t)::text`)).rows;
  }
  return result;
 };
 test('actual-name ledger stage uses catalog guards, draft posting, projection readback and replay refusal',async()=>{
  try{
-  await q(`INSERT INTO sport_center.sport_bookings VALUES(791);
-   INSERT INTO sport_center.sport_payments VALUES(540);
+  await q(`INSERT INTO sport_center.sport_memberships(id,start_date,end_date,status) VALUES(80,'2026-11-10','2026-12-10','active'),(81,'2026-12-01','2027-01-01','active');
+   INSERT INTO sport_center.sport_membership_payments(id,membership_id,period_start,period_end,amount,status,payment_date,payment_proof_url,confirmed_at,mutation_key,accounting_ref) VALUES
+   (36,80,'2026-08-03','2026-09-03',300000,'confirmed','2026-08-03','qa-proof-36','2026-08-03T10:00:00Z','qa-36','qa-account-36'),
+   (46,80,'2026-09-08','2026-10-08',300000,'confirmed','2026-09-08','qa-proof-46','2026-09-08T10:00:00Z','qa-46','qa-account-46'),
+   (51,80,'2026-10-09','2026-11-09',300000,'confirmed','2026-09-08','qa-proof-46-duplicate','2026-09-09T10:00:00Z','qa-51','qa-account-51'),
+   (75,80,'2026-11-10','2026-12-10',300000,'confirmed','2026-10-05','qa-proof-75','2026-10-05T10:00:00Z','qa-75','qa-account-75'),
+   (900,81,'2026-12-01','2027-01-01',300000,'confirmed','2026-12-01','qa-unrelated','2026-12-01T10:00:00Z','qa-900','qa-account-900');
+   INSERT INTO sport_center.sport_bookings(id,membership_id,membership_payment_id,booking_date,status,paid_at,notes)
+   SELECT CASE id WHEN 51 THEN 791 WHEN 75 THEN 792 ELSE id+1000 END,membership_id,id,period_start,'confirmed',confirmed_at,'qa original' FROM sport_center.sport_membership_payments;
+   INSERT INTO sport_center.sport_payments(id,booking_id,source_membership_payment_id,amount,status,settlement_status,paid_at,confirmed_at)
+   SELECT CASE p.id WHEN 46 THEN 530 WHEN 51 THEN 540 ELSE p.id+1000 END,b.id,p.id,p.amount,'confirmed',CASE p.id WHEN 51 THEN 'unsettled' ELSE 'settled' END,p.confirmed_at,p.confirmed_at
+   FROM sport_center.sport_membership_payments p JOIN sport_center.sport_bookings b ON b.membership_payment_id=p.id;
    INSERT INTO public.accounting_journals(id,code,name,type,company_id) VALUES(8194,'QA','QA','general',5);
    INSERT INTO public.chart_of_accounts(id,code,name,type,company_id) VALUES
     (49109,'2-1020-CST','Tax','liability',5),(72354,'4-1017-CST','Revenue','revenue',5),(75590,'1-1024-CST','Clearing','asset',5);
@@ -52,8 +62,35 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
    assert.deepEqual(await snapshot(),initial);
   }finally{await q('DROP TRIGGER qa_reject_projection ON public.fleet_ledger_entries; DROP FUNCTION public.qa_reject_projection()')}
   console.log('PASS_BAYU_ACTUAL_SCHEMA_PROJECTION_FAILURE_ROLLBACK');
+  // Force the last membership mutation to fail AFTER both real-name
+  // reversals have posted. Every row in the full snapshot must roll back.
+  await q(`CREATE FUNCTION sport_center.qa_reject_member_remap() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'QA_MEMBER_REMAP_BLOCK'; END $$;
+   CREATE TRIGGER qa_reject_member_remap BEFORE UPDATE ON sport_center.sport_memberships FOR EACH ROW WHEN(OLD.id=80) EXECUTE FUNCTION sport_center.qa_reject_member_remap()`);
+  try{
+   await assert.rejects(run(),/QA_MEMBER_REMAP_BLOCK/);
+   assert.deepEqual(await snapshot(),initial);
+  }finally{await q('DROP TRIGGER qa_reject_member_remap ON sport_center.sport_memberships; DROP FUNCTION sport_center.qa_reject_member_remap()')}
+  console.log('PASS_BAYU_MEMBERSHIP_AND_LEDGER_FULL_ROLLBACK');
   const result=await run();
   assert.ok(result.sportReversalId>1128&&result.publicReversalId>33462);
+  assert.equal(result.ownerManualBookingRequired,true);
+  assert.equal(result.bookingPaymentId,null);
+  assert.equal(result.canonicalVoidPending,true);
+  const h=await q("SELECT id,period_start,period_end,status,payment_date FROM sport_center.sport_membership_payments WHERE membership_id=80 ORDER BY id");
+  assert.deepEqual(h.rows,[
+   {id:36,period_start:'2026-08-03',period_end:'2026-09-03',status:'confirmed',payment_date:'2026-08-03'},
+   {id:46,period_start:'2026-09-08',period_end:'2026-10-08',status:'confirmed',payment_date:'2026-09-08'},
+   {id:51,period_start:'2026-10-09',period_end:'2026-11-09',status:'cancelled',payment_date:'2026-09-08'},
+   {id:75,period_start:'2026-10-09',period_end:'2026-11-09',status:'confirmed',payment_date:'2026-10-05'}
+  ]);
+  const finalHistory=await snapshot();
+  assert.deepEqual(finalHistory['sport_center.sport_payments'],initial['sport_center.sport_payments']);
+  for(const t of ['sport_center.sport_memberships','sport_center.sport_membership_payments','sport_center.sport_bookings']){
+   const unrelated=x=>x[t].filter(row=>row.r.membership_id===81||(t.endsWith('sport_memberships')&&row.r.id===81));
+   assert.deepEqual(unrelated(finalHistory),unrelated(initial));
+  }
+  console.log('PASS_BAYU_MEMBER_HISTORY_REMAP_WITHOUT_NOVEMBER_BOOKING');
+
   const r=await q("SELECT (SELECT status FROM sport_center.accounting_journals WHERE id=$1) sc,(SELECT status FROM public.accounting_entries WHERE id=$2) pub",[result.sportReversalId,result.publicReversalId]);
   assert.deepEqual(r.rows[0],{sc:'posted',pub:'posted'});
   const final=await snapshot();
