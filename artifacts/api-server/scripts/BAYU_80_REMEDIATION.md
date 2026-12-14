@@ -19,3 +19,9 @@ The ordinary renewal endpoint does not support safe historical allocation. Do no
 | #75 | `6d225a5d82d3289ffa84ba4247cd0a4c31b40426a72019e760962ef1087af69e` |
 
 The #46 and #51 *image files differ*, but visual inspection established the same underlying QRIS payment reference `609086145850`; SHA differences alone are not evidence of independent payments. Re-fetch and compare these image checksums immediately before any historical amendment, and require a human reviewer to verify the reference in the saved image. These are evidence integrity anchors, not merchant settlement confirmation.
+
+## Disposable atomic PostgreSQL 17 E2E
+
+CI runs `bash artifacts/api-server/scripts/run-bayu-atomic-pg17-e2e.sh` against a fresh PostgreSQL 17 disposable container. The SQL fixture verifies a rejected bank-reference check rolls back all partial changes; and, on a simulated independently verified receipt, the adjustment has exactly one reversal, no duplicate bank receipt, and no overlapping confirmed periods. Replay of reversal or bank claim is rejected by unique constraints. This is an **isolated data model**, not a real app HTTP/database integration test or authorization for posting to PROD.
+
+The two connected Gmail accounts were checked for merchant QRIS notifications between 1–4 Nov 2026; neither returned matching email. The database's sanitized merchant-email event #16 is still unmatched with no issuer/acquirer correlation ID. To permit a real historical booking after remapping #75, obtain independent merchant confirmation matching issuer QRIS `611021030026` to merchant QRIS `630648744192`, or a signed Owner/Finance manual reconciliation receipt backed by acquirer statement. Keep automated cash posting and X904 changes OFF until review gates pass.
