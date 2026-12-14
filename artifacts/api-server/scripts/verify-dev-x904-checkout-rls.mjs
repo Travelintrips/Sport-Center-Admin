@@ -2,6 +2,7 @@
 // repairs proven necessary in PROD. Never connect to PROD or mutate rows.
 import pg from "pg";
 import { normalizeCstDevTransactionPooler } from "./cst-dev-connection.mjs";
+import { verifiedCstDevTlsOptions } from "./cst-dev-trust.mjs";
 
 const raw = process.env.SUPABASE_DATABASE_URL_DEV || "";
 let connection;
@@ -14,7 +15,7 @@ try {
 let client;
 try {
   client = new pg.Client({
-    connectionString: connection.connectionString,
+    ...verifiedCstDevTlsOptions(connection.connectionString),
     connectionTimeoutMillis: 8000,
     statement_timeout: 5000,
     query_timeout: 8000,

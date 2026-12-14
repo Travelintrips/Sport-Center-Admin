@@ -130,6 +130,9 @@ jobs:
           NODE
           node --test artifacts/api-server/scripts/cst-dev-connection.test.mjs
 
+      - name: Verify pinned Supabase DEV TLS root and strict hostname
+        run: node --test artifacts/api-server/scripts/cst-dev-trust.test.mjs
+
       - name: Verify real DEV Gym X904 RLS checkout policy parity (read-only)
         env:
           NODE_USE_SYSTEM_CA: "1"
