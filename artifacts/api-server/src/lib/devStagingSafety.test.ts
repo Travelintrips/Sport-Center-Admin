@@ -107,6 +107,13 @@ describe("DEV request boundary", () => {
   });
 
   it.each([
+    // Current QA staging deliberately does not admit public checkout.
+    // A future reviewed QA profile must not silently relax this default.
+    ["GET", "/api/wa/facilities"],
+    ["GET", "/api/wa/facility/6"],
+    ["POST", "/api/wa/gym-name-route"],
+    ["POST", "/api/wa/booking/proof-scan"],
+    ["POST", "/api/wa/booking"],
     ["GET", "/iclock/getrequest"],
     ["GET", "/api/admin/bookings/receipt-number/12"],
     ["GET", "/api/admin/system/connections/health"],
