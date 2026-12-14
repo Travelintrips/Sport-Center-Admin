@@ -1,18 +1,19 @@
+import { readFileSync } from "node:fs";
 import { Router, type Request, type Response, type NextFunction } from "express";
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import * as nodemailer from "nodemailer";
 import { Pool, type Pool as PgPool, type PoolClient } from "pg";
-import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail";
-import { parseReleaseApprovalTestDsn } from "../lib/releaseApprovalTestDsn";
+import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail.js";
+import { parseReleaseApprovalTestDsn } from "../lib/releaseApprovalTestDsn.js";
 
 const router = Router();
 
 const TARGET = Object.freeze({
   repository: "Travelintrips/Sport-Center-Admin",
   pullRequest: 915,
-  headSha: "ffc291c072556209f07e1d5bfaa1d572a213c769",
+  headSha: "a1ff588f06c78cd87ed3f0d045f9b4533c695809",
   environment: "production",
-  purpose: "sport-center-release:Travelintrips/Sport-Center-Admin:915:ffc291c072556209f07e1d5bfaa1d572a213c769",
+  purpose: "sport-center-release:Travelintrips/Sport-Center-Admin:915:a1ff588f06c78cd87ed3f0d045f9b4533c695809",
 });
 let devPool: PgPool | null = null;
 
@@ -21,6 +22,10 @@ function enabled(): boolean {
     process.env.RELEASE_APPROVAL_DEPLOYMENT_TIER === "dev" &&
     process.env.SPORT_CENTER_RELEASE_OWNER_OTP_DEV_ENABLED === "true" &&
     (process.env.NODE_ENV !== "test" || Boolean(process.env.RELEASE_APPROVAL_TEST_DATABASE_URL));
+}
+function smtpReady(): boolean {
+  try { getPasswordResetEmailConfig(); return true; }
+  catch { return false; }
 }
 function isApprovedDevHost(req: Request): boolean {
   const host = String(req.headers.host ?? "").trim().toLowerCase();
@@ -48,7 +53,9 @@ export function normalizeReleaseDevDsn(raw: string): string {
   }
   const shared = uri.hostname === sharedHost && username === `postgres.${projectRef}` && ["5432","6543"].includes(uri.port);
   const dedicated = uri.hostname === `db.${projectRef}.supabase.co` && username === "postgres" && uri.port === "6543";
-  if (!["postgres:","postgresql:"].includes(uri.protocol) || !uri.password || uri.pathname !== "/postgres" || !(shared || dedicated) || uri.hash) throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  const sportCenterScoped = uri.hostname === `db.${projectRef}.supabase.co` && username === "sc_booking_dev_737" && uri.port === "5432";
+  if (!["postgres:","postgresql:"].includes(uri.protocol) || !uri.password || uri.pathname !== "/postgres" || !(shared || dedicated || sportCenterScoped) || uri.hash) throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  if (sportCenterScoped) return uri.toString();
   uri.hostname = sharedHost;
   uri.username = `postgres.${projectRef}`;
   uri.port = "6543";
@@ -58,6 +65,7 @@ export function normalizeReleaseDevDsn(raw: string): string {
 
 const REQUIRED_SCHEMA_COLUMNS = [
   "sport_center.users.id", "sport_center.users.email", "sport_center.users.role", "sport_center.users.account_status",
+  "public.users.id", "public.users.email", "public.users.role", "public.users.system_role", "public.users.is_active", "public.users.status", "public.users.company_id",
   "public.bizportal_email_otp_codes.id", "public.bizportal_email_otp_codes.email", "public.bizportal_email_otp_codes.request_ip",
   "public.bizportal_email_otp_codes.purpose", "public.bizportal_email_otp_codes.code_hash", "public.bizportal_email_otp_codes.attempts",
   "public.bizportal_email_otp_codes.expires_at", "public.bizportal_email_otp_codes.created_at", "public.bizportal_email_otp_codes.verified_at",
@@ -68,8 +76,8 @@ const REQUIRED_SCHEMA_COLUMNS = [
 ] as const;
 
 async function assertReleaseApprovalSchema(): Promise<void> {
-  const result = await pool().query(
-    "SELECT table_schema,table_name,column_name,is_nullable,data_type,datetime_precision FROM information_schema.columns WHERE (table_schema='sport_center' AND table_name='users') OR (table_schema='public' AND table_name IN ('bizportal_email_otp_codes','approval_requests'))",
+  const result = await queryReleasePool(
+    "SELECT table_schema,table_name,column_name,is_nullable,data_type,datetime_precision FROM information_schema.columns WHERE (table_schema='sport_center' AND table_name='users') OR (table_schema='public' AND table_name IN ('users','bizportal_email_otp_codes','approval_requests'))",
   );
   const actual = new Map(result.rows.map((row: any) => [`${row.table_schema}.${row.table_name}.${row.column_name}`, row]));
   if (!REQUIRED_SCHEMA_COLUMNS.every((column) => actual.has(column))) {
@@ -125,17 +133,72 @@ function pool(): PgPool {
   } catch {
     throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
   }
-  devPool ??= new Pool({ connectionString, ssl: { rejectUnauthorized: true }, max: 2 });
+  // Use the existing scoped CST-DEV login through the verified session pooler.
+  // Never fall back to a postgres/admin login for this release service.
+  const scoped = new URL(connectionString);
+  const projectRef = "xssrfshdrtdfupgqwfdw";
+  if (scoped.hostname !== `db.${projectRef}.supabase.co` || decodeURIComponent(scoped.username) !== "sc_booking_dev_737" || scoped.port !== "5432" || scoped.pathname !== "/postgres") {
+    throw new Error("RELEASE_APPROVAL_DATABASE_PROJECT_MISMATCH");
+  }
+  scoped.hostname = "aws-1-ap-southeast-2.pooler.supabase.com";
+  scoped.username = `sc_booking_dev_737.${projectRef}`;
+  scoped.port = "5432";
+  scoped.search = "";
+  devPool ??= new Pool({ connectionString: scoped.toString(), ssl: { ca: readFileSync("/etc/gpt02-dev/supabase-root-ca-2021.crt", "utf8"), rejectUnauthorized: true }, max: 2, connectionTimeoutMillis: 8_000, keepAlive: true, application_name: "sc-release-approval-dev" });
   return devPool;
+}
+async function connectReleasePool(): Promise<PoolClient> {
+  const client = await pool().connect();
+  if (process.env.NODE_ENV === "test") return client;
+  try {
+    // Supavisor session mode does not apply the startup role option reliably.
+    // Rebind and verify on every checkout before any application SQL.
+    await client.query("SET ROLE sc_release_approval_dev");
+    const { rows } = await client.query("SELECT current_user AS effective_role, session_user AS login_role");
+    if (rows[0]?.effective_role !== "sc_release_approval_dev" || rows[0]?.login_role !== "sc_booking_dev_737") {
+      throw new Error("RELEASE_APPROVAL_DATABASE_ROLE_MISMATCH");
+    }
+    await client.query("SET default_transaction_read_only = off");
+    return client;
+  } catch (error) {
+    client.release(true);
+    throw error;
+  }
+}
+async function queryReleasePool(sql: string, params: unknown[] = []) {
+  const client = await connectReleasePool();
+  try { return await client.query(sql, params); }
+  finally { client.release(); }
 }
 export async function readReleaseApprovalTestPoolSettings(): Promise<Record<string,string>> {
   if (process.env.NODE_ENV !== "test") throw new Error("RELEASE_APPROVAL_TEST_ONLY");
-  const client = await pool().connect();
+  const client = await connectReleasePool();
   try {
     const result = await client.query(
       "SELECT current_setting('default_transaction_isolation') AS default_transaction_isolation,current_setting('transaction_isolation') AS transaction_isolation,current_setting('TimeZone') AS timezone,current_setting('DateStyle') AS datestyle",
     );
     return result.rows[0] ?? {};
+  } finally {
+    client.release();
+  }
+}
+
+export async function readReleaseApprovalRuntimeReadiness(): Promise<Record<string,unknown>> {
+  await assertReleaseApprovalSchema();
+  const client = await connectReleasePool();
+  try {
+    const result = await client.query(
+      "SELECT current_user AS effective_role, (SELECT count(*)::int FROM sport_center.users s JOIN public.users p ON lower(btrim(p.email))=lower(btrim(s.email)) WHERE s.role::text IN ('owner','admin') AND lower(coalesce(s.account_status,''))='active' AND p.role='super_admin' AND p.system_role='super_admin' AND p.is_active IS TRUE AND lower(coalesce(p.status,''))='active' AND p.company_id IS NULL) AS linked_owner_count, has_column_privilege(current_user,'sport_center.users','updated_at','UPDATE') AS sc_owner_lock, has_column_privilege(current_user,'public.users','updated_at','UPDATE') AS global_owner_lock, has_table_privilege(current_user,'public.bizportal_email_otp_codes','SELECT') AS otp_select, has_table_privilege(current_user,'public.bizportal_email_otp_codes','INSERT') AS otp_insert, has_column_privilege(current_user,'public.bizportal_email_otp_codes','code_hash','UPDATE') AS otp_hash_update, has_column_privilege(current_user,'public.bizportal_email_otp_codes','verified_at','UPDATE') AS otp_verified_update, has_table_privilege(current_user,'public.approval_requests','INSERT') AS receipt_insert",
+    );
+    const row = result.rows[0] ?? {};
+    return {
+      database: row.effective_role === "sc_release_approval_dev" ? "ok" : "wrong_role",
+      linkedOwnerCount: row.linked_owner_count,
+      ownerRowLocks: row.sc_owner_lock === true && row.global_owner_lock === true,
+      otpAccess: row.otp_select === true && row.otp_insert === true && row.otp_hash_update === true && row.otp_verified_update === true,
+      receiptInsert: row.receipt_insert === true,
+      smtpConfigured: smtpReady(),
+    };
   } finally {
     client.release();
   }
@@ -159,21 +222,23 @@ function sessionUserId(req: Request): number {
 }
 async function lockCurrentOwner(client: PoolClient, req: Request): Promise<{email:string;role:string}> {
   const result = await client.query(
-    "SELECT email,role::text AS role,account_status FROM sport_center.users WHERE id=$1 LIMIT 1 FOR UPDATE",
+    "SELECT s.email,s.role::text AS session_role,s.account_status FROM sport_center.users s JOIN public.users p ON lower(btrim(p.email))=lower(btrim(s.email)) WHERE s.id=$1 AND s.role::text IN ('owner','admin') AND lower(coalesce(s.account_status,''))='active' AND p.role='super_admin' AND p.system_role='super_admin' AND p.is_active IS TRUE AND lower(coalesce(p.status,''))='active' AND p.company_id IS NULL LIMIT 2 FOR UPDATE OF s,p",
     [sessionUserId(req)],
   );
   const sessionExpiresAt = Number((req as any).user?.exp);
   if (!Number.isSafeInteger(sessionExpiresAt) || sessionExpiresAt <= Date.now()) {
     throw new Error("RELEASE_APPROVAL_SESSION_INVALID");
   }
-  const user = result.rows[0];
+  const user = result.rows.length === 1 ? result.rows[0] : null;
   const email = String(user?.email ?? "").trim().toLowerCase();
-  const role = String(user?.role ?? "").toLowerCase();
-  if (role !== "owner" || String(user?.account_status ?? "").toLowerCase() !== "active" ||
+  const role = String(user?.session_role ?? "").toLowerCase();
+  const tokenRole = String((req as any).user?.role ?? "").toLowerCase();
+  if (!user || !["owner","admin"].includes(role) || tokenRole !== role ||
+      String(user?.account_status ?? "").toLowerCase() !== "active" ||
       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new Error("RELEASE_APPROVAL_OWNER_REQUIRED");
   }
-  return {email,role};
+  return {email,role:"owner"};
 }
 function verifyReleaseSession(token: string | null): {userId:number;role:string;exp:number} | null {
   const secret = process.env.SESSION_SECRET;
@@ -199,15 +264,16 @@ function ownerOnly(req: Request, res: Response, next: NextFunction): void {
   let client: PoolClient | null = null;
   void (async () => {
     try {
-      client = await pool().connect();
+      client = await connectReleasePool();
       const result = await client.query(
-        "SELECT role::text AS role,account_status FROM sport_center.users WHERE id=$1 LIMIT 1",
+        "SELECT s.role::text AS role,s.account_status FROM sport_center.users s JOIN public.users p ON lower(btrim(p.email))=lower(btrim(s.email)) WHERE s.id=$1 AND s.role::text IN ('owner','admin') AND lower(coalesce(s.account_status,''))='active' AND p.role='super_admin' AND p.system_role='super_admin' AND p.is_active IS TRUE AND lower(coalesce(p.status,''))='active' AND p.company_id IS NULL LIMIT 2",
         [payload.userId],
       );
-      const account = result.rows[0];
-      if (!account || String(account.role ?? "").toLowerCase() !== "owner" ||
+      const account = result.rows.length === 1 ? result.rows[0] : null;
+      const accountRole = String(account?.role ?? "").toLowerCase();
+      if (!account || !["owner","admin"].includes(accountRole) ||
           String(account.account_status ?? "").toLowerCase() !== "active" ||
-          String(payload.role ?? "").toLowerCase() !== "owner") {
+          String(payload.role ?? "").toLowerCase() !== accountRole) {
         res.status(403).json({code:"RELEASE_APPROVAL_OWNER_REQUIRED"}); return;
       }
       (req as any).user = payload;
@@ -228,6 +294,46 @@ function fail(req:Request,res:any,err:unknown):void {
     res.status(unauthorized?401:forbidden?403:unavailable?503:409).json({code});
   } else res.status(503).json({code:"RELEASE_APPROVAL_UNAVAILABLE"});
 }
+router.get("/admin/release-approval/session-check", async (req,res) => {
+  res.setHeader("Cache-Control","no-store");
+  if (!enabled() || !isApprovedDevHost(req)) {
+    res.status(404).json({code:"RELEASE_APPROVAL_DEV_HOST_REQUIRED"}); return;
+  }
+  const authHeader = req.headers.authorization;
+  const rawToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
+  const payload = verifyReleaseSession(rawToken);
+  if (!payload) { res.status(401).json({code:"RELEASE_APPROVAL_SESSION_INVALID"}); return; }
+  let client:PoolClient|null=null;
+  try {
+    client=await connectReleasePool();
+    const result=await client.query(
+      "SELECT s.role::text AS account_role,s.account_status,COUNT(p.id) FILTER (WHERE p.role='super_admin' AND p.system_role='super_admin' AND p.is_active IS TRUE AND lower(coalesce(p.status,''))='active' AND p.company_id IS NULL)::int AS linked_global_owner_count FROM sport_center.users s LEFT JOIN public.users p ON lower(btrim(p.email))=lower(btrim(s.email)) WHERE s.id=$1 GROUP BY s.id,s.role,s.account_status LIMIT 2",
+      [payload.userId],
+    );
+    const account=result.rows.length===1?result.rows[0]:null;
+    const accountRole=String(account?.account_role??"").toLowerCase();
+    const tokenRole=String(payload.role??"").toLowerCase();
+    const accountActive=String(account?.account_status??"").toLowerCase()==="active";
+    const linkedGlobalSuperAdmin=Number(account?.linked_global_owner_count??0)===1;
+    const roleMatches=tokenRole===accountRole && ["owner","admin"].includes(accountRole);
+    const eligible=Boolean(account && accountActive && linkedGlobalSuperAdmin && roleMatches);
+    res.json({
+      sessionValid:true,
+      tokenRole,
+      accountFound:Boolean(account),
+      accountRole:account?accountRole:null,
+      accountActive,
+      linkedGlobalSuperAdmin,
+      roleMatches,
+      eligible,
+      target:TARGET
+    });
+  } catch(err) {
+    req.log?.error?.({code:err instanceof Error && err.message.startsWith("RELEASE_APPROVAL_")?err.message:"DATABASE_UNAVAILABLE"},"Owner release session diagnostic failed");
+    res.status(503).json({code:"RELEASE_APPROVAL_DEV_AUTH_UNAVAILABLE"});
+  } finally { client?.release(); }
+});
+
 router.use("/admin/release-approval",
   (req,res,next) => {
     if (!enabled()) { res.status(404).json({code:"RELEASE_APPROVAL_DEV_DISABLED"}); return; }
@@ -248,11 +354,12 @@ router.use("/admin/release-approval",
 );
 
 router.get("/admin/release-approval/target", (_req,res) => {
-  res.json({status:"ready",target:TARGET,otpEnabled:true});
+  res.setHeader("Cache-Control","no-store");
+  res.json({status:"ready",target:TARGET,otpEnabled:smtpReady()});
 });
 
 async function expireOtpReservation(id: string, email: string): Promise<void> {
-  const client = await pool().connect();
+  const client = await connectReleasePool();
   let committed = false;
   let discardClient = false;
   try {
@@ -273,13 +380,14 @@ async function expireOtpReservation(id: string, email: string): Promise<void> {
 }
 
 async function clearExpiredReleaseOtpHashes(): Promise<void> {
-  await pool().query(
+  await queryReleasePool(
     "WITH expired AS (SELECT id FROM public.bizportal_email_otp_codes WHERE purpose=$1 AND verified_at IS NULL AND code_hash IS NOT NULL AND expires_at<=clock_timestamp() ORDER BY expires_at,id LIMIT 100 FOR UPDATE SKIP LOCKED) UPDATE public.bizportal_email_otp_codes AS otp SET code_hash=NULL FROM expired WHERE otp.id=expired.id",
     [TARGET.purpose],
   );
 }
 
 router.post("/admin/release-approval/otp/request", async (req,res) => {
+  if (!smtpReady()) { res.status(503).json({code:"RELEASE_APPROVAL_EMAIL_NOT_CONFIGURED"}); return; }
   let reservationClient:PoolClient|null=null;
   let reservationCommitted=false;
   let reservationDiscardClient=false;
@@ -287,7 +395,7 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
   let code="";
   let otpId="";
   try {
-    reservationClient=await pool().connect();
+    reservationClient=await connectReleasePool();
     await reservationClient.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     const owner=await lockCurrentOwner(reservationClient,req);
     email=owner.email;
@@ -355,7 +463,7 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
   let activationCommitted=false;
   let activationDiscardClient=false;
   try {
-    activationClient=await pool().connect();
+    activationClient=await connectReleasePool();
     await activationClient.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     await activationClient.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+TARGET.purpose]);
     const activated=await activationClient.query(
@@ -381,7 +489,7 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
   try {
     const code=req.body?.code;
     if(typeof code!=="string"||! /^\d{6}$/.test(code)){res.status(400).json({code:"RELEASE_APPROVAL_OTP_INVALID"});return;}
-    client=await pool().connect();
+    client=await connectReleasePool();
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     const {email,role}=await lockCurrentOwner(client,req);
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email+":"+TARGET.purpose]);

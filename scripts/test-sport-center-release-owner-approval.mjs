@@ -24,7 +24,8 @@ test("release approval is default-off and strictly DEV gated",()=>{
  assert.match(route,/RELEASE_APPROVAL_PROD_DATABASE_FORBIDDEN/);
  assert.match(route,/normalizeReleaseDevDsn\(raw\)/);
  assert.match(route,/aws-1-ap-southeast-2\.pooler\.supabase\.com/);
- assert.match(route,/ssl: \{ rejectUnauthorized: true \}/);
+ assert.match(route,/ssl: \{ ca: readFileSync\([^}]+rejectUnauthorized: true \}/);
+ assert.match(route,/SET ROLE sc_release_approval_dev/);
  assert.doesNotMatch(route,/rejectUnauthorized:\s*false/);
  assert.match(route,/REQUIRED_SCHEMA_COLUMNS/);
  assert.match(route,/parseReleaseApprovalTestDsn/);
@@ -48,7 +49,7 @@ test("DEV database parser rejects all connection-string overrides",()=>{
 test("approval target is immutable and bound to PR 915 SHA",()=>{
  assert.match(route,/Travelintrips\/Sport-Center-Admin/);
  assert.match(route,/pullRequest: 915/);
- assert.match(route,/ffc291c072556209f07e1d5bfaa1d572a213c769/);
+ assert.match(route,/a1ff588f06c78cd87ed3f0d045f9b4533c695809/);
  assert.match(route,/TARGET\.purpose/);
  assert.doesNotMatch(route,/req\.body\?\.(repository|pullRequest|headSha)/);
 });
@@ -57,7 +58,9 @@ test("only current Owner can request and verify purpose-bound email OTP",()=>{
  assert.match(route,/verifyReleaseSession\(rawToken\)/);
  assert.match(route,/timingSafeEqual\(/);
  assert.doesNotMatch(route,/from "\.\.\/lib\/auth"/);
- assert.match(route,/SELECT role::text AS role,account_status FROM sport_center\.users/);
+ assert.match(route,/SELECT s\.role::text AS role,s\.account_status FROM sport_center\.users s JOIN public\.users p/);
+ assert.match(route,/p.role='super_admin' AND p.system_role='super_admin'/);
+ assert.match(realPg,/linked global Super Admin is required/);
  assert.doesNotMatch(route,/roleMiddleware/);
  assert.match(route,/account_status/);
  assert.match(route,/sport_center\.users/);
@@ -145,9 +148,11 @@ test("verified OTP creates a SHA-bound approval receipt, not an executor",()=>{
 test("outer route, Owner-only guard and exact DEV host are enforced",()=>{
  assert.match(index,/sportCenterReleaseOwnerApprovalRouter/);
  assert.match(app,/\/admin\/release-approval/);
- assert.match(app,/getCurrentRole\(\) !== "owner"/);
+ assert.match(app,/\["owner","admin"\]\.includes\(getCurrentRole\(\)/);
  assert.match(app,/dev\.cstlogistic\.co\.id/);
- assert.match(nav,/item\.href !== "\/admin\/release-approval" \|\| \(user\?\.role === "owner" && isReleaseApprovalDevHost\)/);
+ assert.match(nav,/item\.href !== "\/admin\/release-approval" \|\| \(releaseApprovalSession\?\.eligible === true && isReleaseApprovalDevHost\)/);
+ assert.match(page,/session-check/);
+ assert.match(page,/targetMatches\(result.target\)/);
  assert.match(nav,/window\.location\.port === "8443"/);
  assert.match(page,/\/admin\/release-approval\/otp\/request/);
  assert.match(page,/\/admin\/release-approval\/otp\/verify/);

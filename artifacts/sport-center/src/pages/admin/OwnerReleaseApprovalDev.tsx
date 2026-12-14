@@ -1,19 +1,25 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { getToken } from "@/lib/auth";
 
-const API = import.meta.env.VITE_API_BASE_URL ?? "/api";
+const API = "/api";
 const TARGET = {
   repository: "Travelintrips/Sport-Center-Admin",
   pullRequest: 915,
-  headSha: "ffc291c072556209f07e1d5bfaa1d572a213c769",
+  headSha: "a1ff588f06c78cd87ed3f0d045f9b4533c695809",
   environment: "production",
 };
 type Stage = "ready" | "otp_sent" | "approved";
-type Result = {status?:string;code?:string;approvalId?:string;releaseReference?:string};
+type Result = {status?:string;code?:string;approvalId?:string;releaseReference?:string;target?:typeof TARGET};
+function targetMatches(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const target = value as Partial<typeof TARGET>;
+  return target.repository === TARGET.repository && target.pullRequest === TARGET.pullRequest &&
+    target.headSha === TARGET.headSha && target.environment === TARGET.environment;
+}
 async function post(path:string,body:Record<string,unknown>):Promise<Result>{
   const response=await fetch(API+path,{method:"POST",headers:{Authorization:"Bearer "+getToken(),"Content-Type":"application/json"},body:JSON.stringify(body)});
   const data:Result=await response.json().catch(()=>({}));
@@ -28,29 +34,47 @@ export default function OwnerReleaseApprovalDev(){
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
   const [message,setMessage]=useState("");
+  const [eligible,setEligible]=useState(false);
+  const hostname=window.location.hostname.toLowerCase();
+  const isDev=hostname==="localhost"||hostname==="127.0.0.1"||(hostname==="dev.cstlogistic.co.id"&&window.location.port==="8443");
+  useEffect(()=>{
+    if(!isDev)return;
+    const controller=new AbortController();
+    setEligible(false);
+    void (async()=>{
+      try {
+        const response=await fetch(API+"/admin/release-approval/session-check",{headers:{Authorization:"Bearer "+getToken()},cache:"no-store",signal:controller.signal});
+        const data=await response.json();
+        if(controller.signal.aborted)return;
+        if(!response.ok||data.eligible!==true||!targetMatches(data.target))throw new Error("RELEASE_APPROVAL_SESSION_OR_TARGET_DENIED");
+        setEligible(true);
+      } catch(e){if(!controller.signal.aborted)setError(e instanceof Error?e.message:"SESSION_CHECK_FAILED");}
+    })();
+    return ()=>controller.abort();
+  },[isDev]);
   async function requestOtp(){
+    if(!eligible)return;
     setBusy(true);setError("");setMessage("");
     try{
       const result=await post("/admin/release-approval/otp/request",{});
-      if(result.status!=="otp_sent")throw new Error("OTP_NOT_CONFIRMED");
+      if(result.status!=="otp_sent"||!targetMatches(result.target))throw new Error("OTP_NOT_CONFIRMED");
       setStage("otp_sent");setOtp("");
       setMessage("OTP release khusus telah dikirim ke email Owner yang tersimpan. Berlaku 5 menit.");
     }catch(e){setError(e instanceof Error?e.message:"REQUEST_FAILED");}
     finally{setBusy(false);}
   }
   async function verifyOtp(){
+    if(!eligible)return;
     if(!/^\d{6}$/.test(otp)){setError("Masukkan OTP enam digit.");return;}
     setBusy(true);setError("");setMessage("");
     try{
       const result=await post("/admin/release-approval/otp/verify",{code:otp});
-      if(result.status!=="approved"||typeof result.approvalId!=="string"||!/^\d+$/.test(result.approvalId)||!result.releaseReference)throw new Error("APPROVAL_RECEIPT_MISSING");
+      if(result.status!=="approved"||!targetMatches(result.target)||typeof result.approvalId!=="string"||!/^\d+$/.test(result.approvalId)||!result.releaseReference)throw new Error("APPROVAL_RECEIPT_MISSING");
       setApprovalId(result.approvalId);setReference(result.releaseReference);setStage("approved");setOtp("");
       setMessage("Persetujuan Owner tercatat untuk SHA yang ditampilkan. Ini belum menjalankan merge atau deployment.");
     }catch(e){setError(e instanceof Error?e.message:"VERIFY_FAILED");}
     finally{setBusy(false);}
   }
-  const hostname=window.location.hostname.toLowerCase();
-  const isDev=hostname==="localhost"||hostname==="127.0.0.1"||(hostname==="dev.cstlogistic.co.id"&&window.location.port==="8443");
   if(!isDev)return <Card><CardHeader><CardTitle>Owner Release Approval — DEV only</CardTitle></CardHeader><CardContent>Halaman persetujuan release hanya tersedia pada domain DEV.</CardContent></Card>;
   return <div className="max-w-3xl space-y-4">
     <Card>
@@ -63,8 +87,8 @@ export default function OwnerReleaseApprovalDev(){
           <div><dt className="text-muted-foreground">Commit SHA</dt><dd className="break-all font-mono text-xs">{TARGET.headSha}</dd></div>
           <div><dt className="text-muted-foreground">Target</dt><dd className="font-medium">PROD (approval record only)</dd></div>
         </dl>
-        {stage==="ready"&&<Button onClick={requestOtp} disabled={busy}>{busy?"Mengirim...":"1. Kirim OTP Owner"}</Button>}
-        {stage==="otp_sent"&&<div className="space-y-2">
+        {eligible&&stage==="ready"&&<Button onClick={requestOtp} disabled={busy}>{busy?"Mengirim...":"1. Kirim OTP Owner"}</Button>}
+        {eligible&&stage==="otp_sent"&&<div className="space-y-2">
           <Label htmlFor="release-owner-otp">OTP email khusus release</Label>
           <Input id="release-owner-otp" value={otp} onChange={e=>setOtp(e.target.value.replace(/\D/g,"").slice(0,6))} inputMode="numeric" autoComplete="one-time-code" type="password" maxLength={6}/>
           <div className="flex flex-wrap gap-2"><Button onClick={verifyOtp} disabled={busy||!/^\d{6}$/.test(otp)}>{busy?"Memverifikasi...":"2. Verifikasi OTP"}</Button><Button variant="outline" onClick={requestOtp} disabled={busy}>Kirim ulang OTP</Button></div>

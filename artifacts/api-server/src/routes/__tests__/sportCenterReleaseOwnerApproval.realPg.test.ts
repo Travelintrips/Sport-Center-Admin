@@ -82,15 +82,16 @@ let normalizeReleaseDevDsn: (raw: string) => string;
 
 let ownsSportCenterSchema = false;
 let ownsUsersTable = false;
+let ownsGlobalUsersTable = false;
 let ownsOtpTable = false;
 let ownsApprovalTable = false;
 
 beforeAll(async () => {
   pool = new Pool({ ...fixtureConfig, max: 2 });
   const existing = await pool.query(
-    "SELECT to_regnamespace('sport_center') IS NOT NULL AS sport_center_schema,to_regclass('public.bizportal_email_otp_codes') IS NOT NULL AS otp_table,to_regclass('public.approval_requests') IS NOT NULL AS approval_table",
+    "SELECT to_regnamespace('sport_center') IS NOT NULL AS sport_center_schema,to_regclass('public.users') IS NOT NULL AS global_users_table,to_regclass('public.bizportal_email_otp_codes') IS NOT NULL AS otp_table,to_regclass('public.approval_requests') IS NOT NULL AS approval_table",
   );
-  if (existing.rows[0]?.sport_center_schema || existing.rows[0]?.otp_table || existing.rows[0]?.approval_table) {
+  if (existing.rows[0]?.sport_center_schema || existing.rows[0]?.global_users_table || existing.rows[0]?.otp_table || existing.rows[0]?.approval_table) {
     throw new Error("RELEASE_APPROVAL_FIXTURE_DATABASE_NOT_EMPTY");
   }
   await pool.query("CREATE SCHEMA sport_center");
@@ -98,6 +99,10 @@ beforeAll(async () => {
   await pool.query("CREATE TABLE sport_center.users(id integer PRIMARY KEY,email text NOT NULL,role text NOT NULL,account_status text NOT NULL)");
   ownsUsersTable = true;
   await pool.query("INSERT INTO sport_center.users VALUES(1,'owner-test@example.invalid','owner','active'),(2,'admin-test@example.invalid','admin','active'),(3,'owner2-test@example.invalid','owner','active')");
+  await pool.query("CREATE TABLE public.users(id integer PRIMARY KEY,email text NOT NULL,role text NOT NULL,system_role text NOT NULL,is_active boolean NOT NULL,status text NOT NULL,company_id integer)");
+  ownsGlobalUsersTable = true;
+  // Two synthetic global principals deliberately exercise the cross-owner contention fixture.
+  await pool.query("INSERT INTO public.users VALUES(1,'owner-test@example.invalid','super_admin','super_admin',true,'active',NULL),(2,'admin-test@example.invalid','admin','admin',true,'active',1),(3,'owner2-test@example.invalid','super_admin','super_admin',true,'active',NULL)");
   await pool.query("CREATE TABLE public.bizportal_email_otp_codes(id bigserial PRIMARY KEY,email text NOT NULL,request_ip text,purpose text NOT NULL,code_hash text,attempts integer NOT NULL DEFAULT 0,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),verified_at timestamptz)");
   ownsOtpTable = true;
   await pool.query("CREATE TABLE public.approval_requests(id bigserial PRIMARY KEY,company_id integer NOT NULL,module text NOT NULL,doc_type text NOT NULL,doc_id integer NOT NULL,doc_number text NOT NULL,requested_by text NOT NULL,status text NOT NULL,approved_by text NOT NULL,approved_at timestamptz NOT NULL,approver_role text NOT NULL,approval_type text NOT NULL,metadata jsonb NOT NULL,decided_by text NOT NULL,decided_at timestamptz NOT NULL)");
@@ -145,6 +150,7 @@ afterAll(async () => {
   try {
     await cleanup(ownsApprovalTable, "DROP TABLE public.approval_requests RESTRICT");
     await cleanup(ownsOtpTable, "DROP TABLE public.bizportal_email_otp_codes RESTRICT");
+    await cleanup(ownsGlobalUsersTable, "DROP TABLE public.users RESTRICT");
     await cleanup(ownsUsersTable, "DROP TABLE sport_center.users RESTRICT");
     await cleanup(ownsSportCenterSchema, "DROP SCHEMA sport_center RESTRICT");
   } finally {
@@ -163,6 +169,36 @@ test("standard Owner test sessions are issued by the production auth createToken
     .set("Authorization", "Bearer " + createIssuedToken!(1,"owner"));
   expect(response.status).toBe(200);
   expect(response.body.target.pullRequest).toBe(915);
+});
+
+test("linked global Super Admin is required even for a Sport Center Owner or admin session", async () => {
+  const check = (token: string) => request.get("/admin/release-approval/session-check").set("Authorization", "Bearer " + token);
+  const target = (token: string) => request.get("/admin/release-approval/target").set("Authorization", "Bearer " + token);
+  expect((await check(owner)).body.eligible).toBe(true);
+  expect((await check(admin)).body.eligible).toBe(false);
+  expect((await target(admin)).status).toBe(403);
+  expect((await check(session(1,"admin"))).body.eligible).toBe(false);
+  try {
+    await pool.query("UPDATE public.users SET is_active=false WHERE id=1");
+    expect((await check(owner)).body.eligible).toBe(false);
+    expect((await target(owner)).status).toBe(403);
+    expect((await request.post("/admin/release-approval/otp/request").set("Authorization", "Bearer " + owner).send({})).status).toBe(403);
+    await pool.query("UPDATE public.users SET is_active=true WHERE id=1");
+    await pool.query("UPDATE sport_center.users SET role='admin' WHERE id=1");
+    const linkedAdmin = session(1,"admin");
+    expect((await check(linkedAdmin)).body.eligible).toBe(true);
+    expect((await target(linkedAdmin)).status).toBe(200);
+    expect((await target(owner)).status).toBe(403);
+    await pool.query("INSERT INTO public.users VALUES(4,'owner-test@example.invalid','super_admin','super_admin',true,'active',NULL)");
+    expect((await check(linkedAdmin)).body.eligible).toBe(false);
+    expect((await target(linkedAdmin)).status).toBe(403);
+  } finally {
+    await pool.query("DELETE FROM public.users WHERE id=4");
+    await pool.query("UPDATE public.users SET is_active=true WHERE id=1");
+    await pool.query("UPDATE sport_center.users SET role='owner' WHERE id=1");
+  }
+  expect((await pool.query("SELECT id FROM public.approval_requests")).rows).toHaveLength(0);
+  expect((await pool.query("SELECT id FROM public.bizportal_email_otp_codes")).rows).toHaveLength(0);
 });
 
 test("DEV DSN parser pins the actual project and rejects libpq query overrides", () => {
@@ -207,7 +243,7 @@ test("Owner OTP route emails code and commits SHA-bound receipt in isolated Post
   expect(verified.status).toBe(200);
   expect(verified.body.status).toBe("approved");
   expect(verified.body.target.pullRequest).toBe(915);
-  expect(verified.body.target.headSha).toBe("ffc291c072556209f07e1d5bfaa1d572a213c769");
+  expect(verified.body.target.headSha).toBe("a1ff588f06c78cd87ed3f0d045f9b4533c695809");
   expect(typeof verified.body.approvalId).toBe("string");
   expect(verified.body.approvalId).toMatch(/^\d+$/);
   expect(verified.body.releaseReference).toBe("approval_requests:" + verified.body.approvalId);
@@ -223,7 +259,7 @@ test("Owner OTP route emails code and commits SHA-bound receipt in isolated Post
   expect(receipt.rows[0].approver_role).toBe("owner");
   expect(receipt.rows[0].approval_type).toBe("signed_email_otp");
   expect(receipt.rows[0].metadata.repository).toBe("Travelintrips/Sport-Center-Admin");
-  expect(receipt.rows[0].metadata.head_sha).toBe("ffc291c072556209f07e1d5bfaa1d572a213c769");
+  expect(receipt.rows[0].metadata.head_sha).toBe("a1ff588f06c78cd87ed3f0d045f9b4533c695809");
   expect(Date.parse(receipt.rows[0].metadata.expires_at_utc)).toBeGreaterThan(Date.now());
   expect(Date.parse(receipt.rows[0].metadata.expires_at_utc)-Date.parse(otp.rows[0].verified_at_utc)).toBe(30*60*1000);
   expect((await request.post("/admin/release-approval/execute").set("Authorization", "Bearer " + owner).send({})).status).toBe(404);
@@ -241,7 +277,7 @@ test("concurrent approvals remain single-receipt under a REPEATABLE READ databas
   let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
-    await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["release-target:Travelintrips/Sport-Center-Admin:915:ffc291c072556209f07e1d5bfaa1d572a213c769"]);
+    await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["release-target:Travelintrips/Sport-Center-Admin:915:a1ff588f06c78cd87ed3f0d045f9b4533c695809"]);
     const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
     pending = Promise.allSettled([
       request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: firstCode }),
@@ -470,7 +506,7 @@ test("fourth OTP request within ten minutes is rate limited even without a creat
 
 test("expired unverified OTP hashes are cleared by bounded opportunistic cleanup", async () => {
   await pool.query(
-    "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at) VALUES('owner-test@example.invalid','test','sport-center-release:Travelintrips/Sport-Center-Admin:915:ffc291c072556209f07e1d5bfaa1d572a213c769',repeat('a',64),0,clock_timestamp()-interval '1 minute')",
+    "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at) VALUES('owner-test@example.invalid','test','sport-center-release:Travelintrips/Sport-Center-Admin:915:a1ff588f06c78cd87ed3f0d045f9b4533c695809',repeat('a',64),0,clock_timestamp()-interval '1 minute')",
   );
   const before = await pool.query("SELECT code_hash FROM public.bizportal_email_otp_codes");
   expect(before.rows[0].code_hash).not.toBeNull();

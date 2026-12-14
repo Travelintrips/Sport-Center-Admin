@@ -177,6 +177,18 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
     }
   });
 
+  const { data: releaseApprovalSession } = useQuery<{eligible:boolean}>({
+    queryKey: ["release-approval-eligibility",user?.id],
+    enabled: isReleaseApprovalDevHost && ["owner","admin"].includes(String(user?.role)),
+    queryFn: async () => {
+      const response = await fetch("/api/admin/release-approval/session-check",{headers:{Authorization:"Bearer "+getToken()},cache:"no-store"});
+      if(!response.ok)return {eligible:false};
+      const data=await response.json();
+      return {eligible:data.eligible===true};
+    },
+    retry:false,
+    staleTime:0,
+  });
   const { data: healthData } = useQuery<HealthSummary>({
     queryKey: ["system-connections-health"],
     queryFn: fetchHealthSummary,
@@ -336,7 +348,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
                 <div className="space-y-0.5">
                   {group.items.filter((item) =>
                     (item.href !== "/admin/user-roles" || String(user?.role) === "owner" || user?.role === "super_admin") &&
-                    (item.href !== "/admin/release-approval" || (user?.role === "owner" && isReleaseApprovalDevHost))
+                    (item.href !== "/admin/release-approval" || (releaseApprovalSession?.eligible === true && isReleaseApprovalDevHost))
                   ).map((item) => {
                     const isActive = location === item.href || (location === "/admin" && item.href === "/admin/dashboard");
                     const Icon = item.icon;

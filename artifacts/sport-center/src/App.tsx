@@ -203,7 +203,7 @@ function AdminRouter() {
       const hostname = window.location.hostname.toLowerCase();
       const isApprovedDevHost = hostname === "localhost" || hostname === "127.0.0.1" ||
         (hostname === "dev.cstlogistic.co.id" && window.location.port === "8443");
-      if (getCurrentRole() !== "owner" || !isApprovedDevHost) return <NotFound />;
+      if (!["owner","admin"].includes(getCurrentRole() ?? "") || !isApprovedDevHost) return <NotFound />;
       return <AdminOwnerReleaseApprovalDev />;
     }
     if (location === "/admin/corporate-subscriptions") return <AdminCorporateSubscriptions />;
