@@ -1,6 +1,7 @@
 import { jest, beforeAll, afterAll, beforeEach, describe, test, expect } from "@jest/globals";
 import { getTableConfig, PgDialect } from "drizzle-orm/pg-core";
 import { SQL } from "drizzle-orm";
+import { readFileSync } from "node:fs";
 import {
   pool, facilitiesTable, bookingsTable, bookingHistoryTable,
   bookingGroupsTable, blockedSchedulesTable, paymentsTable,
@@ -231,6 +232,74 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       "SELECT total_payment FROM sport_center.booking_groups WHERE group_ref=$1", [groupRef],
     );
     expect(Number(again.rows[0].total_payment)).toBe(1_333_200);
+  });
+
+  test("SC934: exact provisioning SQL preserves RLS and grants only the direct disposable writer read scope", async () => {
+    // All roles and rows below are synthetic disposable-DB fixtures; rollback everything.
+    const url = new URL(isolatedUrl!);
+    if (url.hostname !== "127.0.0.1" || url.port !== "55444" ||
+        url.pathname !== "/multifacility_checkout_isolated" || url.search || url.hash) {
+      throw new Error("SC934_DISPOSABLE_TEST_URL_REQUIRED");
+    }
+    const sql = readFileSync(new URL("../../../../../scripts/sql/sc934-dev-blocked-schedules-read-scope.sql", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    expect(sql.match(/^BEGIN;$/gm)).toHaveLength(1);
+    expect(sql.match(/^COMMIT;$/gm)).toHaveLength(1);
+    expect(sql.trimEnd().endsWith("COMMIT;")).toBe(true);
+    const statements = sql.replace(/^BEGIN;$/m, "").replace(/COMMIT;\s*$/, "");
+    const client = await pool.connect();
+    let transaction = false;
+    try {
+      const identity = (await client.query("SELECT current_database() AS db, current_user AS actor, session_user AS login")).rows[0];
+      expect(identity).toEqual({ db: "multifacility_checkout_isolated", actor: "postgres", login: "postgres" });
+      const preexisting = (await client.query("SELECT count(*)::int AS n FROM pg_roles WHERE rolname = ANY($1::text[])",
+        [["sport_center_app", "sc_booking_dev_737", "sc_booking_dev_writer", "sc934_fixture_outsider"]])).rows[0].n;
+      expect(preexisting).toBe(0);
+      await client.query("BEGIN");
+      transaction = true;
+      await client.query("CREATE ROLE sport_center_app NOLOGIN; CREATE ROLE sc_booking_dev_737 LOGIN; CREATE ROLE sc_booking_dev_writer LOGIN; CREATE ROLE sc934_fixture_outsider NOLOGIN");
+      await client.query("GRANT USAGE ON SCHEMA sport_center TO sc_booking_dev_writer, sc934_fixture_outsider");
+      await client.query("ALTER TABLE sport_center.blocked_schedules ENABLE ROW LEVEL SECURITY");
+      await client.query("INSERT INTO sport_center.blocked_schedules (facility_id,date,start_time,end_time,reason) VALUES (5,'2099-01-01','10:30','11:30','SC934 synthetic block')");
+      await client.query("SAVEPOINT baseline_drift");
+      await client.query("ALTER TABLE sport_center.blocked_schedules ADD COLUMN fixture_drift text");
+      await expect(client.query(statements)).rejects.toMatchObject({ message: "SC934_REVIEW_BASELINE_CHANGED" });
+      await client.query("ROLLBACK TO SAVEPOINT baseline_drift");
+      await client.query("RELEASE SAVEPOINT baseline_drift");
+      await client.query(statements);
+      await client.query("SET LOCAL SESSION AUTHORIZATION sc_booking_dev_writer");
+      const selected = "SELECT id,facility_id,date,start_time,end_time,reason,created_at FROM sport_center.blocked_schedules";
+      const rows = (await client.query(selected)).rows;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ facility_id: 5, reason: "SC934 synthetic block" });
+      for (const denied of [
+        "INSERT INTO sport_center.blocked_schedules (facility_id,date,start_time,end_time,reason) VALUES (5,'2099-01-01','12:00','13:00','denied')",
+        "UPDATE sport_center.blocked_schedules SET reason='denied'",
+        "DELETE FROM sport_center.blocked_schedules",
+      ]) {
+        await client.query("SAVEPOINT denied_write");
+        await expect(client.query(denied)).rejects.toMatchObject({ code: "42501" });
+        await client.query("ROLLBACK TO SAVEPOINT denied_write");
+        await client.query("RELEASE SAVEPOINT denied_write");
+      }
+      await client.query("RESET SESSION AUTHORIZATION");
+      await client.query("ALTER TABLE sport_center.blocked_schedules ADD COLUMN fixture_future text");
+      await client.query("SET LOCAL SESSION AUTHORIZATION sc_booking_dev_writer");
+      await client.query("SAVEPOINT future_column");
+      await expect(client.query("SELECT fixture_future FROM sport_center.blocked_schedules")).rejects.toMatchObject({ code: "42501" });
+      await client.query("ROLLBACK TO SAVEPOINT future_column");
+      await client.query("RELEASE SAVEPOINT future_column");
+      await client.query("RESET SESSION AUTHORIZATION");
+      // Inherited rights alone must not see the rows under another session identity.
+      await client.query("GRANT sc_booking_dev_writer TO sc934_fixture_outsider");
+      await client.query("SET LOCAL SESSION AUTHORIZATION sc934_fixture_outsider");
+      await client.query("SET LOCAL ROLE sc_booking_dev_writer");
+      expect((await client.query(selected)).rows).toEqual([]);
+    } finally {
+      if (transaction) await client.query("ROLLBACK");
+      client.release(true);
+    }
+    const state = (await pool.query("SELECT (SELECT count(*)::int FROM pg_roles WHERE rolname IN ('sport_center_app','sc_booking_dev_737','sc_booking_dev_writer','sc934_fixture_outsider')) AS roles, (SELECT count(*)::int FROM pg_policy WHERE polrelid='sport_center.blocked_schedules'::regclass) AS policies, (SELECT count(*)::int FROM sport_center.blocked_schedules) AS blocks")).rows[0];
+    expect(state).toEqual({ roles: 0, policies: 0, blocks: 0 });
   });
 
   test("Corporate fee is rejected once any booking is billed, without partial writes", async () => {
