@@ -8,3 +8,14 @@ The ordinary renewal endpoint does not support safe historical allocation. Do no
 
 ## Actual canonical trigger constraints (read-only PROD inspection, 14 Dec)
 `sport_center.sync_membership_payment_to_canonical()` is AFTER INSERT/UPDATE confirmed and requires exactly one existing booking linked to the membership payment, a unique Owner-approved facility/company mapping, and a unique active settlement configuration. The trigger sets canonical `paid_at` from `confirmed_at` (not `payment_date`) and creates/updates a confirmed `sport_payments` record that can generate accounting entries. A naive backdated insert can therefore post a new duplicate financial receipt or fail due to missing booking; a safe one-time administrative correction must establish the historical booking first under row locks, bind the existing merchant QRIS exactly once, and verify the journal/outbox/public projection before commit. Ordinary `finalizeAdminGymPayment()` also pushes bank mutations and queues X904 entitlement events and must not be reused blindly for historical correction.
+
+## Proof object integrity snapshot (retrieved from the stored public bucket, 14 Dec 2026)
+
+| Payment | SHA-256 of uploaded image bytes |
+|---|---|
+| #36 | `d1ba94a57c1a26fb26a2e35501871820451d0499644ef93e029bf8280910d46d` |
+| #46 | `b24b6b48be69e2cdc1a8b0611ddb22f7f7e909417ebdd6fb72c5047ed9cb2169` |
+| #51 | `c7c5f2dbd52fa7e8744372acd2705e6459e3ebeb9d3c738501734253052625b1` |
+| #75 | `6d225a5d82d3289ffa84ba4247cd0a4c31b40426a72019e760962ef1087af69e` |
+
+The #46 and #51 *image files differ*, but visual inspection established the same underlying QRIS payment reference `609086145850`; SHA differences alone are not evidence of independent payments. Re-fetch and compare these image checksums immediately before any historical amendment, and require a human reviewer to verify the reference in the saved image. These are evidence integrity anchors, not merchant settlement confirmation.
