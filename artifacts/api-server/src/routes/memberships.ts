@@ -30,6 +30,7 @@ import { uploadFile, BUCKETS } from "../lib/storage";
 import { isWithinGymGracePeriod, resolveGymRenewalStart } from "../services/gymMembershipEntitlement";
 import { x904PaymentConfirmedEventKey } from "../services/x904AutomationDecision";
 import { bayuEvidenceFingerprint } from "../../scripts/bayu-review-snapshot.mjs";
+import { buildBayuCorrectionPreview } from "../../scripts/bayu-correction-preview.mjs";
 import { chooseThreeDigitX904Pin } from "../lib/x904NewMemberPin";
 
 const router = Router();
@@ -1035,6 +1036,20 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     // The digest binds the reviewer to a concrete immutable *reading* of
     // payment periods, journal, bank claim and candidate state. It does NOT
     // authorize financial posting and is not an Owner OTP receipt.
+    const correctionPreview = sourceReady && journalExact && reversalCount===0
+      ? buildBayuCorrectionPreview({
+          membershipId,
+          payments:[
+            {id:46,status:String(p46.status),start:String(p46.period_start),end:String(p46.period_end)},
+            {id:51,status:String(p51.status),start:String(p51.period_start),end:String(p51.period_end)},
+            {id:75,status:String(p75.status),start:String(p75.period_start),end:String(p75.period_end)},
+          ],
+          journal:{id:1128,status:String(check.journal_status),
+            gross:Number(check.journal_gross),revenue:Number(check.journal_revenue),
+            vat:Number(check.journal_tax)},
+          reversalCount,
+        })
+      : null;
     const reviewFingerprint=bayuEvidenceFingerprint({
       membershipId,
       payment46:{id:46,status:String(p46?.status??"missing"),start:String(p46?.period_start??""),
@@ -1055,6 +1070,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       return {
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
       decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",
+      correctionPreview, correctionPreviewIsExecutable:false,
       sourceState:sourceReady?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
       originalJournal:journalExact?"VERIFIED":"DRIFT_REVIEW_REQUIRED",
       journalReversal:reversalCount===0?"MISSING":reversalCount===1?"PRESENT_VERIFY_ACCOUNTS":"DUPLICATE",
