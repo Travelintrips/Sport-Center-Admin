@@ -130,6 +130,11 @@ jobs:
       - name: Verify real DEV Gym X904 RLS checkout policy parity (read-only)
         run: pnpm --filter @workspace/api-server exec node scripts/verify-dev-x904-checkout-rls.mjs
 
+      - name: Verify shared DEV SQL integrity before merge (read-only)
+        env:
+          PARITY_TARGET: DEV
+        run: pnpm --filter @workspace/scripts run shared-dev:integrity:verify
+
       - name: Verify Gym X904 admin isolation and navigation
         run: node scripts/verify-gym-x904-admin-contract.mjs
 

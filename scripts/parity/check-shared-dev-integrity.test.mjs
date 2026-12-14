@@ -12,6 +12,7 @@ import {
   readSharedDevSnapshot,
   reviewedDevMigration,
   validateDevTarget,
+  createSharedDevIntegrityClientConfig,
   verifySharedDevIntegrity,
 } from "./check-shared-dev-integrity.mjs";
 
@@ -382,23 +383,26 @@ test("accepts only the pinned DEV host/reference and normalizes pooler session p
   }
 });
 
-for (const sslmode of ["require", "verify-ca", "verify-full"]) {
-  test("approved sslmode=" + sslmode + " preserves the DEV authority and readonly options in installed pg", () => {
-    const connectionString = validateDevTarget({
-      ...devEnv(), SUPABASE_DATABASE_URL_DEV: devEnv().SUPABASE_DATABASE_URL_DEV + "?sslmode=" + sslmode,
-    });
-    assert.equal(new URL(connectionString).searchParams.get("sslmode"), sslmode);
-    // Constructor only: validate pg's own URL parsing without any network connection.
-    const client = new pg.Client({
-      connectionString,
-      options: "-c default_transaction_read_only=on",
-      ssl: {rejectUnauthorized: false},
-    });
+for (const sslmode of ["", "require", "verify-ca", "verify-full"]) {
+  test("approved DEV SSL intent " + (sslmode || "(default)") + " preserves target, readonly and verified CA in installed pg", () => {
+    const env = {
+      ...devEnv(),
+      SUPABASE_DATABASE_URL_DEV: devEnv().SUPABASE_DATABASE_URL_DEV +
+        (sslmode ? "?sslmode=" + sslmode : ""),
+    };
+    const config = createSharedDevIntegrityClientConfig(env);
+    assert.equal(new URL(config.connectionString).search, "");
+    assert.equal(config.ssl.rejectUnauthorized, true);
+    assert.match(config.ssl.ca, /-----BEGIN CERTIFICATE-----/);
+    // Constructor only: no network connection.
+    const client = new pg.Client(config);
     assert.equal(client.connectionParameters.host, "aws-0-ap-southeast-1.pooler.supabase.com");
     assert.equal(client.connectionParameters.user, "postgres." + devRef);
     assert.equal(client.connectionParameters.port, 5432);
     assert.equal(client.connectionParameters.database, "postgres");
     assert.equal(client.connectionParameters.options, "-c default_transaction_read_only=on");
+    assert.equal(client.connectionParameters.ssl.rejectUnauthorized, true);
+    assert.equal(client.connectionParameters.ssl.ca, config.ssl.ca);
   });
 }
 
@@ -496,6 +500,8 @@ test("current PR912 definition parity writes explicit held migration and release
     assert.equal(configs.length, 1);
     assert.equal(new URL(configs[0].connectionString).port, "5432");
     assert.match(configs[0].options, /default_transaction_read_only=on/);
+    assert.equal(configs[0].ssl.rejectUnauthorized, true);
+    assert.match(configs[0].ssl.ca, /-----BEGIN CERTIFICATE-----/);
     assert.equal(state.connected, 1);
     assert.equal(state.ended, 1);
     const output = readFileSync(files.output, "utf8");
