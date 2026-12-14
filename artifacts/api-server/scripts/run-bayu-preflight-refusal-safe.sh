@@ -20,7 +20,7 @@ docker exec "$container" psql -U postgres -d bayu_preflight_ci -v ON_ERROR_STOP=
  CREATE TABLE sport_center.operator_sentinel(id integer PRIMARY KEY);
  INSERT INTO sport_center.operator_sentinel VALUES(1);" >/dev/null
 export NODE_ENV=test NODE_OPTIONS=--experimental-vm-modules
-export BAYU_PREFLIGHT_REALPG_TEST_URL="postgresql://postgres:${qa_password}@127.0.0.1:55486/bayu_preflight_ci"
+export BAYU_PREFLIGHT_REALPG_TEST_URL="$(printf 'postgresql://postgres:%s@127.0.0.1:55486/bayu_preflight_ci' "$qa_password")"
 out=$(mktemp)
 trap 'rm -f "$out"; cleanup' EXIT
 if npx --yes pnpm@10.33.0 --filter @workspace/api-server exec jest --runInBand --runTestsByPath src/routes/__tests__/bayuHistoricalPreflight.realPg.test.ts >"$out" 2>&1; then
