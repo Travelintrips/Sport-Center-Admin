@@ -948,7 +948,9 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     const snapshot=await db.transaction(async(tx)=>{
       await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
       const rows=await tx.execute(sql`
-      SELECT p.id,p.period_start,p.period_end,p.status,
+      SELECT p.id,p.period_start,p.period_end,p.status,p.payment_proof_url,
+             sp.id AS canonical_payment_id,sp.booking_id AS canonical_booking_id,
+             (SELECT MIN(sb.id) FROM sport_center.sport_bookings sb WHERE sb.membership_payment_id=p.id) AS source_booking_id,
              sp.settlement_status,
              EXISTS (SELECT 1 FROM sport_center.accounting_journals j
                       WHERE j.reversal_of_id=1128) AS duplicate_journal_reversed,
@@ -966,7 +968,13 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       && p51?.status==="confirmed" && p51?.settlement_status==="unsettled"
       && p75?.status==="confirmed" && p75?.settlement_status==="settled"
       && p51?.period_start==="2026-10-09" && p51?.period_end==="2026-11-09"
-      && p75?.period_start==="2026-11-10" && p75?.period_end==="2026-12-10";
+      && p75?.period_start==="2026-11-10" && p75?.period_end==="2026-12-10"
+      && Number(p46?.canonical_payment_id)===530 && Number(p46?.canonical_booking_id)===758
+      && Number(p46?.source_booking_id)===758
+      && Number(p51?.canonical_payment_id)===540 && Number(p51?.canonical_booking_id)===791
+      && Number(p51?.source_booking_id)===791
+      && Number(p75?.canonical_payment_id)===731 && Number(p75?.canonical_booking_id)===1347
+      && Number(p75?.source_booking_id)===1347;
     // Independently check source accounting and source-specific bank claim.
     // No automatic reconciliation follows from near-identical timestamps.
     const checks=await tx.execute(sql`
@@ -977,6 +985,9 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
            AND credit_revenue_amount=270270.27 AND credit_ppn_amount=29729.73)
           AS original_journal_count,
         (SELECT status FROM sport_center.accounting_journals WHERE id=1128) AS journal_status,
+        (SELECT booking_id FROM sport_center.accounting_journals WHERE id=1128) AS journal_booking_id,
+        (SELECT payment_id FROM sport_center.accounting_journals WHERE id=1128) AS journal_payment_id,
+        (SELECT is_reversal FROM sport_center.accounting_journals WHERE id=1128) AS journal_is_reversal,
         (SELECT debit_amount FROM sport_center.accounting_journals WHERE id=1128) AS journal_gross,
         (SELECT credit_revenue_amount FROM sport_center.accounting_journals WHERE id=1128) AS journal_revenue,
         (SELECT credit_ppn_amount FROM sport_center.accounting_journals WHERE id=1128) AS journal_tax,
@@ -985,6 +996,9 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
         (SELECT COUNT(*) FROM sport_center.bank_mutations
          WHERE matched_order_id=1347 AND credit_amount=300000
            AND provider_order_id='SC-MBP-75') AS october_bank_claim_count,
+        (SELECT MIN(id) FROM sport_center.bank_mutations
+         WHERE matched_order_id=1347 AND credit_amount=300000
+           AND provider_order_id='SC-MBP-75') AS october_bank_claim_id,
         (SELECT COUNT(*) FROM sport_center.sport_membership_payments
          WHERE membership_id=80 AND status IN ('pending_payment','waiting_confirmation'))
           AS pending_payment_count
@@ -1002,10 +1016,10 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     const merchantSource=canonicalAvailable?"PROD_CANONICAL":
       sandboxAvailable?"DEV_SANDBOX":"UNAVAILABLE";
     const qris=canonicalAvailable
-      ? await tx.execute(sql`SELECT id,amount,match_status,provider_reference
+      ? await tx.execute(sql`SELECT id,amount,match_status,provider_reference,issuer_rrn,acquirer
           FROM sport_center.qris_email_transactions WHERE id=16`)
       : sandboxAvailable
-        ? await tx.execute(sql`SELECT id,amount,match_status,provider_reference
+        ? await tx.execute(sql`SELECT id,amount,match_status,provider_reference,issuer_rrn,acquirer
             FROM sport_center.qris_email_transactions_dev WHERE id=16`)
         : {rows:[] as any[]};
     const merchantCandidate=qris.rows[0] as any | undefined;
@@ -1053,23 +1067,34 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     const reviewFingerprint=bayuEvidenceFingerprint({
       membershipId,
       payment46:{id:46,status:String(p46?.status??"missing"),start:String(p46?.period_start??""),
-        end:String(p46?.period_end??""),settlement:String(p46?.settlement_status??"missing")},
+        end:String(p46?.period_end??""),settlement:String(p46?.settlement_status??"missing"),
+        canonicalPaymentId:Number(p46?.canonical_payment_id??0),canonicalBookingId:Number(p46?.canonical_booking_id??0),
+        sourceBookingId:Number(p46?.source_booking_id??0),proofRef:String(p46?.payment_proof_url??"")},
       payment51:{id:51,status:String(p51?.status??"missing"),start:String(p51?.period_start??""),
-        end:String(p51?.period_end??""),settlement:String(p51?.settlement_status??"missing")},
+        end:String(p51?.period_end??""),settlement:String(p51?.settlement_status??"missing"),
+        canonicalPaymentId:Number(p51?.canonical_payment_id??0),canonicalBookingId:Number(p51?.canonical_booking_id??0),
+        sourceBookingId:Number(p51?.source_booking_id??0),proofRef:String(p51?.payment_proof_url??"")},
       payment75:{id:75,status:String(p75?.status??"missing"),start:String(p75?.period_start??""),
-        end:String(p75?.period_end??""),settlement:String(p75?.settlement_status??"missing")},
+        end:String(p75?.period_end??""),settlement:String(p75?.settlement_status??"missing"),
+        canonicalPaymentId:Number(p75?.canonical_payment_id??0),canonicalBookingId:Number(p75?.canonical_booking_id??0),
+        sourceBookingId:Number(p75?.source_booking_id??0),proofRef:String(p75?.payment_proof_url??"")},
       originalJournal:{id:1128,status:String(check.journal_status??"missing"),
         gross:String(check.journal_gross??""),revenue:String(check.journal_revenue??""),
-        tax:String(check.journal_tax??"")},
+        tax:String(check.journal_tax??""),bookingId:Number(check.journal_booking_id??0),
+        paymentId:Number(check.journal_payment_id??0),isReversal:check.journal_is_reversal===true},
+      originalJournalCount:Number(check.original_journal_count),
       reversalCount,octoberClaimCount:Number(check.october_bank_claim_count),
+      octoberBankClaim:{id:Number(check.october_bank_claim_id??0),amount:octoberClaimExact?"300000":"",
+        matchedOrderId:octoberClaimExact?1347:0},merchantSource,
       novemberCandidate:{id:16,status:String(merchantCandidate?.match_status??"missing"),
         providerRef:String(merchantCandidate?.provider_reference??""),
-        amount:String(merchantCandidate?.amount??"")},
+        amount:String(merchantCandidate?.amount??""),
+        issuerRrn:String(merchantCandidate?.issuer_rrn??""),acquirer:String(merchantCandidate?.acquirer??"")},
       pendingCount,
     });
       return {
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
-      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",
+      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v2",
       correctionPreview, correctionPreviewIsExecutable:false,
       sourceState:sourceReady?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
       originalJournal:journalExact?"VERIFIED":"DRIFT_REVIEW_REQUIRED",

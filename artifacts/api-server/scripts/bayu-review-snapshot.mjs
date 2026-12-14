@@ -2,27 +2,44 @@ import {createHash} from 'node:crypto';
 // Canonical, non-PII financial evidence digest for independent reviewer/Owner gating.
 // Only stable, explicitly named fields enter the digest. Untrusted extra keys ignored.
 export function bayuEvidenceFingerprint(rows) {
-  const required=['membershipId','payment46','payment51','payment75','originalJournal','reversalCount','octoberClaimCount','novemberCandidate','pendingCount'];
+  const required=['membershipId','payment46','payment51','payment75','originalJournal','originalJournalCount','reversalCount','octoberClaimCount','octoberBankClaim','merchantSource','novemberCandidate','pendingCount'];
   for (const key of required) if (!(key in rows)) throw new Error('BAYU_EVIDENCE_MISSING_'+key);
   const integer=(x,name)=>{if(!Number.isSafeInteger(Number(x)) || Number(x)<0) throw new Error('BAYU_BAD_'+name);return Number(x)};
   const payment=(x,id)=>({
     id:integer(x?.id,'paymentId'),status:String(x?.status??''),
     start:String(x?.start??''),end:String(x?.end??''),
-    settlement:String(x?.settlement??'')
+    settlement:String(x?.settlement??''),
+    canonicalPaymentId:integer(x?.canonicalPaymentId,'canonicalPaymentId'),
+    canonicalBookingId:integer(x?.canonicalBookingId,'canonicalBookingId'),
+    sourceBookingId:integer(x?.sourceBookingId,'sourceBookingId'),
+    proofRef:String(x?.proofRef??'')
   });
+  if(typeof rows.originalJournal?.isReversal !== 'boolean') throw Error('BAYU_INVALID_REVERSAL_FLAG');
   const canonical={
-    case:'SC-BAYU-80-20261214-v1',
+    case:'SC-BAYU-80-20261214-v2',
     membershipId:integer(rows.membershipId,'membershipId'),
     payments:[payment(rows.payment46,46),payment(rows.payment51,51),payment(rows.payment75,75)],
     journal:{id:integer(rows.originalJournal?.id,'journalId'),status:String(rows.originalJournal?.status??''),
-      gross:String(rows.originalJournal?.gross??''),revenue:String(rows.originalJournal?.revenue??''),tax:String(rows.originalJournal?.tax??'')},
+      gross:String(rows.originalJournal?.gross??''),revenue:String(rows.originalJournal?.revenue??''),tax:String(rows.originalJournal?.tax??''),
+      bookingId:integer(rows.originalJournal?.bookingId,'journalBookingId'),
+      paymentId:integer(rows.originalJournal?.paymentId,'journalPaymentId'),
+      isReversal:rows.originalJournal?.isReversal===true},
+    originalJournalCount:integer(rows.originalJournalCount,'journalCount'),
     reversalCount:integer(rows.reversalCount,'reversalCount'),
     octoberClaimCount:integer(rows.octoberClaimCount,'octoberClaimCount'),
+    octoberBankClaim:{id:integer(rows.octoberBankClaim?.id,'octoberBankClaimId'),
+      amount:String(rows.octoberBankClaim?.amount??''),
+      matchedOrderId:integer(rows.octoberBankClaim?.matchedOrderId,'octoberBankOrderId')},
+    merchantSource:String(rows.merchantSource??''),
     novemberCandidate:{id:integer(rows.novemberCandidate?.id,'candidateId'),status:String(rows.novemberCandidate?.status??''),
-      providerRef:String(rows.novemberCandidate?.providerRef??''),amount:String(rows.novemberCandidate?.amount??'')},
+      providerRef:String(rows.novemberCandidate?.providerRef??''),amount:String(rows.novemberCandidate?.amount??''),
+      issuerRrn:String(rows.novemberCandidate?.issuerRrn??''),
+      acquirer:String(rows.novemberCandidate?.acquirer??'')},
     pendingCount:integer(rows.pendingCount,'pendingCount'),
   };
   for(const [index,p] of canonical.payments.entries()) if(p.id!==[46,51,75][index])throw Error('BAYU_UNEXPECTED_PAYMENT_ID');
+  if(!['PROD_CANONICAL','DEV_SANDBOX','UNAVAILABLE'].includes(canonical.merchantSource))
+    throw Error('BAYU_MERCHANT_SOURCE_INVALID');
   if(canonical.membershipId!==80 || canonical.journal.id!==1128 || canonical.novemberCandidate.id!==16)
     throw Error('BAYU_EVIDENCE_SCOPE_MISMATCH');
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
