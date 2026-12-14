@@ -1,0 +1,134 @@
+import { jest, beforeAll, afterAll, beforeEach, test, expect } from "@jest/globals";
+import express from "express";
+import request from "supertest";
+import { Pool } from "pg";
+import { PgDialect } from "drizzle-orm/pg-core";
+
+const uri=new URL(process.env.BAYU_PREFLIGHT_REALPG_TEST_URL??"postgresql://invalid:invalid@invalid.invalid/invalid");
+if(process.env.NODE_ENV!=="test" || uri.hostname!=="127.0.0.1" || uri.port!=="55486"
+  || uri.pathname!=="/bayu_preflight_ci" || decodeURIComponent(uri.username)!=="postgres"){
+ throw new Error("BAYU_REALPG_LOCALHOST_ONLY");
+}
+const pool=new Pool({connectionString:uri.toString(),max:3});
+const dialect=new PgDialect();
+let queried=0;
+let writeAttempted=false;
+let lastTransactionWasReadOnly=false;
+const txMock=jest.fn(async (fn:(tx:any)=>Promise<unknown>)=>{
+ const client=await pool.connect();
+ await client.query("BEGIN");
+ try {
+  const ret=await fn({execute:async (fragment:any)=>{
+   const compiled=dialect.sqlToQuery(fragment);
+   queried++;
+   const result=await client.query(compiled.sql,compiled.params);
+   if(/SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY/i.test(compiled.sql)){
+    const status=await client.query("SELECT current_setting('transaction_read_only') AS value");
+    lastTransactionWasReadOnly=status.rows[0]?.value==="on";
+   }
+   if(/^\s*(?:INSERT|UPDATE|DELETE|TRUNCATE)/i.test(compiled.sql))writeAttempted=true;
+   return {rows:result.rows};
+  }});
+  await client.query("COMMIT");
+  return ret;
+ }catch(e){await client.query("ROLLBACK");throw e}
+ finally{client.release()}
+});
+jest.unstable_mockModule("@workspace/db",()=>Object.fromEntries([
+ "db","usersTable","gymMembershipsTable","membershipPaymentsTable","publicMembershipsTable",
+ "gymCheckinsTable","bookingsTable","bookingHistoryTable","facilitiesTable"
+].map(name=>[name,name==="db"?{transaction:txMock}:{}])));
+jest.unstable_mockModule("../../lib/auth",()=>({
+ adminMiddleware:(req:any,_res:any,next:any)=>{req.user={role:String(req.headers["x-test-role"]||"anonymous")};next();}
+}));
+jest.unstable_mockModule("../../lib/bizportalSync",()=>({syncMembershipToBizportal:jest.fn(),syncBookingToBizportal:jest.fn(),pushMembershipPaymentAsBankMutation:jest.fn()}));
+jest.unstable_mockModule("../../lib/rekapPemakaian",()=>({sendRekapPemakaianToAdmin:jest.fn()}));
+jest.unstable_mockModule("../../lib/notifications",()=>({notifyMembershipPaymentProofUploaded:jest.fn()}));
+jest.unstable_mockModule("../../lib/gymMembershipWaReport",()=>({notifyGymMembershipWa:jest.fn()}));
+jest.unstable_mockModule("../../lib/appUrl",()=>({getBaseUrl:jest.fn()}));
+jest.unstable_mockModule("../../lib/orderNumber",()=>({generateBookingOrderNumber:jest.fn()}));
+jest.unstable_mockModule("../../lib/supabaseStorage",()=>({downloadFromStorageUrl:jest.fn()}));
+jest.unstable_mockModule("../../lib/storage",()=>({uploadFile:jest.fn(),BUCKETS:{}}));
+jest.unstable_mockModule("../../services/gymMembershipEntitlement",()=>({isWithinGymGracePeriod:jest.fn(),resolveGymRenewalStart:jest.fn()}));
+jest.unstable_mockModule("../../services/x904AutomationDecision",()=>({x904PaymentConfirmedEventKey:jest.fn()}));
+jest.unstable_mockModule("../../lib/x904NewMemberPin",()=>({chooseThreeDigitX904Pin:jest.fn()}));
+let app:ReturnType<typeof express>;
+beforeAll(async()=>{
+ const empty=await pool.query("SELECT to_regnamespace('sport_center') IS NULL AS empty");
+ if(!empty.rows[0]?.empty)throw Error("BAYU_REALPG_FIXTURE_NOT_EMPTY");
+ await pool.query(`
+ CREATE SCHEMA sport_center;
+ CREATE TABLE sport_center.sport_membership_payments (
+  id integer PRIMARY KEY, membership_id integer NOT NULL, period_start text NOT NULL,
+  period_end text NOT NULL, status text NOT NULL, payment_proof_url text);
+ CREATE TABLE sport_center.sport_bookings(id integer PRIMARY KEY,membership_payment_id integer);
+ CREATE TABLE sport_center.sport_payments(id integer PRIMARY KEY,source_membership_payment_id integer,
+   booking_id integer,settlement_status text);
+ CREATE TABLE sport_center.accounting_journals(id integer PRIMARY KEY,booking_id integer,
+   payment_id integer,status text,is_reversal boolean,debit_amount numeric,
+   credit_revenue_amount numeric,credit_ppn_amount numeric,reversal_of_id integer);
+ CREATE TABLE sport_center.bank_mutations(id integer PRIMARY KEY,matched_order_id integer,
+   credit_amount numeric,provider_order_id text);
+ CREATE TABLE sport_center.qris_email_transactions_dev(id integer PRIMARY KEY,amount numeric,
+   match_status text,provider_reference text,issuer_rrn text,acquirer text);
+ INSERT INTO sport_center.sport_membership_payments VALUES
+ (46,80,'2026-09-08','2026-10-08','confirmed','proof-46'),
+ (51,80,'2026-10-09','2026-11-09','confirmed','proof-51'),
+ (75,80,'2026-11-10','2026-12-10','confirmed','proof-75');
+ INSERT INTO sport_center.sport_bookings VALUES(758,46),(791,51),(1347,75);
+ INSERT INTO sport_center.sport_payments VALUES
+ (530,46,758,'settled'),(540,51,791,'unsettled'),(731,75,1347,'settled');
+ INSERT INTO sport_center.accounting_journals VALUES
+ (1128,791,540,'posted',false,300000,270270.27,29729.73,NULL);
+ INSERT INTO sport_center.bank_mutations VALUES(688,1347,300000,'SC-MBP-75');
+ INSERT INTO sport_center.qris_email_transactions_dev VALUES
+ (16,300000,'unmatched','630648744192',NULL,'MANDIRI');
+ `);
+ const {default:route}=await import("../memberships.js");
+ app=express();
+ app.use((req:any,_res,next)=>{req.log={error:()=>{}};next()});
+ app.use(route);
+},20000);
+afterAll(async()=>{
+ try{await pool.query("DROP SCHEMA IF EXISTS sport_center CASCADE")}finally{await pool.end()}
+},10000);
+beforeEach(()=>{queried=0;writeAttempted=false;lastTransactionWasReadOnly=false;txMock.mockClear()});
+test("actual HTTP Owner preflight uses read-only repeatable-read PostgreSQL and never writes",async()=>{
+ const before=await pool.query("SELECT period_start,period_end,status FROM sport_center.sport_membership_payments WHERE id=75");
+ const result=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+ expect(result.status).toBe(200);
+ expect(result.body.decision).toBe("NO_GO");
+ expect(result.body.correctionPreview.executable).toBe(false);
+ expect(result.body.merchantSource).toBe("DEV_SANDBOX");
+ expect(result.body.blockers).toContain("NOVEMBER_MERCHANT_SOURCE_NOT_CANONICAL");
+ expect(lastTransactionWasReadOnly).toBe(true);
+ expect(queried).toBe(5);expect(writeAttempted).toBe(false);
+ const after=await pool.query("SELECT period_start,period_end,status FROM sport_center.sport_membership_payments WHERE id=75");
+ expect(after.rows).toEqual(before.rows);
+ const journals=await pool.query("SELECT count(*)::integer AS count FROM sport_center.accounting_journals");
+ expect(journals.rows[0].count).toBe(1);
+},15000);
+test("real HTTP denies non-finance role without querying PostgreSQL",async()=>{
+ const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","admin");
+ expect(r.status).toBe(403);expect(queried).toBe(0);
+});
+test("actual PostgreSQL row drift blocks preview and restores cleanly",async()=>{
+ const normal=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","finance");
+ await pool.query("UPDATE sport_center.sport_membership_payments SET period_start='2026-10-09' WHERE id=75");
+ try{
+  const changed=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","finance");
+  expect(changed.status).toBe(200);
+  expect(changed.body.sourceState).toBe("DRIFT_REVIEW_REQUIRED");
+  expect(changed.body.correctionPreview).toBeNull();
+  expect(changed.body.reviewFingerprint).not.toBe(normal.body.reviewFingerprint);
+ }finally{
+  await pool.query("UPDATE sport_center.sport_membership_payments SET period_start='2026-11-10' WHERE id=75");
+ }
+},15000);
+test("issuer/acquirer fixture absent prevents November confirmation",async()=>{
+ const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","super_admin");
+ expect(r.status).toBe(200);expect(r.body.historicalBookingEnabled).toBe(false);
+ expect(r.body.bankReceiptCreationAllowed).toBe(false);
+ expect(r.body.blockers).toContain("NOVEMBER_ISSUER_ACQUIRER_PROVENANCE_REQUIRED");
+ expect(writeAttempted).toBe(false);
+});

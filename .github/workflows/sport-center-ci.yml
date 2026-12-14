@@ -79,6 +79,9 @@ jobs:
       - name: Bayu historical correction preflight real HTTP with synthetic ledger
         run: NODE_ENV=test NODE_OPTIONS=--experimental-vm-modules pnpm --filter @workspace/api-server exec jest --runInBand --runTestsByPath src/routes/__tests__/bayuHistoricalPreflightHttp.test.ts
 
+      - name: Bayu historical preflight actual HTTP plus disposable PostgreSQL 17
+        run: bash artifacts/api-server/scripts/run-bayu-preflight-realpg-http.sh
+
       - name: Guard pinned PROD-to-DEV SQL parity contract
         run: pnpm --filter @workspace/scripts run parity:dev:test
 
