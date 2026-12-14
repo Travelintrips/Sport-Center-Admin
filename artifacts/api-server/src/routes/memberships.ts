@@ -924,6 +924,62 @@ router.get("/memberships/export", adminMiddleware, async (req, res) => {
   }
 });
 
+// Owner/Finance read-only readiness check for historical gym corrections.
+// No proof image is returned, no invoice is created, and no entitlement/ledger is changed.
+router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, async (req,res) => {
+  res.setHeader("Cache-Control","no-store");
+  if (!["owner","super_admin","finance"].includes(String((req as any).user?.role ?? ""))) {
+    res.status(403).json({code:"FINANCE_ROLE_REQUIRED"}); return;
+  }
+  const membershipId=Number(req.params.id);
+  if (!Number.isSafeInteger(membershipId) || membershipId<=0) {
+    res.status(400).json({code:"INVALID_MEMBERSHIP_ID"}); return;
+  }
+  // The initial remediation case is explicitly scoped to Bayu #80.
+  // Other memberships require independent evidence and a distinct correction case.
+  if (membershipId!==80) {
+    res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"}); return;
+  }
+  try {
+    const rows=await db.execute(sql`
+      SELECT p.id,p.period_start,p.period_end,p.status,
+             sp.settlement_status,
+             EXISTS (SELECT 1 FROM sport_center.accounting_journals j
+                      WHERE j.reversal_of_id=1128) AS duplicate_journal_reversed,
+             (SELECT q.match_status FROM sport_center.qris_email_transactions q
+              WHERE q.id=16) AS november_candidate_status
+      FROM sport_center.sport_membership_payments p
+      LEFT JOIN sport_center.sport_payments sp
+             ON sp.source_membership_payment_id=p.id
+      WHERE p.membership_id=${membershipId} AND p.id IN (46,51,75)
+      ORDER BY p.id
+    `);
+    const byId=new Map(rows.rows.map((row:any)=>[Number(row.id),row]));
+    const p46=byId.get(46) as any,p51=byId.get(51) as any,p75=byId.get(75) as any;
+    const sourceReady=rows.rows.length===3
+      && p46?.status==="confirmed" && p46?.settlement_status==="settled"
+      && p51?.status==="confirmed" && p51?.settlement_status==="unsettled"
+      && p75?.status==="confirmed" && p75?.settlement_status==="settled"
+      && p51?.period_start==="2026-10-09" && p51?.period_end==="2026-11-09"
+      && p75?.period_start==="2026-11-10" && p75?.period_end==="2026-12-10";
+    const reversalExists=Boolean(p51?.duplicate_journal_reversed);
+    const novemberMatched=p51?.november_candidate_status==="matched";
+    // Matched alone is insufficient: issuer/acquirer provenance remains mandatory.
+    res.json({
+      membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
+      decision:"NO_GO",
+      sourceState:sourceReady?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
+      journalReversal:reversalExists?"PRESENT_VERIFY_ACCOUNTS":"MISSING",
+      novemberMerchantCandidate:novemberMatched?"MATCHED_REQUIRES_PROVENANCE":"UNVERIFIED",
+      historicalBookingEnabled:false, bankReceiptCreationAllowed:false,
+      requires:["INDEPENDENT_BANK_REFERENCE","ATOMIC_REVERSAL","CANONICAL_PROJECTION_PASS","OWNER_RELEASE_APPROVAL"],
+    });
+  } catch(err) {
+    req.log.error({err},"Historical gym correction preflight unavailable");
+    res.status(503).json({code:"HISTORICAL_CORRECTION_PREFLIGHT_UNAVAILABLE"});
+  }
+});
+
 router.get("/memberships/:id/payments", adminMiddleware, async (req, res) => {
   try {
     const id = parseInt(String(req.params.id));
