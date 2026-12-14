@@ -942,7 +942,11 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"}); return;
   }
   try {
-    const rows=await db.execute(sql`
+    // All evidence fields must come from ONE consistent MVCC snapshot.
+    // A reviewed digest made from independently timed reads is unsafe.
+    const snapshot=await db.transaction(async(tx)=>{
+      await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+      const rows=await tx.execute(sql`
       SELECT p.id,p.period_start,p.period_end,p.status,
              sp.settlement_status,
              EXISTS (SELECT 1 FROM sport_center.accounting_journals j
@@ -964,7 +968,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       && p75?.period_start==="2026-11-10" && p75?.period_end==="2026-12-10";
     // Independently check source accounting and source-specific bank claim.
     // No automatic reconciliation follows from near-identical timestamps.
-    const checks=await db.execute(sql`
+    const checks=await tx.execute(sql`
       SELECT
         (SELECT COUNT(*) FROM sport_center.accounting_journals
          WHERE id=1128 AND booking_id=791 AND payment_id=540
@@ -988,7 +992,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     const check=checks.rows[0] as any;
     // DEV uses a separate sanitized fixture table. Never treat DEV rows as
     // independent bank provenance or permit historical booking release.
-    const tableLookup=await db.execute(sql`
+    const tableLookup=await tx.execute(sql`
       SELECT to_regclass('sport_center.qris_email_transactions')::text AS canonical,
              to_regclass('sport_center.qris_email_transactions_dev')::text AS sandbox
     `);
@@ -997,10 +1001,10 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     const merchantSource=canonicalAvailable?"PROD_CANONICAL":
       sandboxAvailable?"DEV_SANDBOX":"UNAVAILABLE";
     const qris=canonicalAvailable
-      ? await db.execute(sql`SELECT id,amount,match_status,provider_reference
+      ? await tx.execute(sql`SELECT id,amount,match_status,provider_reference
           FROM sport_center.qris_email_transactions WHERE id=16`)
       : sandboxAvailable
-        ? await db.execute(sql`SELECT id,amount,match_status,provider_reference
+        ? await tx.execute(sql`SELECT id,amount,match_status,provider_reference
             FROM sport_center.qris_email_transactions_dev WHERE id=16`)
         : {rows:[] as any[]};
     const merchantCandidate=qris.rows[0] as any | undefined;
@@ -1048,7 +1052,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
         amount:String(merchantCandidate?.amount??"")},
       pendingCount,
     });
-    res.json({
+      return {
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
       decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",
       sourceState:sourceReady?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
@@ -1058,7 +1062,9 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       novemberMerchantCandidate:novemberCandidateExact?"UNMATCHED_REQUIRES_ACQUIRER_PROVENANCE":"CHANGED_OR_UNAVAILABLE",
       merchantSource, pendingPaymentCount:pendingCount,
       historicalBookingEnabled:false, bankReceiptCreationAllowed:false,
+      };
     });
+    res.json(snapshot);
   } catch(err) {
     req.log.error({err},"Historical gym correction preflight unavailable");
     res.status(503).json({code:"HISTORICAL_CORRECTION_PREFLIGHT_UNAVAILABLE"});
