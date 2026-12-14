@@ -70,6 +70,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Bayu historical Gym reconciliation fail-closed contracts
+        run: node --test artifacts/api-server/scripts/bayu-*.test.mjs
+
       - name: Guard pinned PROD-to-DEV SQL parity contract
         run: pnpm --filter @workspace/scripts run parity:dev:test
 
