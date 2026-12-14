@@ -36,3 +36,10 @@ Read-only PROD snapshot confirms:
 - Accounting payment 11628 remains posted with void_entry_id null; entry 33462 is not voided or reversed.
 - The source mirror trigger prevents status changes on a posted public payment outside the separate accounting reversal flow. Do not simply change #51/#540 to cancelled/rejected first.
 - Preflight now validates these identifiers and posts a fail-closed public-ledger blocker. Review fingerprint v3 includes the public ledger count and rounding. Actual HTTP plus PostgreSQL 17 disposable tests cover public VAT drift and preservation of valid entry 33443.
+
+## Post-review security fixes (source-only)
+- The actual HTTP + PostgreSQL 17 test now creates fixtures in one transaction, explicitly tracks successful fixture ownership, and never removes pre-existing objects after setup refusal.
+- A second disposable PostgreSQL 17 runner deliberately seeds a pre-existing sentinel, runs the guarded test expecting refusal and verifies that the sentinel still exists afterwards. No production database or shared DEV database is involved.
+- The real PostgreSQL suite is excluded from both generic Jest commands; it is executed only by its dedicated CI runner, with a fixed loopback DSN, dedicated DB name and enforced host/port checks.
+- Evidence fingerprint v4 includes actual posted public-accounting payment and entry values (IDs, statuses, amounts, links, reversal/void flags), not merely success/failure row-count predicates. Regression tests compare two distinct invalid amounts and statuses, ensuring they produce different review hashes.
+- Real HTTP + PostgreSQL 17 still exercises only source/read-only preflight and synthesized financial fixture, not the actual finance executor or real PROD accounting triggers. Financial PROD remains NO_GO until cross-reference, approved real correction and signed release controls are available.

@@ -11,6 +11,10 @@ export type BayuReviewSnapshot = {
     publicPaymentCount:number;accountingPaymentCount:number;duplicateEntryCount:number;
     validEntryCount:number;duplicateLineCount:number;
     debit:string;credit:string;revenue:string;tax:string;clearing:string;
+    publicPaymentActual:Record<string,unknown>|null;
+    accountingPaymentActual:Record<string,unknown>|null;
+    duplicateEntryActual:Record<string,unknown>|null;
+    validEntryActual:Record<string,unknown>|null;
   };
 };
 export declare function bayuEvidenceFingerprint(rows:BayuReviewSnapshot):string;

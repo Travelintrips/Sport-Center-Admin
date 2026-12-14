@@ -12,6 +12,10 @@ const fixture=()=>({membershipId:80,
  publicPosting:{
   publicPaymentCount:1,accountingPaymentCount:1,duplicateEntryCount:1,validEntryCount:1,
   duplicateLineCount:3,debit:'300000',credit:'300000',revenue:'270270',tax:'29730',clearing:'300000',
+  publicPaymentActual:{id:205515,paymentNumber:'SCPAY-SC-540',postingStatus:'posted',accountingPaymentId:11628,amount:'300000'},
+  accountingPaymentActual:{id:11628,status:'posted',entryId:33462,journalId:8194,amount:'300000',voidEntryId:null},
+  duplicateEntryActual:{id:33462,status:'posted',journalId:8194,sourceId:540,debit:'300000',credit:'300000',isVoided:false,isReversed:false},
+  validEntryActual:{id:33443,status:'posted',journalId:8194,sourceId:530,debit:'300000',credit:'300000',isVoided:false,isReversed:false},
  }});
 test('stable fingerprint independent of extraneous values',()=>{const a=fixture(),b=fixture();b.dangerousIgnoredKey='ignored';assert.match(fingerprint(a),/^[a-f0-9]{64}$/);assert.equal(fingerprint(a),fingerprint(b))});
 test('reversal immediately invalidates the reviewed snapshot',()=>{const a=fixture(),b=fixture();b.reversalCount=1;assert.notEqual(fingerprint(a),fingerprint(b))});
@@ -37,3 +41,22 @@ test('missing reversal classification fails closed',()=>{const x=fixture();delet
 test('posted BizPortal entry-level tax drift invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.tax='29729.73';assert.notEqual(fingerprint(a),fingerprint(b))});
 test('posted valid #46 shared journal change invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.validEntryCount=0;assert.notEqual(fingerprint(a),fingerprint(b))});
 test('posted duplicate entry count change invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.duplicateEntryCount=0;assert.notEqual(fingerprint(a),fingerprint(b))});
+
+test('two distinct invalid posted public amounts have distinct v4 fingerprints',()=>{
+ const a=fixture(),b=fixture();
+ a.publicPosting.publicPaymentCount=0;b.publicPosting.publicPaymentCount=0;
+ a.publicPosting.publicPaymentActual.amount='300001';
+ b.publicPosting.publicPaymentActual.amount='300002';
+ assert.notEqual(fingerprint(a),fingerprint(b));
+});
+test('different invalid public status strings change v4 fingerprint despite same failed count',()=>{
+ const a=fixture(),b=fixture();
+ a.publicPosting.duplicateEntryCount=0;b.publicPosting.duplicateEntryCount=0;
+ a.publicPosting.duplicateEntryActual.status='voided';
+ b.publicPosting.duplicateEntryActual.status='pending';
+ assert.notEqual(fingerprint(a),fingerprint(b));
+});
+test('valid companion entry actual reversal flag changes v4 review hash',()=>{
+ const a=fixture(),b=fixture();b.publicPosting.validEntryActual.isReversed=true;
+ assert.notEqual(fingerprint(a),fingerprint(b));
+});

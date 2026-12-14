@@ -82,6 +82,9 @@ jobs:
       - name: Bayu historical preflight actual HTTP plus disposable PostgreSQL 17
         run: bash artifacts/api-server/scripts/run-bayu-preflight-realpg-http.sh
 
+      - name: Bayu PostgreSQL fixture ownership refusal preserves existing data
+        run: bash artifacts/api-server/scripts/run-bayu-preflight-refusal-safe.sh
+
       - name: Guard pinned PROD-to-DEV SQL parity contract
         run: pnpm --filter @workspace/scripts run parity:dev:test
 

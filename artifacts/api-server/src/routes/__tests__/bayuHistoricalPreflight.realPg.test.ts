@@ -53,10 +53,22 @@ jest.unstable_mockModule("../../services/gymMembershipEntitlement",()=>({isWithi
 jest.unstable_mockModule("../../services/x904AutomationDecision",()=>({x904PaymentConfirmedEventKey:jest.fn()}));
 jest.unstable_mockModule("../../lib/x904NewMemberPin",()=>({chooseThreeDigitX904Pin:jest.fn()}));
 let app:ReturnType<typeof express>;
+let fixtureOwned=false;
 beforeAll(async()=>{
- const empty=await pool.query("SELECT to_regnamespace('sport_center') IS NULL AS empty");
- if(!empty.rows[0]?.empty)throw Error("BAYU_REALPG_FIXTURE_NOT_EMPTY");
- await pool.query(`
+ const setupClient=await pool.connect();
+ let transactionStarted=false;
+ try {
+  const empty=await setupClient.query(
+    "SELECT to_regnamespace('sport_center') IS NULL AND " +
+    "to_regclass('public.sport_payments') IS NULL AND " +
+    "to_regclass('public.accounting_payments') IS NULL AND " +
+    "to_regclass('public.accounting_entries') IS NULL AND " +
+    "to_regclass('public.accounting_entry_lines') IS NULL AS empty"
+  );
+  if(!empty.rows[0]?.empty)throw Error("BAYU_REALPG_FIXTURE_NOT_EMPTY");
+  await setupClient.query("BEGIN");
+  transactionStarted=true;
+  await setupClient.query(`
  CREATE SCHEMA sport_center;
  CREATE TABLE public.sport_payments(id integer PRIMARY KEY,payment_number text,posting_status text,
    accounting_payment_id integer,amount numeric);
@@ -103,6 +115,13 @@ beforeAll(async()=>{
  (2,33462,72354,0,270270),
  (3,33462,75590,300000,0);
  `);
+  await setupClient.query("COMMIT");
+  transactionStarted=false;
+  fixtureOwned=true;
+ }catch(err){
+  if(transactionStarted)await setupClient.query("ROLLBACK").catch(()=>{});
+  throw err;
+ }finally{setupClient.release();}
  const {default:route}=await import("../memberships.js");
  app=express();
  app.use((req:any,_res,next)=>{req.log={error:()=>{}};next()});
@@ -110,8 +129,12 @@ beforeAll(async()=>{
 },20000);
 afterAll(async()=>{
  try{
-  await pool.query("DROP SCHEMA IF EXISTS sport_center CASCADE");
-  await pool.query("DROP TABLE IF EXISTS public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments");
+  // Never clean up objects that existed before this test's successful setup.
+  // In particular, a rejected nonempty database must survive unchanged.
+  if(fixtureOwned){
+    await pool.query("DROP SCHEMA sport_center CASCADE");
+    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments");
+  }
  }finally{await pool.end()}
 },10000);
 beforeEach(()=>{queried=0;writeAttempted=false;lastTransactionWasReadOnly=false;txMock.mockClear()});

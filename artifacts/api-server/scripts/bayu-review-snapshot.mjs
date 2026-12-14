@@ -15,8 +15,13 @@ export function bayuEvidenceFingerprint(rows) {
     proofRef:String(x?.proofRef??'')
   });
   if(typeof rows.originalJournal?.isReversal !== 'boolean') throw Error('BAYU_INVALID_REVERSAL_FLAG');
+  const actualRow=(row,keys)=>{
+    const result={};
+    for(const key of keys)result[key]=row?.[key]??null;
+    return result;
+  };
   const canonical={
-    case:'SC-BAYU-80-20261214-v3',
+    case:'SC-BAYU-80-20261214-v4',
     membershipId:integer(rows.membershipId,'membershipId'),
     payments:[payment(rows.payment46,46),payment(rows.payment51,51),payment(rows.payment75,75)],
     journal:{id:integer(rows.originalJournal?.id,'journalId'),status:String(rows.originalJournal?.status??''),
@@ -46,6 +51,14 @@ export function bayuEvidenceFingerprint(rows) {
       revenue:String(rows.publicPosting?.revenue??''),tax:String(rows.publicPosting?.tax??''),
       clearing:String(rows.publicPosting?.clearing??''),
       accountingPaymentId:11628,duplicateEntryId:33462,validEntryId:33443,sharedJournalId:8194,
+      publicPaymentActual:actualRow(rows.publicPosting?.publicPaymentActual,
+        ['id','paymentNumber','postingStatus','accountingPaymentId','amount']),
+      accountingPaymentActual:actualRow(rows.publicPosting?.accountingPaymentActual,
+        ['id','status','entryId','journalId','amount','voidEntryId']),
+      duplicateEntryActual:actualRow(rows.publicPosting?.duplicateEntryActual,
+        ['id','status','journalId','sourceId','debit','credit','isVoided','isReversed']),
+      validEntryActual:actualRow(rows.publicPosting?.validEntryActual,
+        ['id','status','journalId','sourceId','debit','credit','isVoided','isReversed']),
     },
   };
   for(const [index,p] of canonical.payments.entries()) if(p.id!==[46,51,75][index])throw Error('BAYU_UNEXPECTED_PAYMENT_ID');

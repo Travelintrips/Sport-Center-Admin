@@ -17,6 +17,10 @@ const payments:MockRow[]=[
 ];
 const checks={
  public_payment_count:1,public_accounting_payment_count:1,duplicate_public_entry_count:1,valid_public_entry_count:1,duplicate_public_line_count:3,duplicate_public_debits:"300000",duplicate_public_credits:"300000",duplicate_public_tax:"29730",duplicate_public_revenue:"270270",duplicate_public_clearing:"300000",
+ public_payment_actual:{id:205515,paymentNumber:"SCPAY-SC-540",postingStatus:"posted",accountingPaymentId:11628,amount:"300000"},
+ public_accounting_actual:{id:11628,status:"posted",entryId:33462,journalId:8194,amount:"300000",voidEntryId:null},
+ duplicate_entry_actual:{id:33462,status:"posted",journalId:8194,sourceId:540,debit:"300000",credit:"300000",isVoided:false,isReversed:false},
+ valid_entry_actual:{id:33443,status:"posted",journalId:8194,sourceId:530,debit:"300000",credit:"300000",isVoided:false,isReversed:false},
  original_journal_count:1,journal_status:"posted",journal_booking_id:791,journal_payment_id:540,
  journal_is_reversal:false,journal_gross:"300000",journal_revenue:"270270.27",journal_tax:"29729.73",
  reversal_count:0,october_bank_claim_count:1,october_bank_claim_id:688,pending_payment_count:0
@@ -77,7 +81,7 @@ test("Owner receives a read-only NO_GO with exact source and fingerprint",async(
  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  expect(r.status).toBe(200);expect(r.body.readOnly).toBe(true);
  expect(r.body.decision).toBe("NO_GO");expect(r.body.reviewFingerprint).toMatch(/^[a-f0-9]{64}$/);
- expect(r.body.reviewFingerprintVersion).toBe("v3");
+ expect(r.body.reviewFingerprintVersion).toBe("v4");
  expect(r.body.correctionPreview.executable).toBe(false);
  expect(r.body.correctionPreview.prodWritesAllowed).toBe(false);
  expect(r.body.bankReceiptCreationAllowed).toBe(false);

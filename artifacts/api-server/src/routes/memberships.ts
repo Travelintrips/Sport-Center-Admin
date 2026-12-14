@@ -1006,6 +1006,25 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
          WHERE id=205515 AND payment_number='SCPAY-SC-540'
            AND posting_status='posted' AND accounting_payment_id=11628 AND amount=300000)
           AS public_payment_count,
+        (SELECT jsonb_build_object(
+          'id',sp.id,'paymentNumber',sp.payment_number,'postingStatus',sp.posting_status,
+          'accountingPaymentId',sp.accounting_payment_id,'amount',sp.amount::text)
+         FROM public.sport_payments sp WHERE sp.id=205515) AS public_payment_actual,
+        (SELECT jsonb_build_object(
+          'id',ap.id,'status',ap.status::text,'entryId',ap.entry_id,
+          'journalId',ap.journal_id,'amount',ap.amount::text,
+          'voidEntryId',ap.void_entry_id)
+         FROM public.accounting_payments ap WHERE ap.id=11628) AS public_accounting_actual,
+        (SELECT jsonb_build_object(
+          'id',e.id,'status',e.status::text,'journalId',e.journal_id,'sourceId',e.source_id,
+          'debit',e.total_debit::text,'credit',e.total_credit::text,
+          'isVoided',e.is_voided,'isReversed',e.is_reversed)
+         FROM public.accounting_entries e WHERE e.id=33462) AS duplicate_entry_actual,
+        (SELECT jsonb_build_object(
+          'id',e.id,'status',e.status::text,'journalId',e.journal_id,'sourceId',e.source_id,
+          'debit',e.total_debit::text,'credit',e.total_credit::text,
+          'isVoided',e.is_voided,'isReversed',e.is_reversed)
+         FROM public.accounting_entries e WHERE e.id=33443) AS valid_entry_actual,
         (SELECT COUNT(*) FROM public.accounting_payments
          WHERE id=11628 AND entry_id=33462 AND journal_id=8194
            AND status::text='posted' AND void_entry_id IS NULL AND amount=300000)
@@ -1149,11 +1168,15 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
         revenue:String(check.duplicate_public_revenue??''),
         tax:String(check.duplicate_public_tax??''),
         clearing:String(check.duplicate_public_clearing??''),
+        publicPaymentActual:check.public_payment_actual,
+        accountingPaymentActual:check.public_accounting_actual,
+        duplicateEntryActual:check.duplicate_entry_actual,
+        validEntryActual:check.valid_entry_actual,
       },
     });
       return {
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
-      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v3",
+      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v4",
       correctionPreview, correctionPreviewIsExecutable:false,
       sourceState:sourceReady?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
       originalJournal:journalExact?"VERIFIED":"DRIFT_REVIEW_REQUIRED",
