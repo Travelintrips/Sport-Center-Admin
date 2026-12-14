@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizeCstDevTransactionPooler, CST_DEV_PROJECT_REF, CST_DEV_SHARED_POOLER_HOST } from "./cst-dev-connection.mjs";
+import { X509Certificate } from "node:crypto";
+import pg from "pg";
+import { createCstDevTransactionPoolerClientConfig, normalizeCstDevTransactionPooler, CST_DEV_PROJECT_REF, CST_DEV_SHARED_POOLER_HOST } from "./cst-dev-connection.mjs";
 
 const secret = "EXAMPLE_QA_PASSWORD_NOT_REAL";
 const dedicated = `postgresql://postgres:${secret}@db.${CST_DEV_PROJECT_REF}.supabase.co:6543/postgres`;
@@ -40,5 +42,32 @@ test("Supabase password placeholders are not usable database passwords", () => {
   for (const placeholder of ["[YOUR-DATABASE-PASSWORD]", "[YOUR-PASSWORD]", "YOUR_PASSWORD"]) {
     const v=dedicated.replace(secret,encodeURIComponent(placeholder));
     assert.throws(()=>normalizeCstDevTransactionPooler(v),/CST_DEV_PASSWORD_PLACEHOLDER_NOT_REPLACED/);
+  }
+});
+
+test("strict CST-DEV TLS uses the verified CA without URI options overriding pg SSL", () => {
+  for (const suffix of ["", "?sslmode=require", "?sslmode=verify-full"]) {
+    const config=createCstDevTransactionPoolerClientConfig(shared+suffix);
+    assert.equal(new URL(config.connectionString).search,"");
+    assert.equal(config.ssl.rejectUnauthorized,true);
+    assert.equal(new X509Certificate(config.ssl.ca).fingerprint256,
+      "80:70:25:AD:50:D4:ED:21:9D:2C:9C:7D:29:9C:00:4F:82:4E:B0:0C:F7:F6:5A:FE:F6:07:D0:7B:72:E6:CA:FA");
+    const client=new pg.Client(config);
+    assert.equal(client.connectionParameters.ssl.rejectUnauthorized,true);
+    assert.equal(client.connectionParameters.ssl.ca,config.ssl.ca);
+    assert.equal(client.connectionParameters.host,CST_DEV_SHARED_POOLER_HOST);
+    assert.equal(client.connectionParameters.port,6543);
+  }
+});
+test("TLS downgrades, duplicate parameters and libpq destination overrides are rejected", () => {
+  for (const suffix of ["?sslmode=disable","?sslmode=no-verify","?sslmode=prefer",
+    "?sslmode=require&sslmode=disable","?sslrootcert=bad.pem","?ssl=false",
+    "?host=localhost","?user=wrong","?dbname=other","?sslmode=require&host=localhost"]) {
+    assert.throws(()=>createCstDevTransactionPoolerClientConfig(shared+suffix),/CST_DEV_DSN_OPTIONS_DENIED/);
+  }
+});
+test("raw and encoded control characters in credentials fail before network access", () => {
+  for (const bad of ["\t","\r","\n","%00","%0A","%7F"]) {
+    assert.throws(()=>normalizeCstDevTransactionPooler(shared.replace(secret,"a"+bad+"b")),/CST_DEV_DSN_INVALID/);
   }
 });
