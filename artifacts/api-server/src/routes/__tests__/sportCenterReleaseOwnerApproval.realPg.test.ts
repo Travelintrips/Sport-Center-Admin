@@ -292,7 +292,23 @@ test("SC939 rehearses five policy changes with a non-owner role, then rolls back
     expect(before938).toHaveLength(2);
     const nextCandidate = readFileSync(new URL("../../../../../scripts/sc938-approval-rehearsal.sql",import.meta.url),"utf8");
     const nextPurpose = "sport-center-release:Travelintrips/Sport-Center-Admin:938:8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81";
+    const operational = readFileSync(new URL("../../../../../scripts/sc938-approval-cst-dev.sql",import.meta.url),"utf8");
+    const policyStatements = (sql: string) => (sql.match(/ALTER POLICY[\s\S]*?;/g) ?? []).map((statement) => statement.replace(/\s+/g," ").trim());
+    expect(policyStatements(operational)).toEqual(policyStatements(nextCandidate));
+    expect(policyStatements(operational)).toHaveLength(5);
+    // The real operational script must refuse this fixture database without any side effects.
+    await db.query("SAVEPOINT operational_target_guard");
+    try {
+      await expect(db.query(operational)).rejects.toThrow("SC938_DEV_ROLE_OR_DATABASE_MISMATCH");
+    } finally {
+      await db.query("ROLLBACK TO SAVEPOINT operational_target_guard");
+    }
+    const historyContent938 = (await db.query("SELECT to_jsonb(a) AS history FROM public.approval_requests a WHERE doc_id IN (915,939) ORDER BY id")).rows;
     await db.query(nextCandidate);
+    const policyFingerprint938 = await db.query("SELECT policyname, md5(coalesce(qual,'') || '|' || coalesce(with_check,'')) AS fingerprint FROM pg_policies WHERE schemaname='public' AND tablename IN ('approval_requests','bizportal_email_otp_codes') AND 'sc_release_approval_dev'=ANY(roles) ORDER BY policyname");
+    const expectedOperationalHashes = [{"policyname":"sc_release_approval_otp_insert","fingerprint":"bd4fb6a9cdee5cbb7b0d8e95215be0e8"},{"policyname":"sc_release_approval_otp_select","fingerprint":"fda47850d4bc2f4d72efed577a36b167"},{"policyname":"sc_release_approval_otp_update","fingerprint":"0ba3421424ebf8d6803a69ffe2ef3c78"},{"policyname":"sc_release_approval_receipt_insert","fingerprint":"184c720a082e4f80eb7f3a3302e303df"},{"policyname":"sc_release_approval_receipt_select","fingerprint":"af3b6227415aaa4979046bc50870cc54"}];
+    expect(policyFingerprint938.rows).toEqual(expectedOperationalHashes);
+    expect(expectedOperationalHashes.every(({fingerprint}) => operational.includes(fingerprint))).toBe(true);
     await db.query("SET LOCAL ROLE sc_release_approval_dev");
     await denied(issue,[actor,purpose]);
     await denied(issue,[actor,previous]);
@@ -308,6 +324,7 @@ test("SC939 rehearses five policy changes with a non-owner role, then rolls back
     expect((await db.query("SELECT doc_id FROM public.approval_requests")).rows).toEqual([{doc_id:938}]);
     await db.query("RESET ROLE");
     expect((await db.query("SELECT id FROM public.approval_requests WHERE doc_id IN (915,939) ORDER BY id")).rows).toEqual(before938);
+    expect((await db.query("SELECT to_jsonb(a) AS history FROM public.approval_requests a WHERE doc_id IN (915,939) ORDER BY id")).rows).toEqual(historyContent938);
 
   } finally {
     try { await db.query("ROLLBACK"); } finally { db.release(); }
