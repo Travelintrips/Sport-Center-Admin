@@ -8,8 +8,8 @@ import { getToken } from "@/lib/auth";
 const API = "/api";
 const TARGET = {
   repository: "Travelintrips/Sport-Center-Admin",
-  pullRequest: 915,
-  headSha: "a1ff588f06c78cd87ed3f0d045f9b4533c695809",
+  pullRequest: 939,
+  headSha: "02e233285c0727c0793ef6c7d2164a9ee37d7da4",
   environment: "production",
 };
 type Stage = "ready" | "otp_sent" | "approved";
