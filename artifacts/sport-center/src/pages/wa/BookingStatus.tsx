@@ -241,7 +241,11 @@ export default function WaBookingStatus() {
               <p className="text-xs font-bold uppercase tracking-wider text-orange-700">Tiket Kartu Pengunjung Gym</p>
               <p className="mt-2 text-3xl font-black text-[#142441]">{booking.visitorCard.code}</p>
               <p className="mt-2 text-sm font-medium text-slate-700">
-                Kartu sudah dialokasikan otomatis. Tunjukkan nomor booking ini saat datang untuk mengambil kartu fisik dari petugas.
+                {booking.visitorCard.state === "collected"
+                  ? "Kartu sudah Anda terima. Kembalikan kartu kepada petugas setelah selesai menggunakan Gym."
+                  : booking.gymAccessStatus === "expired"
+                    ? "Masa akses sudah berakhir. Hubungi petugas jika Anda memerlukan bantuan."
+                    : "Kartu sudah dialokasikan otomatis. Tunjukkan nomor booking ini saat datang untuk mengambil kartu fisik dari petugas."}
               </p>
               <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
                 Nomor VIS bukan kode untuk membuka pintu. Kartu fisik hanya dapat digunakan setelah pemeriksaan kedatangan, jadwal, dan ACK/read-back X904.
