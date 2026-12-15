@@ -6,6 +6,7 @@ import {
   pool, facilitiesTable, bookingsTable, bookingHistoryTable,
   bookingGroupsTable, blockedSchedulesTable, paymentsTable,
   paymentAllocationsTable, companyInvoiceItemsTable, companyInvoicesTable,
+  usersTable, rescheduleRequestsTable, auditLogsTable,
 } from "@workspace/db";
 
 // Actual admin HTTP route and Drizzle/PostgreSQL transaction, disposable CI DB only.
@@ -21,6 +22,7 @@ if (isolatedUrl && (
 suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
   let request: any;
   let nextOrder = 0;
+  let rescheduleToken: string;
   const dialect = new PgDialect();
   const quote = (v: unknown) => "'" + String(v).replace(/'/g, "''") + "'";
   const ident = (v: string) => '"' + v.replace(/"/g, '""') + '"';
@@ -60,7 +62,8 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     for (const table of [
       facilitiesTable, bookingsTable, bookingHistoryTable, bookingGroupsTable,
       blockedSchedulesTable, paymentsTable, paymentAllocationsTable,
-      companyInvoicesTable, companyInvoiceItemsTable,
+      companyInvoicesTable, companyInvoiceItemsTable, usersTable,
+      rescheduleRequestsTable, auditLogsTable,
     ]) {
       await makeTable(table);
     }
@@ -72,11 +75,14 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
         (2, 'Badminton Court B', 'Badminton', 100000, '06:00', '23:00', 1, 'time_slot', true)
     `);
 
+    await pool.query("INSERT INTO sport_center.users (id,name,role,account_status) VALUES (1,\'ISOLATED ADMIN\',\'admin\',\'active\')");
     const auth = await import("../../lib/auth.js");
+    rescheduleToken = auth.createToken(1, "admin");
     jest.unstable_mockModule("../../lib/auth.js", () => ({
       ...auth,
-      adminMiddleware: (_req: any, _res: any, next: any) => next(),
-      verifyToken: () => ({ role: "admin", userId: 1 }),
+      adminMiddleware: (req: any, res: any, next: any) => req.path.startsWith("/reschedule-requests")
+        ? auth.adminMiddleware(req, res, next) : next(),
+      verifyToken: (token: string) => token === "isolated-test" ? { role: "admin", userId: 1 } : auth.verifyToken(token),
     }));
     const tax = await import("../../lib/tax.js");
     jest.unstable_mockModule("../../lib/tax.js", () => ({
@@ -111,12 +117,14 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     const { default: express } = await import("express");
     const { default: supertest } = await import("supertest");
     const { default: router } = await import("../bookings.js");
+    const { default: rescheduleRouter } = await import("../reschedule.js");
     const app = express();
     app.use(express.json());
     app.use((req: any, _res: any, next: any) => {
       req.log = { info: () => undefined, error: () => undefined };
       next();
     });
+    app.use("/api", rescheduleRouter);
     app.use("/api", router);
     request = supertest(app);
   }, 30000);
@@ -126,7 +134,7 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
   });
 
   beforeEach(async () => {
-    await pool.query("TRUNCATE sport_center.company_invoice_items, sport_center.company_invoices, sport_center.sport_payment_allocations, sport_center.sport_payments, sport_center.booking_history, sport_center.booking_groups, sport_center.sport_bookings, sport_center.blocked_schedules");
+    await pool.query("TRUNCATE sport_center.reschedule_requests, sport_center.audit_logs, sport_center.company_invoice_items, sport_center.company_invoices, sport_center.sport_payment_allocations, sport_center.sport_payments, sport_center.booking_history, sport_center.booking_groups, sport_center.sport_bookings, sport_center.blocked_schedules");
   });
 
   const dates = ["2026-12-04", "2026-12-11", "2026-12-18"];
@@ -232,6 +240,70 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       "SELECT total_payment FROM sport_center.booking_groups WHERE group_ref=$1", [groupRef],
     );
     expect(Number(again.rows[0].total_payment)).toBe(1_333_200);
+  });
+
+  // Real reschedule HTTP handlers and PostgreSQL, with synthetic confirmed six-session group.
+  // The dedicated CI database fence above must remain unchanged.
+  async function seedPaidRescheduleGroup() {
+    const created = await submit();
+    expect(created.status).toBe(201);
+    const groupRef = String(created.body.groupRef);
+    await pool.query("UPDATE sport_center.sport_bookings SET status='confirmed' WHERE group_ref=$1", [groupRef]);
+    const rows = (await pool.query(
+      "SELECT id, facility_id FROM sport_center.sport_bookings WHERE group_ref=$1 ORDER BY id",
+      [groupRef],
+    )).rows;
+    expect(rows).toHaveLength(6);
+    const bookingId = Number(rows[0].id);
+    const payment = (await pool.query(
+      "INSERT INTO sport_center.sport_payments (booking_id,amount,provider_id,provider_order_id,bank_account_id,status,payment_type,paid_at) VALUES ($1,1200000,'fixture-provider','fixture-order','fixture-bank','confirmed','full_payment','2026-12-02T05:00:00Z') RETURNING id",
+      [bookingId],
+    )).rows[0];
+    await pool.query("INSERT INTO sport_center.sport_payment_allocations (payment_id,booking_id,amount) SELECT $1,id,200000 FROM sport_center.sport_bookings WHERE group_ref=$2", [payment.id, groupRef]);
+    return { groupRef, bookingId, facilityId: Number(rows[0].facility_id), paymentId: Number(payment.id) };
+  }
+  async function requestNewSchedule(bookingId: number) {
+    return request.post("/api/bookings/" + bookingId + "/reschedule")
+      .set("Authorization", "Bearer " + rescheduleToken)
+      .send({ newDate: "2099-05-01", newStartTime: "18:00", newEndTime: "20:00", reason: "ISOLATED reschedule test" });
+  }
+  async function reviewSchedule(id: number) {
+    return request.patch("/api/reschedule-requests/" + id)
+      .set("Authorization", "Bearer " + rescheduleToken)
+      .send({ action: "approve", reviewNote: "ISOLATED fixture review" });
+  }
+  function groupSnapshot(groupRef: string) {
+    return pool.query("SELECT id, group_ref, order_number, facility_id, booking_date, start_time, end_time, total_price, status FROM sport_center.sport_bookings WHERE group_ref=$1 ORDER BY id", [groupRef]);
+  }
+  test("PR937: reschedule approval moves only one confirmed group session and preserves its payment and allocation", async () => {
+    const f = await seedPaidRescheduleGroup();
+    const before = (await groupSnapshot(f.groupRef)).rows;
+    const paymentBefore = (await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [f.paymentId])).rows;
+    const allocationsBefore = (await pool.query("SELECT * FROM sport_center.sport_payment_allocations WHERE payment_id=$1 ORDER BY id", [f.paymentId])).rows;
+    const submitted = await requestNewSchedule(f.bookingId);
+    expect(submitted.status).toBe(201);
+    expect((await groupSnapshot(f.groupRef)).rows).toEqual(before);
+    const reviewed = await reviewSchedule(Number(submitted.body.id));
+    expect(reviewed.status).toBe(200);
+    const after = (await groupSnapshot(f.groupRef)).rows;
+    expect(after).toEqual(before.map((row: any) => Number(row.id) === f.bookingId ? {
+      ...row, booking_date: "2099-05-01", start_time: "18:00", end_time: "20:00",
+    } : row));
+    expect((await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [f.paymentId])).rows).toEqual(paymentBefore);
+    expect((await pool.query("SELECT * FROM sport_center.sport_payment_allocations WHERE payment_id=$1 ORDER BY id", [f.paymentId])).rows).toEqual(allocationsBefore);
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.booking_history WHERE booking_id=$1 AND note LIKE 'Reschedule disetujui:%'", [f.bookingId])).rows[0].n).toBe(1);
+    expect((await reviewSchedule(Number(submitted.body.id))).status).toBe(400);
+    expect((await groupSnapshot(f.groupRef)).rows).toEqual(after);
+  });
+  test("PR937: approval rechecks a blocked slot created after the reschedule request", async () => {
+    const f = await seedPaidRescheduleGroup();
+    const before = (await groupSnapshot(f.groupRef)).rows;
+    const submitted = await requestNewSchedule(f.bookingId);
+    expect(submitted.status).toBe(201);
+    await pool.query("INSERT INTO sport_center.blocked_schedules (facility_id,date,start_time,end_time,reason) VALUES ($1,'2099-05-01','18:30','19:30','ISOLATED BLOCK')", [f.facilityId]);
+    expect((await reviewSchedule(Number(submitted.body.id))).status).toBe(409);
+    expect((await groupSnapshot(f.groupRef)).rows).toEqual(before);
+    expect((await pool.query("SELECT status FROM sport_center.reschedule_requests WHERE id=$1", [submitted.body.id])).rows[0].status).toBe("pending");
   });
 
   test("SC934: exact provisioning SQL preserves RLS and grants only the direct disposable writer read scope", async () => {
