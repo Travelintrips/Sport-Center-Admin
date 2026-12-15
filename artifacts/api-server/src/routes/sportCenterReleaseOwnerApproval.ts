@@ -6,6 +6,7 @@ import { Pool, type Pool as PgPool, type PoolClient } from "pg";
 import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail.js";
 import { parseReleaseApprovalTestDsn } from "../lib/releaseApprovalTestDsn.js";
 import { bayuDelegationProof } from "../lib/bayuFinanceDelegationProof.js";
+import { normalizeBayuDelegationDevDsn } from "../lib/bayuDelegationDevDsn.js";
 
 const router = Router();
 
@@ -76,8 +77,8 @@ const REQUIRED_SCHEMA_COLUMNS = [
   "public.approval_requests.metadata", "public.approval_requests.decided_by", "public.approval_requests.decided_at",
 ] as const;
 
-async function assertReleaseApprovalSchema(): Promise<void> {
-  const result = await queryReleasePool(
+async function assertReleaseApprovalSchema(query:typeof queryReleasePool=queryReleasePool): Promise<void> {
+  const result = await query(
     "SELECT table_schema,table_name,column_name,is_nullable,data_type,datetime_precision FROM information_schema.columns WHERE (table_schema='sport_center' AND table_name='users') OR (table_schema='public' AND table_name IN ('users','bizportal_email_otp_codes','approval_requests'))",
   );
   const actual = new Map(result.rows.map((row: any) => [`${row.table_schema}.${row.table_name}.${row.column_name}`, row]));
@@ -589,12 +590,60 @@ function delegationEnabled(): boolean {
     process.env.BAYU_FINANCE_DELEGATION_OTP_DEV_ENABLED==="true" &&
     (process.env.NODE_ENV!=="test" || Boolean(process.env.RELEASE_APPROVAL_TEST_DATABASE_URL));
 }
+let delegationOtpPool:PgPool|null=null;
+async function connectDelegationOtpPool():Promise<PoolClient> {
+  // The only exception is the existing guarded, localhost disposable test pool.
+  if(process.env.NODE_ENV==="test")return connectReleasePool();
+  if(process.env.SUPABASE_DATABASE_URL||!delegationEnabled())throw new Error("BAYU_DELEGATION_DATABASE_SCOPE_DENIED");
+  const connectionString=normalizeBayuDelegationDevDsn(process.env.BAYU_DELEGATION_OTP_DATABASE_URL_DEV??"");
+  delegationOtpPool??=new Pool({connectionString,ssl:{ca:readFileSync("/etc/gpt02-dev/supabase-root-ca-2021.crt","utf8"),rejectUnauthorized:true},
+    max:2,connectionTimeoutMillis:8000,keepAlive:true,application_name:"sc-bayu-delegation-otp-dev"});
+  const client=await delegationOtpPool.connect();
+  try {
+    await client.query("SET ROLE sc_bayu_delegation_otp_dev");
+    const {rows}=await client.query("SELECT current_user AS effective_role,session_user AS login_role");
+    if(rows[0]?.effective_role!=="sc_bayu_delegation_otp_dev"||rows[0]?.login_role!=="sc_bayu_otp_login_dev")
+      throw new Error("BAYU_DELEGATION_DATABASE_ROLE_MISMATCH");
+    return client;
+  }catch(err){client.release(true);throw err}
+}
+async function queryDelegationOtpPool(statement:string,params:unknown[]=[]){
+  const client=await connectDelegationOtpPool();
+  try{return await client.query(statement,params)}finally{client.release()}
+}
+// This case-only role has read-only identity privileges; the separate existing
+// release-approval row-lock path remains unchanged. Recheck at issue,
+// post-delivery activation, verification and again when the grant is used.
+async function readCurrentDelegationOwner(client:PoolClient,req:Request):Promise<{email:string}> {
+  const result=await client.query(
+    "SELECT s.email,s.role::text AS session_role,s.account_status FROM sport_center.users s JOIN public.users p ON lower(btrim(p.email))=lower(btrim(s.email)) WHERE s.id=$1 AND s.role::text IN ('owner','admin') AND lower(coalesce(s.account_status,''))='active' AND p.role='super_admin' AND p.system_role='super_admin' AND p.is_active IS TRUE AND lower(coalesce(p.status,''))='active' AND p.company_id IS NULL LIMIT 2",
+    [sessionUserId(req)]);
+  const expires=Number((req as any).user?.exp);const row=result.rows[0];
+  const email=String(row?.email??"").trim().toLowerCase();
+  if(!Number.isSafeInteger(expires)||expires<=Date.now()||result.rows.length!==1||
+     String(row?.session_role)!==String((req as any).user?.role)||! /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+     throw new Error("RELEASE_APPROVAL_DELEGATION_OWNER_REQUIRED");
+  return {email};
+}
+function delegationOwnerOnly(req:Request,res:Response,next:NextFunction):void {
+  const auth=req.headers.authorization;
+  const payload=verifyReleaseSession(auth?.startsWith("Bearer ")?auth.slice(7):null);
+  if(!payload){res.status(401).json({code:"BAYU_DELEGATION_SESSION_INVALID"});return}
+  (req as any).user=payload;
+  void(async()=>{
+    let client:PoolClient|null=null;
+    try{client=await connectDelegationOtpPool();await readCurrentDelegationOwner(client,req);next()}
+    catch(err){const denied=err instanceof Error&&err.message==="RELEASE_APPROVAL_DELEGATION_OWNER_REQUIRED";
+      res.status(denied?403:503).json({code:denied?"BAYU_DELEGATION_OWNER_REQUIRED":"BAYU_DELEGATION_AUTH_UNAVAILABLE"})}
+    finally{client?.release()}
+  })();
+}
 const delegationRoot="/admin/bayu-finance-delegation";
 router.use(delegationRoot,(req,res,next)=>{
   if(!delegationEnabled() || !isApprovedDevHost(req)){res.status(404).json({code:"BAYU_DELEGATION_OTP_DISABLED"});return}
   next();
-},ownerOnly,async(req,res,next)=>{
-  try {await assertReleaseApprovalSchema();next()}
+},delegationOwnerOnly,async(req,res,next)=>{
+  try {await assertReleaseApprovalSchema(queryDelegationOtpPool);next()}
   catch(err){req.log?.error?.({code:"BAYU_DELEGATION_SCHEMA_UNAVAILABLE"},"Delegation schema preflight failed");
     res.status(503).json({code:"BAYU_DELEGATION_SCHEMA_UNAVAILABLE"})}
 });
@@ -604,7 +653,7 @@ function delegationHash(email:string,purpose:string,code:string):string {
   return createHmac("sha256",secret).update([email,purpose,code].join("\0")).digest("hex");
 }
 async function readDelegationTarget(client:PoolClient,req:Request,proposalId:string) {
-  const owner=await lockCurrentOwner(client,req);
+  const owner=await readCurrentDelegationOwner(client,req);
   const revision=process.env.SC_DEV_REVISION??"";
   const email=(process.env.BAYU_FINANCE_DELEGATE_EMAIL_DEV??"").trim().toLowerCase();
   if(!/^[a-f0-9]{40}$/.test(revision)||! /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email===owner.email)
@@ -653,7 +702,7 @@ async function readDelegationTarget(client:PoolClient,req:Request,proposalId:str
     snapshotDigest:m.snapshotDigest as string,delegateSportCenterId:d.sc_id as string,delegateGlobalId:d.global_id as string};
 }
 async function delegationTx<T>(fn:(client:PoolClient)=>Promise<T>):Promise<T> {
-  const client=await connectReleasePool();let committed=false;let discard=false;
+  const client=await connectDelegationOtpPool();let committed=false;let discard=false;
   try {await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");const ret=await fn(client);
     await client.query("COMMIT");committed=true;return ret}
   catch(err){if(!committed)discard=await rollbackAndDiscard(client);throw err}

@@ -3,6 +3,7 @@ import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { Pool } from "pg";
 import { parseReleaseApprovalTestDsn } from "../../lib/releaseApprovalTestDsn.js";
+import { normalizeBayuDelegationDevDsn, normalizeBayuReviewDevDsn } from "../../lib/bayuDelegationDevDsn.js";
 
 const fixtureConfig = parseReleaseApprovalTestDsn(process.env.RELEASE_APPROVAL_TEST_DATABASE_URL ?? "");
 if (process.env.NODE_ENV !== "test" || process.env.APP_ENV !== "development") {
@@ -721,3 +722,27 @@ test("Bayu delegation uses separate Owner OTP and atomic scoped receipt, never c
   await pool.query("TRUNCATE public.approval_requests,public.bizportal_email_otp_codes; DELETE FROM sport_center.users WHERE id=4; DELETE FROM public.users WHERE id=4; ALTER TABLE public.users ALTER COLUMN system_role SET NOT NULL; ALTER TABLE public.approval_requests ALTER COLUMN approved_by SET NOT NULL,ALTER COLUMN approved_at SET NOT NULL,ALTER COLUMN decided_by SET NOT NULL,ALTER COLUMN decided_at SET NOT NULL");
  }
 },25000);
+
+test("Bayu OTP runtime DSN accepts dedicated DEV login only and never falls back to release or booking",()=>{
+ const direct="postgresql://sc_bayu_otp_login_dev:fixture-only@db.xssrfshdrtdfupgqwfdw.supabase.co:5432/postgres?sslmode=require";
+ const normalized=new URL(normalizeBayuDelegationDevDsn(direct));
+ expect(normalized.hostname).toBe("aws-1-ap-southeast-2.pooler.supabase.com");
+ expect(normalized.username).toBe("sc_bayu_otp_login_dev.xssrfshdrtdfupgqwfdw");
+ expect(normalized.search).toBe("");
+ expect(normalizeBayuDelegationDevDsn(normalized.toString())).toBe(normalized.toString());
+ const reviewDirect=direct.replace("sc_bayu_otp_login_dev","sc_bayu_review_login_dev");
+ const reviewNormalized=new URL(normalizeBayuReviewDevDsn(reviewDirect));
+ expect(reviewNormalized.username).toBe("sc_bayu_review_login_dev.xssrfshdrtdfupgqwfdw");
+ expect(()=>normalizeBayuReviewDevDsn(direct)).toThrow("BAYU_DELEGATION_DATABASE_SCOPE_DENIED");
+ expect(()=>normalizeBayuDelegationDevDsn(reviewDirect)).toThrow("BAYU_DELEGATION_DATABASE_SCOPE_DENIED");
+ expect(()=>normalizeBayuReviewDevDsn(reviewDirect.replace("xssrfshdrtdfupgqwfdw","nzdweipzckfszczzqtuw"))).toThrow("BAYU_DELEGATION_DATABASE_SCOPE_DENIED");
+
+ for(const invalid of [
+  direct.replace("xssrfshdrtdfupgqwfdw","nzdweipzckfszczzqtuw"),
+  direct.replace("sc_bayu_otp_login_dev","sc_booking_dev_737"),
+  direct.replace("sc_bayu_otp_login_dev","postgres"),
+  direct.replace("sc_bayu_otp_login_dev","sc_release_approval_dev"),
+  direct.replace(":5432/",":6543/"),direct.replace("sslmode=require","sslmode=disable"),
+  direct+"&host=invalid.example",direct+"&user=postgres",direct+"#other",direct.replace("fixture-only","a%00b"),
+ ]) expect(()=>normalizeBayuDelegationDevDsn(invalid)).toThrow("BAYU_DELEGATION_DATABASE_SCOPE_DENIED");
+});

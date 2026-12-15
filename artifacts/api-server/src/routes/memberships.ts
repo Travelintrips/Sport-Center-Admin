@@ -14,7 +14,10 @@ import {
   bookingHistoryTable,
   facilitiesTable,
 } from "@workspace/db";
-import { eq, and, ilike, desc, inArray, or, sql } from "drizzle-orm";
+import { eq, and, ilike, desc, inArray, or, sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { Pool } from "pg";
+import { readFileSync } from "node:fs";
 import { adminMiddleware } from "../lib/auth";
 import {
   syncMembershipToBizportal,
@@ -32,6 +35,7 @@ import { isWithinGymGracePeriod, resolveGymRenewalStart } from "../services/gymM
 import { x904PaymentConfirmedEventKey } from "../services/x904AutomationDecision";
 import { bayuFinanceReviewRequestEnabled } from "../lib/bayuFinanceReviewRequestEnvironment";
 import { verifyBayuDelegationProof } from "../lib/bayuFinanceDelegationProof";
+import { normalizeBayuReviewDevDsn } from "../lib/bayuDelegationDevDsn";
 import { buildBayuAccountingDraft } from "../../scripts/bayu-accounting-draft.mjs";
 import { buildBayuPeriodImpact } from "../../scripts/bayu-period-evidence.mjs";
 import { bayuEvidenceFingerprint } from "../../scripts/bayu-review-snapshot.mjs";
@@ -932,7 +936,37 @@ router.get("/memberships/export", adminMiddleware, async (req, res) => {
   }
 });
 
-type BayuReviewTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+type BayuReviewTransaction = {execute(statement:SQL):PromiseLike<{rows:Record<string,unknown>[]}>};
+let bayuReviewPool:Pool|null=null;
+// Dedicated DEV case connection. Existing read-only preflight remains on its
+// original DB route unless the DEV case workflow is enabled. No fallback from
+// any enabled case workflow to a normal booking/production credential.
+async function bayuReviewTransaction<T>(fn:(tx:BayuReviewTransaction)=>Promise<T>,dedicated=true):Promise<T> {
+  if(!dedicated||process.env.NODE_ENV==="test")return db.transaction(tx=>fn(tx));
+  if(!bayuFinanceReviewRequestEnabled()||process.env.SUPABASE_DATABASE_URL)throw new Error("BAYU_REVIEW_DATABASE_SCOPE_DENIED");
+  const connectionString=normalizeBayuReviewDevDsn(process.env.BAYU_REVIEW_DATABASE_URL_DEV??"");
+  bayuReviewPool??=new Pool({connectionString,ssl:{ca:readFileSync("/etc/gpt02-dev/supabase-root-ca-2021.crt","utf8"),rejectUnauthorized:true},
+    max:2,connectionTimeoutMillis:8000,keepAlive:true,application_name:"sc-bayu-case-review-dev"});
+  const client=await bayuReviewPool.connect();let started=false;let committed=false;let discard=false;
+  try {
+    await client.query("SET ROLE sc_bayu_case_review_dev");
+    const role=await client.query("SELECT current_user AS effective_role,session_user AS login_role");
+    if(role.rows[0]?.effective_role!=="sc_bayu_case_review_dev"||role.rows[0]?.login_role!=="sc_bayu_review_login_dev")
+      throw new Error("BAYU_REVIEW_DATABASE_ROLE_MISMATCH");
+    await client.query("BEGIN");started=true;
+    const dialect=new PgDialect();
+    const result=await fn({execute:async statement=>{
+      const query=dialect.sqlToQuery(statement);
+      const rows=await client.query(query.sql,query.params);
+      return {rows:rows.rows};
+    }});
+    await client.query("COMMIT");committed=true;return result;
+  }catch(err){
+    if(!started)discard=true;
+    else if(!committed){try{await client.query("ROLLBACK")}catch{discard=true}}
+    throw err;
+  }finally{client.release(discard)}
+}
 
 // Both the read-only preflight and the request-only submission use the same
 // server-derived evidence. No caller-supplied amounts, dates, or source IDs.
@@ -1328,7 +1362,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
   try {
     // All evidence fields must come from ONE consistent MVCC snapshot.
     // A reviewed digest made from independently timed reads is unsafe.
-    const snapshot=await db.transaction(async(tx)=>{
+    const snapshot=await bayuReviewTransaction(async(tx)=>{
       await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
       if (linkedDevOwnerCandidate) {
         const identities=await tx.execute(sql`
@@ -1340,7 +1374,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
         if (identities.rows.length!==1) return null;
       }
       return readBayuHistoricalSnapshot(tx);
-    });
+    },bayuFinanceReviewRequestEnabled());
     if (snapshot===null) {res.status(403).json({code:"FINANCE_ROLE_REQUIRED"});return;}
     res.json(snapshot);
   } catch(err) {
@@ -1370,7 +1404,7 @@ router.post("/memberships/:id/historical-correction-review-request", adminMiddle
     res.status(400).json({code:"BAYU_REVIEW_REQUEST_INVALID"}); return;
   }
   try {
-    const saved=await db.transaction(async(tx)=>{
+    const saved=await bayuReviewTransaction(async(tx)=>{
       await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE`);
       // Recheck the existing linked Owner identity in the same transaction.
       // A role in the request or a generic admin session is never sufficient.
@@ -1479,7 +1513,7 @@ router.post("/memberships/:id/historical-correction-delegation-proposal", adminM
     res.status(503).json({code:"BAYU_DELEGATION_TARGET_CONFIG_REQUIRED"});return;
   }
   try {
-    const result=await db.transaction(async(tx)=>{
+    const result=await bayuReviewTransaction(async(tx)=>{
       await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE`);
       const owners=await tx.execute(sql`
         SELECT s.email FROM sport_center.users s JOIN public.users p ON lower(btrim(s.email))=lower(btrim(p.email))
@@ -1669,7 +1703,7 @@ router.post("/memberships/:id/historical-correction-finance-assessment", adminMi
     res.status(400).json({code:"BAYU_FINANCE_ASSESSMENT_INVALID"}); return;
   }
   try {
-    const saved=await db.transaction(async(tx)=>{
+    const saved=await bayuReviewTransaction(async(tx)=>{
       await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE`);
       // The existing Finance user must already have CST scope in both systems.
       // This route neither provisions an account nor changes role/company grants.
@@ -1777,7 +1811,7 @@ router.get("/memberships/:id/historical-correction-authorization-readiness", adm
     res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"});return;
   }
   try {
-    const result=await db.transaction(async(tx)=>{
+    const result=await bayuReviewTransaction(async(tx)=>{
       await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
       const owners=await tx.execute(sql`
         SELECT s.email FROM sport_center.users s
