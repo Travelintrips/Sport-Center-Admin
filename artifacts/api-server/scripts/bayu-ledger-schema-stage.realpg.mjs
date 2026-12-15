@@ -4,7 +4,7 @@ import pg from 'pg';
 import {readFileSync} from 'node:fs';
 import {postBayuLedgerStageOnIsolatedPg} from './bayu-ledger-schema-stage.mjs';
 import {buildBayuHistoricalFleetReversalDraft} from './bayu-fleet-reversal-draft.mjs';
-import {buildBayuProjectionFinanceReviewCandidate} from './bayu-projection-finance-review.candidate.mjs';
+import {buildBayuProjectionFinanceReviewCandidate,verifyBayuProjectionDraftReadback} from './bayu-projection-finance-review.candidate.mjs';
 const uri=new URL(process.env.BAYU_SCHEMA_QA_PG_URL??'postgresql://invalid@invalid.invalid/invalid');
 if(process.env.NODE_ENV!=='test'||uri.hostname!=='127.0.0.1'||uri.port!=='55487'||!['/bayu_schema_ci','/bayu_schema_mirror_ci'].includes(uri.pathname)||uri.username!=='postgres')throw Error('QA_LOCALHOST_ONLY');
 const mirrorMode=uri.pathname==='/bayu_schema_mirror_ci';
@@ -123,6 +123,54 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
     assert.equal(handoff.executionAllowed,false);assert.equal(handoff.ownerOtpIssuanceEnabled,false);
     const candidateAfterDrift=buildBayuProjectionFinanceReviewCandidate({baseSnapshot,evidence:{...source,existingFleetOffsets:1},projectionCatalog:catalog});
     assert.equal(candidateAfterDrift.candidateDigest,null);
+    // Proof of the desired distinct draft shape, only in this disposable
+    // transaction. No posting, no supported runtime projection writer, and
+    // neither captured trigger nor an original source row is changed here.
+    await rq('SAVEPOINT qa_distinct_draft_readback');
+    try {
+     const before={baseSnapshot,evidence:source,projectionCatalog:catalog};
+     const ref='QA-DISTINCT-DRAFT-READBACK';
+     const offset=(await rq(`INSERT INTO public.accounting_entries
+       (entry_number,journal_id,date,ref,status,entry_status,source,source_id,total_debit,total_credit,company_id,created_by_id,previous_entry_id)
+       VALUES($1,8194,'2026-09-08',$1,'draft','DRAFT','historical_duplicate_reversal',33462,300000,300000,1,'qa-only',33462) RETURNING id`,[ref])).rows[0].id;
+     await rq(`INSERT INTO public.accounting_entry_lines(entry_id,account_id,debit,credit,company_id)
+       SELECT $1,account_id,credit,debit,company_id FROM public.accounting_entry_lines WHERE entry_id=33462`,[offset]);
+     const readback=async()=>{
+      const readCatalog=(await rq(`SELECT p.proname,md5(pg_get_functiondef(p.oid)) hash,md5(pg_get_triggerdef(t.oid)) trigger_hash,t.tgenabled FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE (t.tgrelid='public.accounting_entry_lines'::regclass AND p.proname='fn_sync_entry_line_to_ledger') OR (t.tgrelid='public.sport_payments'::regclass AND p.proname='sync_sport_payment_to_accounting')`)).rows;
+      assert.equal(readCatalog.length,2);
+      const p=readCatalog.find(x=>x.proname==='fn_sync_entry_line_to_ledger'),m=readCatalog.find(x=>x.proname==='sync_sport_payment_to_accounting');
+      return verifyBayuProjectionDraftReadback({before,afterEvidence:await readHistoricalEvidence(rq),afterCatalog:{projectorHash:p?.hash,projectorTriggerHash:p?.trigger_hash,projectorEnabled:p?.tgenabled,mirrorSyncHash:m?.hash,mirrorSyncTriggerHash:m?.trigger_hash,mirrorSyncEnabled:m?.tgenabled},
+       offsetHeader:(await rq(`SELECT id,entry_number,company_id,journal_id,source::text,source_id,previous_entry_id,date::text,status::text,entry_status,is_reversed,is_voided,voided_at,void_entry_id,total_debit::text,total_credit::text FROM public.accounting_entries WHERE id=$1`,[offset])).rows[0],
+       publicOffsetLines:(await rq(`SELECT id,entry_id,company_id,account_id,debit::text,credit::text FROM public.accounting_entry_lines WHERE entry_id=$1`,[offset])).rows,
+       fleetOffsetLines:(await rq(`SELECT id,company_id,account_id,debit::text,credit::text,source_type,source_id,source_ref,ledger_date::text,period,is_voided FROM public.fleet_ledger_entries WHERE company_id=1 AND source_ref=$1`,[ref])).rows});
+     };
+     assert.equal((await readback()).status,'FLEET_DRAFT_READBACK_MISMATCH');
+     // Simulate the required output of a future authoritative projection
+     // lifecycle by reshaping just the freshly generated, uncommitted draft
+     // clearing row. This is a fixture stimulus, NOT deployment SQL or an
+     // approved correction path; old posted rows are never edited here.
+     const draftRow=(await rq(`SELECT id FROM public.fleet_ledger_entries WHERE company_id=1 AND source_type='historical_duplicate_reversal' AND source_id=33462 AND source_ref=$1 AND account_id=75590 AND debit=0 AND credit=300000 AND NOT is_voided`,[ref])).rows;
+     assert.equal(draftRow.length,1);
+     const simulated=await rq(`UPDATE public.fleet_ledger_entries f SET account_id=a.id,account_code=a.code,account_name=a.name,account_type=a.type::text FROM public.chart_of_accounts a WHERE f.id=$1 AND f.source_ref=$2 AND f.company_id=1 AND a.id=49098 AND a.company_id=1`,[draftRow[0].id,ref]);
+     assert.equal(simulated.rowCount,1);
+     const checked=await readback();
+     assert.equal(checked.status,'DISTINCT_DRAFT_READBACK_MATCHED_REVIEW_ONLY');
+     assert.equal(checked.candidateDigest,handoff.candidateDigest);
+     assert.equal(checked.originalEvidenceUnchanged,true);assert.equal(checked.postingAuthorized,false);
+     const observer=(await q(`SELECT (SELECT count(*) FROM public.accounting_entries WHERE entry_number=$1)::int AS public_count,(SELECT count(*) FROM public.fleet_ledger_entries WHERE source_ref=$1)::int AS fleet_count`,[ref])).rows[0];
+     assert.deepEqual(observer,{public_count:0,fleet_count:0});
+     const publicNet=(await rq(`SELECT l.account_id,sum(l.debit-l.credit)::text AS net FROM public.accounting_entry_lines l JOIN public.accounting_entries e ON e.id=l.entry_id WHERE e.company_id=1 AND e.entry_number=ANY($1::text[]) GROUP BY l.account_id HAVING sum(l.debit-l.credit)<>0`,[['QA46','QA51',ref]])).rows;
+     const fleetNet=(await rq(`SELECT account_id,sum(debit-credit)::text AS net FROM public.fleet_ledger_entries WHERE company_id=1 AND source_ref=ANY($1::text[]) AND NOT is_voided GROUP BY account_id HAVING sum(debit-credit)<>0`,[['QA46','QA51',ref]])).rows;
+     const vector=rows=>Object.fromEntries(rows.map(r=>[String(r.account_id),Number(r.net)]));
+     assert.deepEqual(vector(publicNet),{'75590':300000,'49109':-29730,'72354':-270270});
+     assert.deepEqual(vector(fleetNet),{'49098':300000,'49109':-29730,'72354':-270270});
+     // Inject uncertainty after the matching readback: same verifier refuses
+     // a wrong new row. Nothing is posted, and the savepoint restores both.
+     await rq(`UPDATE public.fleet_ledger_entries SET is_voided=true WHERE id=$1 AND source_ref=$2`,[draftRow[0].id,ref]);
+     assert.equal((await readback()).status,'FLEET_DRAFT_READBACK_MISMATCH');
+    } finally {await rq('ROLLBACK TO SAVEPOINT qa_distinct_draft_readback');}
+    assert.deepEqual(await readHistoricalEvidence(rq),source);
+    console.log('PASS_BAYU_DISTINCT_DRAFT_EXACT_READBACK_AND_ATOMIC_ROLLBACK_QA_ONLY');
     // The current production/DEV review roles are NOT changed. Demonstrate
     // the additional candidate read surface only in this disposable DB.
     // A witness ledger row outside the case must be invisible to the role.

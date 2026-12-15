@@ -14,3 +14,32 @@ test('row order is canonical and extraneous fields are ignored',()=>{const a=fix
 test('new parent source digest or historical line identity creates a different review candidate',()=>{const a=fixture(),b=fixture(),c=fixture(),d=fixture();b.baseSnapshot.reviewFingerprint=b.baseSnapshot.financeReviewHandoff.snapshotDigest='b'.repeat(64);c.evidence.fleetLines[0].id='9999';d.evidence.publicLines[0].id=9999;for(const e of [b,c,d])assert.notEqual(candidate(a).candidateDigest,candidate(e).candidateDigest)});
 const cases=[['missing Fleet evidence',e=>delete e.evidence.fleetLines],['missing nullable source field',e=>delete e.evidence.entries[0].void_entry_id],['foreign company',e=>e.evidence.fleetLines[0].company_id=2],['changed clearing',e=>e.evidence.fleetLines[0].account_id=75590],['changed amount',e=>e.evidence.publicLines[0].debit='300001'],['voided historical row',e=>e.evidence.fleetLines[0].is_voided=true],['changed period',e=>e.evidence.fleetLines[0].period='2026-10'],['prior public offset',e=>e.evidence.existingPublicOffsets=1],['prior Fleet offset',e=>e.evidence.existingFleetOffsets=1],['ambiguous offset count',e=>delete e.evidence.existingFleetOffsets],['duplicate identity',e=>e.evidence.fleetLines[1].id=e.evidence.fleetLines[0].id],['changed reference',e=>e.evidence.fleetLines[0].source_ref='QA wrong'],['different company parent',e=>e.baseSnapshot.financeReviewHandoff.companyId=2],['old unrelated digest',e=>e.baseSnapshot.financeReviewHandoff.snapshotDigest='c'.repeat(64)],['parent held',e=>e.baseSnapshot.financeReviewHandoff.status='SOURCE_OR_PERIOD_HOLD'],['unsafe requested date',e=>e.baseSnapshot.financeReviewHandoff.draftPostingDate='2026-12-16'],['parent execution allowed',e=>e.baseSnapshot.financeReviewHandoff.executionAllowed=true],['unknown projector',e=>e.projectionCatalog.projectorHash='0'.repeat(32)],['disabled projector',e=>e.projectionCatalog.projectorEnabled='D'],['unknown mirror trigger',e=>e.projectionCatalog.mirrorSyncHash='0'.repeat(32)],['changed projector trigger definition',e=>e.projectionCatalog.projectorTriggerHash='0'.repeat(32)],['changed mirror trigger definition',e=>e.projectionCatalog.mirrorSyncTriggerHash='0'.repeat(32)],['unavailable mirror state',e=>delete e.projectionCatalog.mirrorSyncEnabled]];
 for(const [name,mutate] of cases)test('refuses '+name,()=>{const e=fixture();mutate(e);refused(candidate(e))});
+
+import {verifyBayuProjectionDraftReadback as readback} from './bayu-projection-finance-review.candidate.mjs';
+const draftFixture=()=>{
+ const before=fixture(), plan=candidate(before).draft;
+ const offsetHeader={id:40000,entry_number:'QA-DRAFT-OFFSET',company_id:1,journal_id:8194,source:'historical_duplicate_reversal',source_id:33462,previous_entry_id:33462,date:'2026-09-08',status:'draft',entry_status:'DRAFT',is_reversed:false,is_voided:false,voided_at:null,void_entry_id:null,total_debit:'300000',total_credit:'300000.00'};
+ const publicOffsetLines=plan.publicLines.map((l,i)=>({id:500+i,entry_id:offsetHeader.id,company_id:1,account_id:l.accountId,debit:l.debit,credit:l.credit}));
+ const fleetOffsetLines=plan.historicalFleetLines.map((l,i)=>({id:String(600+i),company_id:1,source_type:offsetHeader.source,source_id:33462,source_ref:offsetHeader.entry_number,ledger_date:offsetHeader.date,period:'2026-09',is_voided:false,account_id:l.accountId,debit:l.debit,credit:l.credit}));
+ return {before,afterEvidence:{...structuredClone(before.evidence),existingPublicOffsets:1,existingFleetOffsets:3},afterCatalog:structuredClone(before.projectionCatalog),offsetHeader,publicOffsetLines,fleetOffsetLines};
+};
+test('only exact distinct draft readback qualifies; still no authorization',()=>{const f=draftFixture(),r=readback(f);assert.equal(r.status,'DISTINCT_DRAFT_READBACK_MATCHED_REVIEW_ONLY');assert.equal(r.candidateDigest,candidate(f.before).candidateDigest);assert.equal(r.decision,'NO_GO');assert.equal(r.executionAllowed,false);assert.equal(r.postingAuthorized,false);assert.equal(r.ownerOtpIssuanceEnabled,false);assert.equal(r.originalEvidenceUnchanged,true)});
+for(const [name,mutate,code] of [
+ ['missing projected line',e=>e.fleetOffsetLines.pop(),'FLEET_DRAFT_READBACK_MISMATCH'],
+ ['ordinary clearing projection',e=>e.fleetOffsetLines.find(r=>r.account_id===49098).account_id=75590,'FLEET_DRAFT_READBACK_MISMATCH'],
+ ['additional projected offset',e=>e.afterEvidence.existingFleetOffsets=4,'DRAFT_SCOPE_OR_OFFSET_COUNT_MISMATCH'],
+ ['second public offset',e=>e.afterEvidence.existingPublicOffsets=2,'DRAFT_SCOPE_OR_OFFSET_COUNT_MISMATCH'],
+ ['old original changed',e=>e.afterEvidence.fleetLines[0].id='999','ORIGINAL_EVIDENCE_OR_CATALOG_CHANGED'],
+ ['catalog drift',e=>e.afterCatalog.projectorEnabled='D','ORIGINAL_EVIDENCE_OR_CATALOG_CHANGED'],
+ ['shared journal id changed',e=>e.offsetHeader.journal_id=42,'DRAFT_HEADER_LINK_MISMATCH'],
+ ['posted header instead of draft',e=>e.offsetHeader.status='posted','DRAFT_HEADER_LINK_MISMATCH'],
+ ['wrong linked public entry',e=>e.offsetHeader.previous_entry_id=33443,'DRAFT_HEADER_LINK_MISMATCH'],
+ ['foreign company Fleet row',e=>e.fleetOffsetLines[0].company_id=2,'FLEET_DRAFT_READBACK_MISMATCH'],
+ ['old Fleet row reused',e=>e.fleetOffsetLines[0].id=e.before.evidence.fleetLines[0].id,'FLEET_DRAFT_READBACK_MISMATCH'],
+ ['duplicate public row identity',e=>e.publicOffsetLines[1].id=e.publicOffsetLines[0].id,'PUBLIC_DRAFT_READBACK_MISMATCH'],
+ ['wrong tax amount',e=>e.publicOffsetLines[0].debit='29730.01','PUBLIC_DRAFT_READBACK_MISMATCH'],
+ ['voided new projection',e=>e.fleetOffsetLines[0].is_voided=true,'FLEET_DRAFT_READBACK_MISMATCH'],
+ ['wrong historical period',e=>e.fleetOffsetLines[0].period='2026-10','FLEET_DRAFT_READBACK_MISMATCH'],
+ ['wrong new source ref',e=>e.fleetOffsetLines[0].source_ref='QA46','FLEET_DRAFT_READBACK_MISMATCH'],
+])test('readback refuses '+name,()=>{const f=draftFixture();mutate(f);const r=readback(f);assert.equal(r.status,code);assert.equal(r.executionAllowed,false);assert.equal(r.postingAuthorized,false);assert.equal(r.ownerOtpIssuanceEnabled,false);assert.equal(r.candidateDigest,undefined)});
+test('missing and malformed readback input fails closed',()=>{for(const x of [undefined,null,[],1,{}, {before:null},{before:[]}, {before:{}}]){const r=readback(x);assert.equal(r.status,'DRAFT_SCOPE_OR_OFFSET_COUNT_MISMATCH');assert.equal(r.postingAuthorized,false);assert.equal(r.candidateDigest,undefined)}});

@@ -19,3 +19,17 @@ export declare function buildBayuProjectionFinanceReviewCandidate(input?: {
   requiredDecisions?: string[];
   freshVersionedReviewRequired?: true;
 };
+
+/** Readback candidate only. Does not authorize a write or financial posting. */
+export declare function verifyBayuProjectionDraftReadback(input?: unknown): {
+  status: string;
+  decision: "NO_GO";
+  readOnly: true;
+  executionAllowed: false;
+  financeDecisionVerified: false;
+  ownerOtpIssuanceEnabled: false;
+  postingAuthorized: false;
+  candidateDigest?: string;
+  offsetHeaderId?: string;
+  originalEvidenceUnchanged?: true;
+};
