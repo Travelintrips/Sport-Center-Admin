@@ -2,7 +2,9 @@ import { jest, beforeAll, afterAll, beforeEach, test, expect } from "@jest/globa
 import express from "express";
 import request from "supertest";
 import { Pool } from "pg";
-import { PgDialect } from "drizzle-orm/pg-core";
+import { PgDialect, pgSchema, integer, text } from "drizzle-orm/pg-core";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { DEV_DISABLED_FLAGS,isAllowedDevStagingRequest } from "../../lib/devStagingSafety";
 import { readFileSync } from "node:fs";
 import { bayuDelegationProof } from "../../lib/bayuFinanceDelegationProof";
 
@@ -13,6 +15,10 @@ if(process.env.NODE_ENV!=="test" || uri.hostname!=="127.0.0.1" || uri.port!=="55
 }
 const pool=new Pool({connectionString:uri.toString(),max:3});
 const dialect=new PgDialect();
+// Real auth code below uses this disposable fixture, not a live token or DB.
+const fixtureAuthDb=drizzle(pool);
+const fixtureUsers=pgSchema("sport_center").table("users",{id:integer("id"),role:text("role"),accountStatus:text("account_status")});
+let useActualAuth=false;
 // QA-only source access contract against a disposable PostgreSQL instance.
 // The restrictive policy must still apply if an existing PUBLIC permissive
 // policy is present. Scope includes a potentially unexpected related reversal,
@@ -148,9 +154,17 @@ const txMock=jest.fn(async (fn:(tx:any)=>Promise<unknown>)=>{
 jest.unstable_mockModule("@workspace/db",()=>Object.fromEntries([
  "db","usersTable","gymMembershipsTable","membershipPaymentsTable","paymentsTable","publicMembershipsTable",
  "gymCheckinsTable","bookingsTable","bookingHistoryTable","facilitiesTable"
-].map(name=>[name,name==="db"?{transaction:txMock}:{}])));
+].map(name=>[name,name==="db"?{transaction:txMock,select:fixtureAuthDb.select.bind(fixtureAuthDb)}:name==="usersTable"?fixtureUsers:{}])));
+// The localhost fixture guard above must pass before this synthetic-only key
+// is set. Import actual auth once; keep legacy test-role stubs only for the
+// existing contract tests. The new ingress check uses the real middleware.
+process.env.SESSION_SECRET="bayu-disposable-postgres-http-auth-only-test-secret";
+const fixtureAuth=await import("../../lib/auth.js");
 jest.unstable_mockModule("../../lib/auth",()=>({
- adminMiddleware:(req:any,_res:any,next:any)=>{req.user={role:String(req.headers["x-test-role"]||"anonymous"),userId:Number(req.headers["x-test-user"]||9001)};next();}
+ adminMiddleware:(req:any,res:any,next:any)=>{
+  if(useActualAuth){fixtureAuth.adminMiddleware(req,res,next);return;}
+  req.user={role:String(req.headers["x-test-role"]||"anonymous"),userId:Number(req.headers["x-test-user"]||9001)};next();
+ }
 }));
 jest.unstable_mockModule("../../lib/bayuFinanceReviewRequestEnvironment",()=>({bayuFinanceReviewRequestEnabled:()=>reviewRequestEnabled,bayuProjectionReviewPreviewEnabled:()=>reviewRequestEnabled&&projectionPreviewEnabled}));
 jest.unstable_mockModule("../../lib/bizportalSync",()=>({syncMembershipToBizportal:jest.fn(),syncBookingToBizportal:jest.fn(),pushMembershipPaymentAsBankMutation:jest.fn()}));
@@ -165,6 +179,7 @@ jest.unstable_mockModule("../../services/gymMembershipEntitlement",()=>({isWithi
 jest.unstable_mockModule("../../services/x904AutomationDecision",()=>({x904PaymentConfirmedEventKey:jest.fn()}));
 jest.unstable_mockModule("../../lib/x904NewMemberPin",()=>({chooseThreeDigitX904Pin:jest.fn()}));
 let app:ReturnType<typeof express>;
+let routeForStagedPreview:ReturnType<typeof express.Router>;
 let fixtureOwned=false;
 beforeAll(async()=>{
  const setupClient=await pool.connect();
@@ -304,6 +319,7 @@ beforeAll(async()=>{
   throw err;
  }finally{setupClient.release();}
  const {default:route}=await import("../memberships.js");
+ routeForStagedPreview=route;
  app=express();
  app.use(express.json());
  app.use((req:any,_res,next)=>{req.log={error:()=>{}};next()});
@@ -320,7 +336,7 @@ afterAll(async()=>{
   }
  }finally{await pool.end()}
 },10000);
-beforeEach(()=>{scopedSourceRead=false;reviewRequestEnabled=false;projectionPreviewEnabled=false;queried=0;writeAttempted=false;lastTransactionWasReadOnly=false;txMock.mockClear()});
+beforeEach(()=>{useActualAuth=false;scopedSourceRead=false;reviewRequestEnabled=false;projectionPreviewEnabled=false;queried=0;writeAttempted=false;lastTransactionWasReadOnly=false;txMock.mockClear()});
 test("case-scoped PostgreSQL source access preserves all snapshot checks and excludes unrelated records",async()=>{
  const url="/memberships/80/historical-correction-preflight";
  const preflight=()=>request(app).get(url).set("x-test-role","owner");
@@ -885,9 +901,54 @@ test("DEV projection preview uses scoped source and actual trigger definitions; 
   try{const denied=await get();expect(denied.status).toBe(503);expect(denied.body.code).toBe("BAYU_PROJECTION_PREVIEW_UNAVAILABLE");expect(denied.body.candidateDigest).toBeUndefined()}
   finally{await pool.query(`GRANT SELECT (${grantColumns}) ON public.fleet_ledger_entries TO bayu_source_read_qa`)}
   expect(writeAttempted).toBe(false);expect(await fixture()).toEqual(before);
+  // Exercise the same opt-in ingress predicate as devStaging.ts and actual
+  // admin auth, not the test-role stub. All credentials here are synthetic.
+  const stagedEnv:NodeJS.ProcessEnv={
+    NODE_ENV:"development",APP_ENV:"development",HOST:"127.0.0.1",PORT:"3219",
+    SUPABASE_DATABASE_URL_DEV:"postgresql://sc_booking_dev_737.xssrfshdrtdfupgqwfdw:fixture-only@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres",
+    SUPABASE_URL_DEV:"https://xssrfshdrtdfupgqwfdw.supabase.co",SESSION_SECRET:"fixture-only",DB_POOL_MAX:"1",
+    GYM_X904_DEVICE_SERIAL:"TDBD234200545",WA_DRY_RUN:"true",SC_DEV_REVISION:"cb461fb19d0f88ab601b1bc2d528200f80a54b89",
+    BAYU_FINANCE_REVIEW_REQUEST_DEV_ENABLED:"true",BAYU_PROJECTION_REVIEW_PREVIEW_DEV_ENABLED:"true",
+    BAYU_PROJECTION_REVIEW_PREVIEW_INGRESS_DEV_ENABLED:"false",
+    BAYU_REVIEW_DATABASE_URL_DEV:"postgresql://sc_bayu_review_login_dev:fixture-only@db.xssrfshdrtdfupgqwfdw.supabase.co:5432/postgres",
+    ...Object.fromEntries(DEV_DISABLED_FLAGS.map(k=>[k,"false"]))
+  };
+  const staged=express();
+  staged.use((req:any,res,next)=>{
+    req.log={error:()=>{}};
+    if(!isAllowedDevStagingRequest(req.method,req.originalUrl,stagedEnv)){res.status(403).json({code:"DEV_STAGING_OPERATION_DISABLED"});return;}
+    next();
+  });
+  staged.use("/api",routeForStagedPreview);
+  const url="/api"+path;
+  useActualAuth=true;
+  const ownerToken=fixtureAuth.createToken(9001,"owner");
+  const signed=()=>request(staged).get(url).set("Authorization","Bearer "+ownerToken);
+  expect((await signed()).body.code).toBe("DEV_STAGING_OPERATION_DISABLED");
+  stagedEnv.BAYU_PROJECTION_REVIEW_PREVIEW_INGRESS_DEV_ENABLED="true";
+  const noToken=await request(staged).get(url).set("x-test-role","owner");
+  expect(noToken.status).toBe(401);
+  expect((await request(staged).get(url).set("Authorization","Bearer invalid-fixture-token")).status).toBe(401);
+  const signedResult=await signed();expect(signedResult.status).toBe(200);
+  expect(signedResult.body.candidateDigest).toBe(exact.body.candidateDigest);
+  expect(signedResult.body.executionAllowed).toBe(false);
+  // Role demotion and disabled user invalidate the synthetic signed session.
+  await pool.query("UPDATE sport_center.users SET account_status='inactive' WHERE id=9001");
+  try{const disabled=await signed();expect([401,403]).toContain(disabled.status)}
+  finally{await pool.query("UPDATE sport_center.users SET account_status='active' WHERE id=9001")}
+  await pool.query("UPDATE sport_center.users SET role='admin' WHERE id=9001");
+  try{const demoted=await signed();expect([401,403]).toContain(demoted.status)}
+  finally{await pool.query("UPDATE sport_center.users SET role='owner' WHERE id=9001")}
+  expect((await request(staged).post("/api/memberships/80/historical-correction-review-request").set("Authorization","Bearer "+ownerToken).send({snapshotDigest:exact.body.candidateDigest})).status).toBe(403);
+  expect((await request(staged).post(url).set("Authorization","Bearer "+ownerToken)).status).toBe(403);
+  expect((await request(staged).get(url+"?extra=yes").set("Authorization","Bearer "+ownerToken)).status).toBe(403);
+  expect(await fixture()).toEqual(before);
+  expect(writeAttempted).toBe(false);
+  useActualAuth=false;
+  console.log("PASS_BAYU_PREVIEW_STAGING_SIGNED_OWNER_FIXTURE_SAFE_ONLY");
   console.log("PASS_BAYU_PROJECTION_PREVIEW_ACTUAL_HTTP_SCOPED_REVIEW_ONLY");
  }finally{
-  scopedSourceRead=false;
+  useActualAuth=false;scopedSourceRead=false;
   await pool.query(`DROP TRIGGER IF EXISTS trg_sync_entry_line_to_ledger ON public.accounting_entry_lines;
     DROP TRIGGER IF EXISTS trg_sync_sport_payment_to_accounting ON public.sport_payments;
     DROP FUNCTION IF EXISTS public.fn_sync_entry_line_to_ledger(); DROP FUNCTION IF EXISTS public.sync_sport_payment_to_accounting()`);

@@ -1,3 +1,5 @@
+import { normalizeBayuReviewDevDsn } from "./bayuDelegationDevDsn";
+
 const DEV_PROJECT = "xssrfshdrtdfupgqwfdw";
 
 export const DEV_DISABLED_FLAGS = [
@@ -74,7 +76,20 @@ export function assertDevStagingEnvironment(env: NodeJS.ProcessEnv): {
 }
 
 /** Booking QA and persisted LAN reads only; existing application authorization still applies. */
-export function isAllowedDevStagingRequest(method: string, rawUrl: string): boolean {
+export function isAllowedDevStagingRequest(method: string, rawUrl: string, env?: NodeJS.ProcessEnv): boolean {
+  // Separate opt-in for the exact linked-Owner, read-only case preview.
+  // An omitted env preserves the original staging boundary. No broad
+  // memberships pattern, HEAD, query, or decision/OTP endpoint is admitted.
+  if (rawUrl === "/api/memberships/80/historical-correction-projection-review-preview") {
+    if (method !== "GET" || !env || env.BAYU_FINANCE_REVIEW_REQUEST_DEV_ENABLED !== "true" ||
+        env.BAYU_PROJECTION_REVIEW_PREVIEW_DEV_ENABLED !== "true" ||
+        env.BAYU_PROJECTION_REVIEW_PREVIEW_INGRESS_DEV_ENABLED !== "true") return false;
+    try {
+      assertDevStagingEnvironment(env);
+      normalizeBayuReviewDevDsn(env.BAYU_REVIEW_DATABASE_URL_DEV ?? "");
+      return true;
+    } catch { return false; }
+  }
   const path = rawUrl.split("?")[0];
   if (path.startsWith("/iclock") || /%|\\|\.\./.test(path)) return false;
   if (method === "GET" || method === "HEAD") {

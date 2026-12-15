@@ -25,7 +25,7 @@ markStartupReady();
 const server = createServer((req, res) => {
   res.setHeader("X-Sport-Center-Revision", revision);
   res.setHeader("Cache-Control", "no-store");
-  if (!isAllowedDevStagingRequest(req.method ?? "", req.url ?? "")) {
+  if (!isAllowedDevStagingRequest(req.method ?? "", req.url ?? "", process.env)) {
     res.writeHead(403, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ code: "DEV_STAGING_OPERATION_DISABLED" }));
     return;
