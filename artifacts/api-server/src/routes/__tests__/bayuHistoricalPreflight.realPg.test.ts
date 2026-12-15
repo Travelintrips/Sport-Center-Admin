@@ -12,6 +12,108 @@ if(process.env.NODE_ENV!=="test" || uri.hostname!=="127.0.0.1" || uri.port!=="55
 }
 const pool=new Pool({connectionString:uri.toString(),max:3});
 const dialect=new PgDialect();
+// QA-only source access contract against a disposable PostgreSQL instance.
+// The restrictive policy must still apply if an existing PUBLIC permissive
+// policy is present. Scope includes a potentially unexpected related reversal,
+// not just the expected original IDs. Never apply this fixture to DEV or PROD.
+const bayuSourceReadScopes: ReadonlyArray<readonly [string,string,string]> = [
+  [
+    "sport_center.sport_memberships",
+    "id,start_date,end_date,status",
+    "id=80"
+  ],
+  [
+    "sport_center.sport_membership_payments",
+    "id,membership_id,period_start,period_end,status,payment_proof_url,payment_date",
+    "membership_id=80"
+  ],
+  [
+    "sport_center.sport_payments",
+    "id,source_membership_payment_id,booking_id,settlement_status,status,paid_at",
+    "source_membership_payment_id IN (SELECT id FROM sport_center.sport_membership_payments WHERE membership_id=80)"
+  ],
+  [
+    "sport_center.sport_bookings",
+    "id,membership_payment_id,booking_date",
+    "membership_payment_id IN (SELECT id FROM sport_center.sport_membership_payments WHERE membership_id=80) OR id IN (SELECT booking_id FROM sport_center.sport_payments WHERE source_membership_payment_id IN (SELECT id FROM sport_center.sport_membership_payments WHERE membership_id=80))"
+  ],
+  [
+    "sport_center.accounting_journals",
+    "id,booking_id,payment_id,status,is_reversal,debit_amount,credit_revenue_amount,credit_ppn_amount,reversal_of_id,journal_date,company_id",
+    "id=1128 OR reversal_of_id=1128"
+  ],
+  [
+    "sport_center.bank_mutations",
+    "id,matched_order_id,credit_amount,provider_order_id",
+    "matched_order_id=1347 AND credit_amount=300000 AND provider_order_id='SC-MBP-75'"
+  ],
+  [
+    "sport_center.qris_email_transactions_dev",
+    "id,amount,match_status,provider_reference,issuer_rrn,acquirer",
+    "id=16"
+  ],
+  [
+    "public.sport_payments",
+    "id,payment_number,posting_status,accounting_payment_id,amount",
+    "id=205515"
+  ],
+  [
+    "public.accounting_payments",
+    "id,entry_id,journal_id,status,void_entry_id,amount",
+    "id=11628"
+  ],
+  [
+    "public.accounting_entries",
+    "id,journal_id,source_id,status,total_debit,total_credit,is_voided,is_reversed,voided_at,date,company_id,branch_id,division_id,source_module,source,previous_entry_id",
+    "id IN (33443,33462) OR (source::text='historical_duplicate_reversal' AND source_id IN (33443,33462)) OR previous_entry_id IN (33443,33462)"
+  ],
+  [
+    "public.accounting_entry_lines",
+    "id,entry_id,account_id,debit,credit",
+    "entry_id IN (33443,33462)"
+  ],
+  [
+    "public.financial_periods",
+    "company_id,year,month,is_closed",
+    "company_id=1 AND year=2026 AND month BETWEEN 9 AND 12"
+  ],
+  [
+    "public.accounting_period_locks",
+    "company_id,year,month,status",
+    "company_id IN (0,1) AND year=2026 AND month BETWEEN 9 AND 12"
+  ],
+  [
+    "public.financial_closings",
+    "company_id,period,status",
+    "company_id=1 AND period IN ('2026-09','2026-10','2026-11','2026-12')"
+  ],
+  [
+    "sport_center.accounting_period_locks",
+    "period_start,period_end,is_locked",
+    "period_start < date '2027-01-01' AND period_end >= date '2026-09-01'"
+  ],
+  [
+    "sport_center.bank_reconciliation_closing",
+    "company_id,period_year,period_month,status",
+    "(company_id IS NULL OR company_id=1) AND period_year=2026 AND period_month BETWEEN 9 AND 12"
+  ],
+  [
+    "sport_center.accounting_journal_lines",
+    "id,journal_id,line_type,account_code,account_name,amount",
+    "journal_id=1128"
+  ],
+  [
+    "sport_center.tax_transactions",
+    "id,reference_id,reference_type,reference_number,transaction_date,status,transaction_type,tax_code,tax_rate,dpp,tax_amount,dpp_nilai_lain,grand_total,reversal_of_id",
+    "(reference_type='sport_center_payment' AND reference_id IN (530,540)) OR reversal_of_id IN (5392,5421)"
+  ],
+  [
+    "public.gl_tax_lines",
+    "id,accounting_entry_id,company_id,tax_type,rate,base_amount,tax_amount,direction,period,entity_type,entity_id,is_reported,reported_at",
+    "accounting_entry_id IN (33443,33462) OR (entity_type='historical_duplicate_reversal' AND entity_id IN ('3972','3982'))"
+  ]
+];
+let scopedSourceRead=false;
 let queried=0;
 let writeAttempted=false;
 let reviewRequestEnabled=false;
@@ -20,6 +122,7 @@ const txMock=jest.fn(async (fn:(tx:any)=>Promise<unknown>)=>{
  const client=await pool.connect();
  await client.query("BEGIN");
  try {
+  if(scopedSourceRead)await client.query("SET LOCAL ROLE bayu_source_read_qa");
   const ret=await fn({execute:async (fragment:any)=>{
    const compiled=dialect.sqlToQuery(fragment);
    queried++;
@@ -164,6 +267,14 @@ beforeAll(async()=>{
  CREATE TABLE sport_center.accounting_period_locks(period_start date,period_end date,is_locked boolean);
  CREATE TABLE sport_center.bank_reconciliation_closing(company_id integer,period_year integer,period_month integer,status text);
  `);
+  // This role and its policies exist only in the synthetic fixture.
+  await setupClient.query("CREATE ROLE bayu_source_read_qa NOLOGIN NOSUPERUSER NOBYPASSRLS; GRANT USAGE ON SCHEMA public,sport_center TO bayu_source_read_qa");
+  for(const [table,columns,predicate] of bayuSourceReadScopes){
+   await setupClient.query("ALTER TABLE "+table+" ENABLE ROW LEVEL SECURITY");
+   await setupClient.query("CREATE POLICY fixture_public_permissive ON "+table+" FOR SELECT TO PUBLIC USING (true)");
+   await setupClient.query("GRANT SELECT ("+columns+") ON "+table+" TO bayu_source_read_qa");
+   await setupClient.query("CREATE POLICY fixture_case_restrictive ON "+table+" AS RESTRICTIVE FOR SELECT TO bayu_source_read_qa USING ("+predicate+")");
+  }
   await setupClient.query("COMMIT");
   transactionStarted=false;
   fixtureOwned=true;
@@ -184,10 +295,87 @@ afterAll(async()=>{
   if(fixtureOwned){
     await pool.query("DROP SCHEMA sport_center CASCADE");
     await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings,public.gl_tax_lines,public.users,public.approval_requests,public.user_allowed_companies,public.bizportal_email_otp_codes");
+    await pool.query("REVOKE USAGE ON SCHEMA public FROM bayu_source_read_qa; DROP ROLE bayu_source_read_qa");
   }
  }finally{await pool.end()}
 },10000);
-beforeEach(()=>{reviewRequestEnabled=false;queried=0;writeAttempted=false;lastTransactionWasReadOnly=false;txMock.mockClear()});
+beforeEach(()=>{scopedSourceRead=false;reviewRequestEnabled=false;queried=0;writeAttempted=false;lastTransactionWasReadOnly=false;txMock.mockClear()});
+test("case-scoped PostgreSQL source access preserves all snapshot checks and excludes unrelated records",async()=>{
+ const url="/memberships/80/historical-correction-preflight";
+ const preflight=()=>request(app).get(url).set("x-test-role","owner");
+ const baseline=await preflight();
+ expect(baseline.status).toBe(200);
+ scopedSourceRead=true;
+ const scoped=await preflight();
+ expect(scoped.status).toBe(200);
+ expect(scoped.body.reviewFingerprint).toBe(baseline.body.reviewFingerprint);
+ expect(scoped.body).toEqual(baseline.body);
+ // Other members and companies must remain invisible even if a pre-existing
+ // permissive PUBLIC policy grants every row (simulated in the fixture).
+ await pool.query(`
+ INSERT INTO sport_center.sport_memberships VALUES(81,'2026-12-11','2027-01-11','active');
+ INSERT INTO sport_center.sport_membership_payments VALUES(999,81,'2026-12-11','2027-01-11','confirmed',NULL,NULL);
+ INSERT INTO sport_center.sport_bookings VALUES(999,999,'2026-12-11');
+ INSERT INTO sport_center.sport_payments VALUES(999,999,999,'settled','confirmed',NULL);
+ INSERT INTO public.financial_periods VALUES(2,2026,9,true);
+ `);
+ try{
+  const client=await pool.connect();
+  try {
+   await client.query("BEGIN");
+   await client.query("SET LOCAL ROLE bayu_source_read_qa");
+   for (const [table,where] of [
+    ["sport_center.sport_memberships","id=81"],
+    ["sport_center.sport_membership_payments","id=999"],
+    ["sport_center.sport_bookings","id=999"],
+    ["sport_center.sport_payments","id=999"],
+    ["public.financial_periods","company_id=2"]
+   ]){
+    const r=await client.query("SELECT count(*)::int AS n FROM "+table+" WHERE "+where);
+    expect(r.rows[0].n).toBe(0);
+   }
+   await client.query("SAVEPOINT deny_write");
+   await expect(client.query("UPDATE sport_center.sport_memberships SET status='inactive' WHERE id=80")).rejects.toMatchObject({code:"42501"});
+   await client.query("ROLLBACK TO SAVEPOINT deny_write");
+   await client.query("ROLLBACK");
+  }finally{await client.query("ROLLBACK");client.release()}
+  const unrelated=await preflight();
+  expect(unrelated.status).toBe(200);
+  expect(unrelated.body).toEqual(baseline.body);
+  // Unexpected offset/reversal IDs and global locks must remain visible.
+  await pool.query(`
+   INSERT INTO sport_center.accounting_journals(id,booking_id,payment_id,status,is_reversal,reversal_of_id)
+    VALUES(99991,791,540,'posted',true,1128),(99992,791,540,'posted',true,1128);
+   INSERT INTO public.accounting_entries(id,source,source_id,previous_entry_id)
+    VALUES(99991,'historical_duplicate_reversal',33462,33462);
+   INSERT INTO public.gl_tax_lines(id,entity_type,entity_id) VALUES(99991,'historical_duplicate_reversal','3982');
+   INSERT INTO public.accounting_period_locks VALUES(0,2026,9,'locked');
+  `);
+  const changed=await preflight();
+  expect(changed.status).toBe(200);
+  expect(changed.body.reviewFingerprint).not.toBe(baseline.body.reviewFingerprint);
+  expect(changed.body.blockers).toContain("DUPLICATE_REVERSAL_DETECTED");
+  expect(changed.body.blockers).toContain("PERIOD_CLOSURE_REVIEW_REQUIRED");
+  scopedSourceRead=false;
+  const full=await preflight();
+  expect(full.status).toBe(200);
+  expect(changed.body).toEqual(full.body);
+  expect(writeAttempted).toBe(false);
+ }finally{
+  scopedSourceRead=false;
+  await pool.query(`
+   DELETE FROM public.accounting_period_locks WHERE company_id=0 AND year=2026 AND month=9;
+   DELETE FROM public.gl_tax_lines WHERE id=99991;
+   DELETE FROM public.accounting_entries WHERE id=99991;
+   DELETE FROM sport_center.accounting_journals WHERE id IN(99991,99992);
+   DELETE FROM public.financial_periods WHERE company_id=2;
+   DELETE FROM sport_center.sport_payments WHERE id=999;
+   DELETE FROM sport_center.sport_bookings WHERE id=999;
+   DELETE FROM sport_center.sport_membership_payments WHERE id=999;
+   DELETE FROM sport_center.sport_memberships WHERE id=81;
+  `);
+ }
+},15000);
 test("actual HTTP Owner preflight uses read-only repeatable-read PostgreSQL and never writes",async()=>{
  const before=await pool.query("SELECT period_start,period_end,status FROM sport_center.sport_membership_payments WHERE id=75");
  const result=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
