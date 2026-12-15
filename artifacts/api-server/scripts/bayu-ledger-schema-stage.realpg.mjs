@@ -127,28 +127,55 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
     // A witness ledger row outside the case must be invisible to the role.
     await rq(`INSERT INTO public.fleet_ledger_entries(company_id,ledger_date,period,source_type,source_id,source_ref,account_id,account_code,account_name,account_type,debit,credit,description,created_by)
       SELECT company_id,ledger_date,period,source_type,999999,'QA-UNRELATED',account_id,account_code,account_name,account_type,debit,credit,'QA unrelated witness',created_by FROM public.fleet_ledger_entries WHERE source_ref='QA46' LIMIT 1`);
-    await rq(`CREATE ROLE bayu_projection_read_qa NOLOGIN NOSUPERUSER NOBYPASSRLS; GRANT USAGE ON SCHEMA public TO bayu_projection_read_qa;
+    // Another company may reuse a reference: never reveal it.
+    await rq(`INSERT INTO public.fleet_ledger_entries(company_id,ledger_date,period,source_type,source_id,source_ref,account_id,account_code,account_name,account_type,debit,credit,description,created_by)
+      SELECT 2,ledger_date,period,source_type,source_id,source_ref,account_id,account_code,account_name,account_type,debit,credit,'QA cross-company witness',created_by FROM public.fleet_ledger_entries WHERE company_id=1 AND source_ref='QA46' LIMIT 1`);
+    // Recreate the actual disabled DEV role and original policy/column shape
+    // only inside this disposable database; apply the exact candidate SQL.
+    await rq(`CREATE ROLE sc_bayu_case_review_dev NOLOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT NOCREATEROLE NOCREATEDB CONNECTION LIMIT 0; GRANT USAGE ON SCHEMA public TO sc_bayu_case_review_dev;
       ALTER TABLE public.accounting_entries ENABLE ROW LEVEL SECURITY;
       ALTER TABLE public.accounting_entry_lines ENABLE ROW LEVEL SECURITY;
       ALTER TABLE public.fleet_ledger_entries ENABLE ROW LEVEL SECURITY;
-      CREATE POLICY qa_projection_entries ON public.accounting_entries FOR SELECT TO bayu_projection_read_qa USING (company_id=1 AND (id IN(33443,33462) OR previous_entry_id IN(33443,33462) OR (source::text='historical_duplicate_reversal' AND source_id IN(33443,33462))));
-      CREATE POLICY qa_projection_lines ON public.accounting_entry_lines FOR SELECT TO bayu_projection_read_qa USING (company_id=1 AND entry_id IN(33443,33462));
-      CREATE POLICY qa_projection_fleet ON public.fleet_ledger_entries FOR SELECT TO bayu_projection_read_qa USING (company_id=1 AND (source_ref IN('QA46','QA51') OR (source_type='historical_duplicate_reversal' AND source_id IN(33443,33462))));
-      GRANT SELECT(id,company_id,source_id,source,status,date,entry_number,is_reversed,is_voided,voided_at,void_entry_id,previous_entry_id) ON public.accounting_entries TO bayu_projection_read_qa;
-      GRANT SELECT(id,entry_id,company_id,account_id,debit,credit) ON public.accounting_entry_lines TO bayu_projection_read_qa;
-      SAVEPOINT no_fleet_scope; SET LOCAL ROLE bayu_projection_read_qa`);
-    await assert.rejects(readHistoricalEvidence(rq),/permission denied/);
+      CREATE POLICY bayu_case_source_read_dev ON public.accounting_entries FOR SELECT TO sc_bayu_case_review_dev USING (id IN(33443,33462) OR previous_entry_id IN(33443,33462) OR (source::text='historical_duplicate_reversal' AND source_id IN(33443,33462)));
+      CREATE POLICY bayu_case_source_limit_dev ON public.accounting_entries AS RESTRICTIVE FOR SELECT TO sc_bayu_case_review_dev USING (id IN(33443,33462) OR previous_entry_id IN(33443,33462) OR (source::text='historical_duplicate_reversal' AND source_id IN(33443,33462)));
+      CREATE POLICY bayu_case_source_read_dev ON public.accounting_entry_lines FOR SELECT TO sc_bayu_case_review_dev USING (entry_id IN(33443,33462));
+      CREATE POLICY bayu_case_source_limit_dev ON public.accounting_entry_lines AS RESTRICTIVE FOR SELECT TO sc_bayu_case_review_dev USING (entry_id IN(33443,33462));
+      GRANT SELECT(id,company_id,source_id,source,status,date,is_reversed,is_voided,voided_at,previous_entry_id) ON public.accounting_entries TO sc_bayu_case_review_dev;
+      GRANT SELECT(id,entry_id,account_id,debit,credit) ON public.accounting_entry_lines TO sc_bayu_case_review_dev;
+      SAVEPOINT no_fleet_scope; SET LOCAL ROLE sc_bayu_case_review_dev`);
+    await assert.rejects(rq('SELECT id FROM public.fleet_ledger_entries LIMIT 1'),/permission denied/);
     await rq('ROLLBACK TO SAVEPOINT no_fleet_scope');
-    // Rollback above also restores the prior role. This grant is test-only;
-    // a real scoped read policy requires separate review, never a fallback.
-    await rq(`GRANT SELECT(id,company_id,account_id,debit,credit,source_type,source_id,source_ref,ledger_date,period,is_voided) ON public.fleet_ledger_entries TO bayu_projection_read_qa; SET LOCAL ROLE bayu_projection_read_qa`);
+    const scopeSql=readFileSync(new URL('./bayu-projection-read-scope.dev.candidate.sql',import.meta.url),'utf8');
+    await rq('SAVEPOINT not_dev');
+    await assert.rejects(rq(scopeSql),/BAYU_DEV_SANDBOX_ONLY/);
+    await rq('ROLLBACK TO SAVEPOINT not_dev');
+    // Marker only, no real merchant rows or credentials.
+    await rq('CREATE TABLE sport_center.qris_email_transactions_dev(id integer)');
+    await rq(scopeSql);
+    await rq('SAVEPOINT duplicate_policy');
+    await assert.rejects(rq(scopeSql),/BAYU_PROJECTION_SCOPE_ALREADY_EXISTS/);
+    await rq('ROLLBACK TO SAVEPOINT duplicate_policy');
+    await rq('SET LOCAL ROLE sc_bayu_case_review_dev');
     const restricted=await readHistoricalEvidence(rq);
     const scopedHandoff=buildBayuProjectionFinanceReviewCandidate({baseSnapshot,evidence:restricted,projectionCatalog:catalog});
     assert.equal(scopedHandoff.candidateDigest,handoff.candidateDigest);
     const scope=(await rq(`SELECT count(id)::int n,has_table_privilege('public.fleet_ledger_entries','INSERT') AS can_insert,has_table_privilege('public.fleet_ledger_entries','UPDATE') AS can_update,has_table_privilege('public.fleet_ledger_entries','DELETE') AS can_delete FROM public.fleet_ledger_entries`)).rows[0];
     assert.deepEqual(scope,{n:6,can_insert:false,can_update:false,can_delete:false});
+    await rq('SAVEPOINT private_column');
+    await assert.rejects(rq('SELECT description FROM public.fleet_ledger_entries LIMIT 1'),/permission denied/);
+    await rq('ROLLBACK TO SAVEPOINT private_column');
+    await rq('RESET ROLE');
+    // Verify that scope detects case-linked offset evidence, rather than
+    // hiding it to produce a false zero-replay count.
+    await rq(`INSERT INTO public.fleet_ledger_entries(company_id,ledger_date,period,source_type,source_id,source_ref,account_id,account_code,account_name,account_type,debit,credit,description,created_by)
+      SELECT company_id,ledger_date,period,'historical_duplicate_reversal',33462,'QA-LINKED-OFFSET',account_id,account_code,account_name,account_type,debit,credit,'QA offset witness',created_by FROM public.fleet_ledger_entries WHERE company_id=1 AND source_ref='QA51' LIMIT 1`);
+    await rq('SET LOCAL ROLE sc_bayu_case_review_dev');
+    const replayEvidence=await readHistoricalEvidence(rq);
+    assert.equal(replayEvidence.existingFleetOffsets,1);
+    assert.equal(buildBayuProjectionFinanceReviewCandidate({baseSnapshot,evidence:replayEvidence,projectionCatalog:catalog}).candidateDigest,null);
     await rq('RESET ROLE');
     console.log('PASS_BAYU_CANDIDATE_SCOPED_READ_WITHOUT_WRITE_OR_FALLBACK');
+    console.log('PASS_BAYU_EXACT_DEV_SCOPE_DDL_AND_CROSS_COMPANY_REFUSAL_ROLLBACK');
    }finally{await reviewClient.query('ROLLBACK');reviewClient.release()}
    assert.deepEqual(await snapshot(),original);
    console.log('PASS_BAYU_PROJECTION_FINANCE_REVIEW_CANDIDATE_REALPG_ROLLBACK');
