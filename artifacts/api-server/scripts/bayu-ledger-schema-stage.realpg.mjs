@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import pg from 'pg';
 import {readFileSync} from 'node:fs';
 import {postBayuLedgerStageOnIsolatedPg} from './bayu-ledger-schema-stage.mjs';
+import {buildBayuHistoricalFleetReversalDraft} from './bayu-fleet-reversal-draft.mjs';
 const uri=new URL(process.env.BAYU_SCHEMA_QA_PG_URL??'postgresql://invalid@invalid.invalid/invalid');
 if(process.env.NODE_ENV!=='test'||uri.hostname!=='127.0.0.1'||uri.port!=='55487'||!['/bayu_schema_ci','/bayu_schema_mirror_ci'].includes(uri.pathname)||uri.username!=='postgres')throw Error('QA_LOCALHOST_ONLY');
 const mirrorMode=uri.pathname==='/bayu_schema_mirror_ci';
@@ -99,6 +100,74 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
   const mismapped=await snapshot();
   await assert.rejects(run(),/BAYU_SCHEMA_FLEET_HISTORICAL_ACCOUNT_MAPPING_REVIEW_REQUIRED/);
   assert.deepEqual(await snapshot(),mismapped);
+  // The plan derives both independent offsets from exact historical rows.
+  // It is deliberately non-executable; no projector mechanism is installed.
+  const evidence={
+   entries:(await q(`SELECT id,company_id,source_id,source::text,status::text,date::text,entry_number,is_reversed,is_voided,voided_at,void_entry_id FROM public.accounting_entries WHERE id IN(33443,33462)`)).rows,
+   publicLines:(await q(`SELECT id,entry_id,company_id,account_id,debit::text,credit::text FROM public.accounting_entry_lines WHERE entry_id IN(33443,33462)`)).rows,
+   fleetLines:(await q(`SELECT id,company_id,account_id,debit::text,credit::text,source_type,source_id,source_ref,ledger_date::text,period,is_voided FROM public.fleet_ledger_entries WHERE company_id=1 AND source_ref IN('QA46','QA51')`)).rows,
+   existingPublicOffsets:(await q(`SELECT count(*)::int n FROM public.accounting_entries WHERE previous_entry_id=33462 OR (source='historical_duplicate_reversal' AND source_id=33462)`)).rows[0].n,
+   existingFleetOffsets:(await q(`SELECT count(*)::int n FROM public.fleet_ledger_entries WHERE company_id=1 AND source_type='historical_duplicate_reversal' AND source_id=33462`)).rows[0].n,
+  };
+  const plan=buildBayuHistoricalFleetReversalDraft(evidence);
+  assert.equal(plan.status,'DISTINCT_HISTORICAL_PROJECTION_DRAFT_FINANCE_REVIEW_REQUIRED');
+  assert.equal(plan.readOnly,true);assert.equal(plan.executable,false);assert.equal(plan.postingDateApprovedForExecution,false);
+  const lines=rows=>rows.map(({accountId,debit,credit})=>[accountId,debit,credit]);
+  assert.deepEqual(lines(plan.draft.publicLines),[[49109,'29730.00','0.00'],[72354,'270270.00','0.00'],[75590,'0.00','300000.00']]);
+  assert.deepEqual(lines(plan.draft.historicalFleetLines),[[49098,'0.00','300000.00'],[49109,'29730.00','0.00'],[72354,'270270.00','0.00']]);
+  for(const mutate of [
+   e=>e.fleetLines.pop(),e=>e.fleetLines[0].is_voided=true,e=>e.fleetLines[0].company_id=2,
+   e=>e.fleetLines[0].period='2026-10',e=>e.fleetLines[0].debit='9.01',e=>e.fleetLines[0].source_id=999,
+   e=>e.entries[0].is_reversed=true,e=>e.publicLines[0].account_id=999,e=>e.existingFleetOffsets=1,
+   e=>e.fleetLines[0].id=e.fleetLines[1].id,e=>e.existingPublicOffsets=1,
+  ]){const bad=structuredClone(evidence);mutate(bad);const rejected=buildBayuHistoricalFleetReversalDraft(bad);assert.equal(rejected.draft,null);assert.equal(rejected.executable,false)}
+  assert.deepEqual(await snapshot(),mismapped);
+  console.log('PASS_BAYU_HISTORICAL_FLEET_REVERSAL_DRAFT_AND_REFUSALS');
+  // Counterexample, using the existing projector in a rolled-back disposable
+  // transaction. An ordinary public companion would flow to BOTH ledgers;
+  // do not post it as a correction for a projection-only account difference.
+  const projectionClient=await pool.connect();
+  try{
+   await projectionClient.query('BEGIN');
+   const pq=(sql,params)=>projectionClient.query(sql,params);
+   const publicNet=async(refs)=>(await pq(`SELECT a.account_id,SUM(a.debit-a.credit)::text net
+     FROM public.accounting_entry_lines a JOIN public.accounting_entries e ON e.id=a.entry_id
+     WHERE e.company_id=1 AND e.entry_number=ANY($1::text[]) GROUP BY a.account_id`,[refs])).rows;
+   const fleetNet=async(refs)=>(await pq(`SELECT account_id,SUM(debit-credit)::text net
+     FROM public.fleet_ledger_entries WHERE company_id=1 AND NOT is_voided
+     AND source_ref=ANY($1::text[]) GROUP BY account_id`,[refs])).rows;
+   const vector=rows=>Object.fromEntries(rows.filter(r=>Number(r.net)!==0).map(r=>[String(r.account_id),Number(r.net)]));
+   const validPublic=vector(await publicNet(['QA46']));
+   const validFleet=vector(await fleetNet(['QA46']));
+   assert.deepEqual(validPublic,{'49109':-29730,'72354':-270270,'75590':300000});
+   assert.deepEqual(validFleet,{'49098':300000,'49109':-29730,'72354':-270270});
+   const qaDraft=async(ref,source,sourceId)=>(await pq(`INSERT INTO public.accounting_entries
+    (entry_number,journal_id,date,ref,status,entry_status,source,source_id,total_debit,total_credit,company_id,created_by_id)
+    VALUES($1,8194,'2026-09-08',$1,'draft','DRAFT',$2::accounting_entry_source,$3,300000,300000,1,'qa-only') RETURNING id`,[ref,source,sourceId])).rows[0].id;
+   const offsetRef='QA-DRIFT-OFFSET';
+   const offset=await qaDraft(offsetRef,'historical_duplicate_reversal',33462);
+   await pq(`INSERT INTO public.accounting_entry_lines(entry_id,account_id,debit,credit,company_id)
+      SELECT $1,account_id,credit,debit,company_id FROM public.accounting_entry_lines WHERE entry_id=33462`,[offset]);
+   const withOffset=['QA46','QA51',offsetRef];
+   assert.deepEqual(vector(await publicNet(withOffset)),validPublic);
+   assert.deepEqual(vector(await fleetNet(withOffset)),{'49098':600000,'49109':-29730,'72354':-270270,'75590':-300000});
+   // No approved posting is being modelled: both new headers remain DRAFT.
+   // The actual insert-only projector already mirrors their lines.
+   const companionRef='QA-DRIFT-COMPANION';
+   const companion=await qaDraft(companionRef,'manual',null);
+   await pq(`INSERT INTO public.accounting_entry_lines(entry_id,account_id,debit,credit,company_id)
+      VALUES($1,75590,300000,0,1),($1,49098,0,300000,1)`,[companion]);
+   const withCompanion=[...withOffset,companionRef];
+   assert.deepEqual(vector(await fleetNet(withCompanion)),validFleet);
+   assert.deepEqual(vector(await publicNet(withCompanion)),{'49098':-300000,'49109':-29730,'72354':-270270,'75590':600000});
+   assert.notDeepEqual(vector(await publicNet(withCompanion)),validPublic);
+   const drafted=(await pq(`SELECT status::text,entry_status FROM public.accounting_entries WHERE id=ANY($1::int[]) ORDER BY id`,[[offset,companion]])).rows;
+   assert.deepEqual(drafted,[{status:'draft',entry_status:'DRAFT'},{status:'draft',entry_status:'DRAFT'}]);
+   // Public and fleet must each retain their own valid historical vector.
+   // This test does not grant a projection-specific accounting write path.
+  }finally{await projectionClient.query('ROLLBACK');projectionClient.release()}
+  assert.deepEqual(await snapshot(),mismapped);
+  console.log('PASS_BAYU_ORDINARY_COMPANION_DUAL_LEDGER_COUNTEREXAMPLE_ROLLBACK');
   const restored=await q("UPDATE public.fleet_ledger_entries SET account_id=75590,account_code='1-1024-CST',account_name='Clearing' WHERE company_id=1 AND source_ref IN('QA46','QA51') AND account_id=49098");
   assert.equal(restored.rowCount,2);
   assert.deepEqual(await snapshot(),initial);
