@@ -40,7 +40,7 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
         const enumValues = en.enumName === "recon_candidate_type"
           ? en.enumValues.filter((value: string) => value !== "group_payment") : en.enumValues;
         await pool.query(
-          `DO $ BEGIN CREATE TYPE ${name} AS ENUM (${enumValues.map(quote).join(",")}); EXCEPTION WHEN duplicate_object THEN NULL; END $`,
+          `DO $$ BEGIN CREATE TYPE ${name} AS ENUM (${enumValues.map(quote).join(",")}); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
         );
         type = name;
       }
