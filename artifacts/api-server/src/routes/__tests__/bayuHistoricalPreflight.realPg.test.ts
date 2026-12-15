@@ -66,7 +66,7 @@ beforeAll(async()=>{
     "to_regclass('public.accounting_payments') IS NULL AND " +
     "to_regclass('public.accounting_entries') IS NULL AND " +
     "to_regclass('public.accounting_entry_lines') IS NULL AND "+
-    "to_regclass('public.financial_periods') IS NULL AND to_regclass('public.accounting_period_locks') IS NULL AND to_regclass('public.financial_closings') IS NULL AND to_regclass('public.gl_tax_lines') IS NULL AND to_regclass('public.users') IS NULL AND to_regclass('public.approval_requests') IS NULL AS empty"
+    "to_regclass('public.financial_periods') IS NULL AND to_regclass('public.accounting_period_locks') IS NULL AND to_regclass('public.financial_closings') IS NULL AND to_regclass('public.gl_tax_lines') IS NULL AND to_regclass('public.users') IS NULL AND to_regclass('public.approval_requests') IS NULL AND to_regclass('public.user_allowed_companies') IS NULL AS empty"
   );
   if(!empty.rows[0]?.empty)throw Error("BAYU_REALPG_FIXTURE_NOT_EMPTY");
   await setupClient.query("BEGIN");
@@ -75,6 +75,7 @@ beforeAll(async()=>{
  CREATE SCHEMA sport_center;
  CREATE TABLE sport_center.users(id integer PRIMARY KEY,email text,role text,account_status text);
  CREATE TABLE public.users(id integer PRIMARY KEY,email text,role text,system_role text,is_active boolean,status text,company_id integer);
+ CREATE TABLE public.user_allowed_companies(user_id text,company_id integer);
  CREATE TABLE public.approval_requests(id bigserial PRIMARY KEY,company_id integer,module text,doc_type text,doc_id integer,doc_number text,
   requested_by text,status text,approver_role text,approval_type text,metadata jsonb,approved_by text,approved_at timestamptz,decided_by text,decided_at timestamptz);
  INSERT INTO sport_center.users VALUES(9001,'qa-owner@example.invalid','owner','active');
@@ -180,7 +181,7 @@ afterAll(async()=>{
   // In particular, a rejected nonempty database must survive unchanged.
   if(fixtureOwned){
     await pool.query("DROP SCHEMA sport_center CASCADE");
-    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings,public.gl_tax_lines,public.users,public.approval_requests");
+    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings,public.gl_tax_lines,public.users,public.approval_requests,public.user_allowed_companies");
   }
  }finally{await pool.end()}
 },10000);
@@ -377,3 +378,83 @@ test("DEV review request records a pending case only, with live-linked synthetic
  }finally{await pool.query("DELETE FROM public.approval_requests");}
  expect(await snapshot()).toEqual(before);
 },20000);
+
+test("DEV Finance assessment is a separate non-posting decision with existing CST authority only",async()=>{
+ const root="/memberships/80/historical-correction-";
+ const get=()=>request(app).get(root+"preflight").set("x-test-role","owner");
+ const owner=(digest:string)=>request(app).post(root+"review-request").set("x-test-role","owner").send({snapshotDigest:digest});
+ const priorFlag=process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED;
+ const snap=await get();
+ const digest=snap.body.reviewFingerprint;
+ const payload={requestId:"1",snapshotDigest:digest,decision:"ACCEPT_ACCOUNTING_DRAFT",
+   postingDate:"2026-09-08",reason:"QA only: reviewed draft values and period."};
+ const assess=(body:any=payload,role="finance",user=9010)=>request(app).post(root+"finance-assessment")
+   .set("x-test-role",role).set("x-test-user",String(user)).send(body);
+ const financialState=async()=>(await pool.query(`SELECT
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM sport_center.sport_memberships x) member,
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM sport_center.sport_membership_payments x) membership_payments,
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM sport_center.sport_bookings x) bookings,
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM sport_center.sport_payments x) payments,
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM sport_center.accounting_journals x) journals,
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM public.sport_payments x) mirror,
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM public.accounting_payments x) accounting_payments,
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM public.accounting_entries x) accounting_entries,
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM public.gl_tax_lines x) taxes,
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM sport_center.bank_mutations x) bank`)).rows[0];
+ const before=await financialState();
+ try {
+  await pool.query(`INSERT INTO sport_center.users VALUES
+    (9010,'qa-finance@example.invalid','finance','active'),(9011,'qa-other@example.invalid','finance','active'),
+    (9012,'qa-unscoped@example.invalid','finance','active'),(9013,'qa-disabled@example.invalid','finance','active');
+    INSERT INTO public.users VALUES
+    (9010,'qa-finance@example.invalid','finance',NULL,true,'active',1),
+    (9011,'qa-other@example.invalid','finance',NULL,true,'active',4),
+    (9012,'qa-unscoped@example.invalid','finance',NULL,true,'active',NULL),
+    (9013,'qa-disabled@example.invalid','finance',NULL,false,'active',1)`);
+  delete process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED;
+  reviewRequestEnabled=true;
+  expect((await assess()).status).toBe(404);
+  process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED="true";
+  expect((await assess()).status).toBe(409);
+  expect((await assess(payload,"owner",9001)).status).toBe(403);
+  expect((await assess(payload,"finance",9011)).status).toBe(403);
+  expect((await assess(payload,"finance",9012)).status).toBe(403);
+  expect((await assess(payload,"finance",9013)).status).toBe(403);
+  const opened=await owner(digest);
+  expect(opened.status).toBe(201);
+  payload.requestId=opened.body.requestId;
+  // A requester cannot assess their own request by changing session/DB role.
+  await pool.query("UPDATE sport_center.users SET role='finance' WHERE id=9001; UPDATE public.users SET role='finance',system_role=NULL,company_id=1 WHERE id=9002");
+  try {expect((await assess(payload,"finance",9001)).status).toBe(409);}
+  finally{await pool.query("UPDATE sport_center.users SET role='owner' WHERE id=9001; UPDATE public.users SET role='super_admin',system_role='super_admin',company_id=NULL WHERE id=9002")}
+  // Existing explicit company scope is recognized, but source drift is still denied.
+  await pool.query("INSERT INTO public.user_allowed_companies VALUES('9012',1)");
+  try {expect((await assess({...payload,snapshotDigest:"a".repeat(64)},"finance",9012)).status).toBe(409);}
+  finally{await pool.query("DELETE FROM public.user_allowed_companies WHERE user_id='9012'")}
+
+  expect((await assess({...payload,postingDate:"2026-10-05"})).status).toBe(400);
+  expect((await assess({...payload,snapshotDigest:"a".repeat(64)})).status).toBe(409);
+  expect((await assess({...payload,executionAllowed:true})).status).toBe(400);
+  await pool.query("UPDATE sport_center.sport_membership_payments SET period_end='2027-01-12' WHERE id=138");
+  try {expect((await assess()).status).toBe(409);}
+  finally{await pool.query("UPDATE sport_center.sport_membership_payments SET period_end='2027-01-11' WHERE id=138")}
+  const results=await Promise.all([assess(),assess()]);
+  expect(results.filter(r=>r.status===201)).toHaveLength(1);
+  expect(results.filter(r=>r.status===409)).toHaveLength(1);
+  const receipt=results.find(r=>r.status===201)!.body;
+  expect(receipt).toMatchObject({status:"reviewed",reviewDecisionStatus:"ACCOUNTING_DRAFT_ASSESSED_ONLY",executionAllowed:false,financePostingAllowed:false,ownerOtpVerified:false});
+  const rows=(await pool.query("SELECT * FROM public.approval_requests ORDER BY id")).rows;
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toMatchObject({status:"pending",approved_by:null,approved_at:null,decided_by:null,decided_at:null});
+  expect(rows[1]).toMatchObject({status:"reviewed",approved_by:null,approved_at:null,decided_by:"qa-finance@example.invalid",
+    metadata:{snapshotDigest:digest,requestId:payload.requestId,decision:"ACCEPT_ACCOUNTING_DRAFT",executionAllowed:false,postingAllowed:false,stillRequired:["AUTHORIZED_MIRROR_REVIEW_FINALIZATION","REPORT_PAIR_RECONCILIATION","OWNER_OTP"]}});
+  expect((await assess()).status).toBe(409);
+  expect((await get()).body.financeReviewHandoff.reviewDecisionStatus).toBe("NOT_VERIFIED");
+  expect(await financialState()).toEqual(before);
+ }finally{
+  if(priorFlag===undefined)delete process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED;
+  else process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED=priorFlag;
+  await pool.query("DELETE FROM public.approval_requests; DELETE FROM sport_center.users WHERE id BETWEEN 9010 AND 9013; DELETE FROM public.users WHERE id BETWEEN 9010 AND 9013");
+ }
+ expect(await financialState()).toEqual(before);
+},25000);

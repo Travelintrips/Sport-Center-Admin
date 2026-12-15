@@ -1438,6 +1438,122 @@ router.post("/memberships/:id/historical-correction-review-request", adminMiddle
   }
 });
 
+// Record a separate, non-posting Finance assessment. This is not a release
+// approval: mirror finalization, report reconciliation and Owner OTP are still required.
+router.post("/memberships/:id/historical-correction-finance-assessment", adminMiddleware, async (req,res) => {
+  res.setHeader("Cache-Control","no-store");
+  if (!bayuFinanceReviewRequestEnabled() || process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED!=="true") {
+    res.status(404).json({code:"BAYU_FINANCE_ASSESSMENT_DISABLED"}); return;
+  }
+  const session=(req as any).user;
+  if (session?.role!=="finance" || !Number.isSafeInteger(session.userId) || session.userId<=0) {
+    res.status(403).json({code:"BAYU_ASSESSMENT_FINANCE_REQUIRED"}); return;
+  }
+  if (req.params.id!=="80") {
+    res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"}); return;
+  }
+  const input=req.body;
+  if (!input || typeof input!=="object" || Array.isArray(input) ||
+      Object.keys(input).length!==5 ||
+      typeof input.requestId!=="string" || !/^[1-9][0-9]{0,18}$/.test(input.requestId) ||
+      typeof input.snapshotDigest!=="string" || !/^[a-f0-9]{64}$/.test(input.snapshotDigest) ||
+      !["ACCEPT_ACCOUNTING_DRAFT","REJECT_ACCOUNTING_DRAFT"].includes(input.decision) ||
+      input.postingDate!=="2026-09-08" || typeof input.reason!=="string" ||
+      input.reason.trim().length<12 || input.reason.trim().length>1000) {
+    res.status(400).json({code:"BAYU_FINANCE_ASSESSMENT_INVALID"}); return;
+  }
+  try {
+    const saved=await db.transaction(async(tx)=>{
+      await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE`);
+      // The existing Finance user must already have CST scope in both systems.
+      // This route neither provisions an account nor changes role/company grants.
+      const identities=await tx.execute(sql`
+        SELECT s.id,s.email FROM sport_center.users s
+        JOIN public.users p ON lower(btrim(p.email))=lower(btrim(s.email))
+        WHERE s.id=${session.userId} AND s.role::text='finance'
+          AND lower(coalesce(s.account_status,''))='active'
+          AND p.role='finance' AND p.is_active IS TRUE AND lower(coalesce(p.status,''))='active'
+          AND (p.company_id=1 OR (p.company_id IS NULL AND EXISTS (
+            SELECT 1 FROM public.user_allowed_companies c
+            WHERE c.user_id::text=p.id::text AND c.company_id=1
+          )))
+        LIMIT 2
+      `);
+      const actor=identities.rows[0] as any;
+      if (identities.rows.length!==1 || typeof actor?.email!=="string" || !actor.email.trim()) {
+        return {status:403,body:{code:"BAYU_ASSESSMENT_CST_FINANCE_REQUIRED"}};
+      }
+      const prior=await tx.execute(sql`
+        SELECT id,status,requested_by,metadata,approved_by,approved_at,decided_by,decided_at,approver_role,approval_type
+        FROM public.approval_requests
+        WHERE company_id=1 AND module='sport_center'
+          AND doc_type='bayu_historical_duplicate_review' AND doc_id=80 ORDER BY id LIMIT 2
+      `);
+      const p=prior.rows[0] as any;
+      if (prior.rows.length!==1 || String(p?.id)!==input.requestId ||
+          p.status!=="pending" || p.approver_role!=="finance_approver" ||
+          p.approval_type!=="historical_duplicate_review_request" ||
+          p.approved_by!==null || p.approved_at!==null || p.decided_by!==null || p.decided_at!==null ||
+          typeof p.requested_by!=="string" || !p.requested_by.trim() ||
+          p.requested_by.trim().toLowerCase()===actor.email.trim().toLowerCase() ||
+          p.metadata?.purpose!=="sc-bayu-80-historical-duplicate-finance-review-v1" ||
+          p.metadata?.requestOnly!==true || p.metadata?.executionAllowed!==false ||
+          p.metadata?.snapshotDigest!==input.snapshotDigest || p.metadata?.snapshotVersion!=="v9" ||
+          p.metadata?.membershipId!==80 || p.metadata?.duplicateMembershipPaymentId!==51 ||
+          p.metadata?.octoberMembershipPaymentId!==75 || p.metadata?.duplicatePublicEntryId!==33462 ||
+          p.metadata?.preservePublicEntryId!==33443 || p.metadata?.originalSportCenterJournalId!==1128 ||
+          p.metadata?.draftPostingDate!==input.postingDate || p.metadata?.cashOutflowAllowed!==false ||
+          p.metadata?.novemberReceiptCreationAllowed!==false) {
+        return {status:409,body:{code:"BAYU_ASSESSMENT_PENDING_REQUEST_REQUIRED"}};
+      }
+      const snapshot=await readBayuHistoricalSnapshot(tx);
+      if (snapshot.reviewFingerprint!==input.snapshotDigest ||
+          snapshot.financeReviewHandoff.status!=="DRAFT_READY_FOR_FINANCE_REVIEW" ||
+          snapshot.financeReviewHandoff.draftPostingDate!==input.postingDate) {
+        return {status:409,body:{code:"BAYU_ASSESSMENT_SOURCE_OR_PERIOD_CHANGED"}};
+      }
+      const existing=await tx.execute(sql`
+        SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center'
+          AND doc_type='bayu_historical_duplicate_finance_assessment' AND doc_id=80 LIMIT 1
+      `);
+      if (existing.rows.length) {
+        return {status:409,body:{code:"BAYU_ASSESSMENT_ALREADY_RECORDED"}};
+      }
+      const metadata={
+        purpose:"sc-bayu-80-accounting-draft-finance-assessment-v1",
+        requestId:input.requestId,snapshotDigest:input.snapshotDigest,snapshotVersion:"v9",
+        decision:input.decision,postingDate:input.postingDate,reason:input.reason.trim(),
+        membershipId:80,duplicateMembershipPaymentId:51,octoberMembershipPaymentId:75,
+        reviewScope:["DUPLICATE_NO_BANK_OUTFLOW","TAX_TREATMENT_AND_HISTORICAL_POSTING_PERIOD"],
+        stillRequired:["AUTHORIZED_MIRROR_REVIEW_FINALIZATION","REPORT_PAIR_RECONCILIATION","OWNER_OTP"],
+        cashOutflowAllowed:false,novemberReceiptCreationAllowed:false,
+        postingAllowed:false,executionAllowed:false,ownerOtpVerified:false,
+      };
+      const created=await tx.execute(sql`
+        INSERT INTO public.approval_requests
+          (company_id,module,doc_type,doc_id,doc_number,requested_by,status,approver_role,approval_type,metadata,decided_by,decided_at)
+        VALUES(1,'sport_center','bayu_historical_duplicate_finance_assessment',80,'SC-BAYU-80-20261214',
+          ${p.requested_by},'reviewed','finance_approver','historical_duplicate_finance_assessment',
+          ${JSON.stringify(metadata)}::jsonb,${actor.email},CURRENT_TIMESTAMP)
+        RETURNING id
+      `);
+      const id=String(created.rows[0]?.id??"");
+      if (created.rows.length!==1 || !/^\d+$/.test(id)) throw new Error("BAYU_ASSESSMENT_PERSIST_FAILED");
+      return {status:201,body:{assessmentId:id,requestId:input.requestId,decision:input.decision,
+        status:"reviewed",reviewDecisionStatus:"ACCOUNTING_DRAFT_ASSESSED_ONLY",
+        executionAllowed:false,financePostingAllowed:false,ownerOtpVerified:false}};
+    });
+    res.status(saved.status).json(saved.body);
+  } catch(err) {
+    const code=(err as any)?.code ?? (err as any)?.cause?.code;
+    if (code==="40001" || code==="40P01") {
+      res.status(409).json({code:"BAYU_ASSESSMENT_CONCURRENT_RETRY"});return;
+    }
+    req.log.error({err},"Bayu non-posting Finance assessment unavailable");
+    res.status(503).json({code:"BAYU_ASSESSMENT_UNAVAILABLE"});
+  }
+});
+
 router.get("/memberships/:id/payments", adminMiddleware, async (req, res) => {
   try {
     const id = parseInt(String(req.params.id));

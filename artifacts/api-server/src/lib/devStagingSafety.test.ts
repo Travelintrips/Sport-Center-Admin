@@ -153,6 +153,7 @@ describe("Bayu review submission only", () => {
     const enabled={...environment(),BAYU_FINANCE_REVIEW_REQUEST_DEV_ENABLED:"true"};
     expect(bayuFinanceReviewRequestEnabled(enabled)).toBe(true);
     expect(isAllowedDevStagingRequest("POST","/api/memberships/80/historical-correction-review-request")).toBe(false);
+    expect(isAllowedDevStagingRequest("POST","/api/memberships/80/historical-correction-finance-assessment")).toBe(false);
     expect(bayuFinanceReviewRequestEnabled({...enabled,NODE_ENV:"production"})).toBe(false);
     expect(bayuFinanceReviewRequestEnabled({...enabled,APP_ENV:"production"})).toBe(false);
     expect(bayuFinanceReviewRequestEnabled({...enabled,SUPABASE_DATABASE_URL:"postgresql://prod.invalid/postgres"})).toBe(false);
