@@ -68,6 +68,7 @@ suite(
   "PIN payment and access pipeline: real HTTP, triggers, RLS and worker",
   () => {
     let request: any;
+    let browserApp: import("express").Express;
     registerWaBookingApprovalRegressionTests({ pool, request: () => request });
     registerGymIdentityEntryRegressionTests({ pool, request: () => request });
     registerPaymentSubmissionRegressionTests({ pool, request: () => request });
@@ -176,6 +177,9 @@ suite(
         auditLogsTable,
       ])
         await makeTable(t);
+      if (process.env.SC934_MANDIRI_BROWSER === "1") {
+        await makeTable((await import("@workspace/db")).facilityImagesTable);
+      }
       await ensureFixtureRole("anon");
       await ensureFixtureRole("authenticated");
       await ensureFixtureRole("sport_center_app", true);
@@ -387,6 +391,11 @@ suite(
       adminToken = createToken(303, "finance");
       disabledToken = createToken(304, "staff");
       demotedToken = createToken(305, "staff");
+      if (process.env.SC934_MANDIRI_BROWSER === "1") {
+        app.use("/api", (await import("../facilities.js")).default);
+        app.use("/api", (await import("../settings.js")).default);
+        browserApp = app;
+      }
       request = supertest(app);
     }, 30000);
     afterAll(async () => {
@@ -1391,7 +1400,8 @@ suite(
         }
         // Use a deterministic day after the signed reserved-card rollout.
         // Application time and the isolated SQL clock advance together.
-        matrixDay = "2026-11-20";
+        matrixDay = process.env.SC934_MANDIRI_BROWSER === "1"
+          ? new Date(jest.getRealSystemTime() + 7 * 3600000).toISOString().slice(0,10) : "2026-11-20";
         matrixStart = new Date(matrixDay + "T08:00:00+07:00");
         oldOnlyPin = process.env.GYM_X904_NONMEMBER_ONLY_PIN;
         oldFastWake = process.env.GYM_X904_PAID_GYM_FAST_WAKE_ENABLED;
@@ -1512,7 +1522,8 @@ suite(
         expect((await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true})).status).toBe(409);
         expect(await counts()).toEqual({bookings:1,payments:1,grants:1});
       }
-      async function matrixLifecycle(id: number, s: MatrixIdentity, replayConfirmation = false, signedReservedCard = false) {
+      async function matrixLifecycle(id: number, s: MatrixIdentity, replayConfirmation = false, signedReservedCard = false,
+        observe?: (step: "active" | "collected" | "checkin") => Promise<void>) {
         if(s.source === "admin" && s.identity === "card") await matrixHandover(id);
         const pay = await payment(id);
         const original = await grant(id);
@@ -1565,6 +1576,7 @@ suite(
             expect(replay.body.visCard?.state).not.toBe("needs_review");
           }
         }
+        await observe?.("active");
         if (s.source === "gym_public_guest" && s.identity === "card") {
           const reservation = (await pool.query("SELECT * FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1", [id])).rows[0];
           expect(reservation).toMatchObject({ state: "reserved", collected_at: null, payment_id: pay.id, user_pin: s.pin });
@@ -1574,6 +1586,7 @@ suite(
               .set("Authorization", "Bearer " + matrixAdminToken).send({ physicalCardHandedOver: true });
             expect({ status: handover.status, error: handover.body.error }).toEqual({ status: 200, error: undefined });
             expect(handover.body).toMatchObject({ state: "collected", cardCode: "VIS001" });
+            await observe?.("collected");
           }
         }
         if(s.source === "admin" && s.identity === "card") {
@@ -1642,6 +1655,7 @@ suite(
         expect(await matrixBooking(id)).toMatchObject({ source: s.source, status: "completed", checked_in_at: scanAt, completed_at: completedAt });
         expect((await pool.query("SELECT count(*)::int n FROM sport_center.booking_history WHERE booking_id=$1 AND note LIKE 'Check-in%'", [id])).rows[0].n).toBe(1);
         expect((await pool.query("SELECT count(*)::int n FROM sport_center.booking_history WHERE booking_id=$1 AND to_status='completed' AND note NOT LIKE 'Check-in%'", [id])).rows[0].n).toBe(1);
+        await observe?.("checkin");
         const expiry = new Date(Math.min(ackAt.getTime() + 12 * 3600000, Date.parse(matrixDay + "T23:00:00+07:00")));
         expect(new Date((await grant(id)).expires_at)).toEqual(expiry);
         await matrixSnapshot(new Date(expiry.getTime() + 1000), s.pin, 1);
@@ -1674,6 +1688,179 @@ suite(
           expect((await request.post(path).set("Authorization","Bearer "+matrixAdminToken).send({physicalCardReturned:true})).status).toBe(200);
           expect(await counts()).toEqual({bookings:1,payments:1,grants:1});
           expect(await commands()).toHaveLength(2);
+        }
+      }
+
+
+      // Opt-in only, on the same disposable SQL fixture as the HTTP matrix.
+      if (process.env.SC934_MANDIRI_BROWSER === "1") {
+        // Use the same Finance decision endpoints as the application. Each case
+        // has an empty isolated fixture, even when the same PIN/card is used.
+        const flows = [
+          ...variants.slice(0, 2).map(s => ({ s, actor: "Admin" })),
+          ...variants.slice(0, 2).map(s => ({ s, actor: "AdminLapangan" })),
+          ...variants.slice(2).map(s => ({ s, actor: "Mandiri" })),
+        ];
+        async function setActor(actor: string) {
+          if (actor !== "AdminLapangan") return;
+          const login = await request.post("/api/auth/login").send({
+            email: "field-admin@isolated.invalid", password: "IsolatedFieldAdmin-905-Only",
+          });
+          expect(login.status).toBe(200);
+          expect(login.body.user).toMatchObject({ id: 307, role: "admin_booking" });
+          matrixAdminToken = login.body.token;
+        }
+        const tryCancel = (id: number) => request.patch("/api/bookings/" + id)
+          .set("Authorization", "Bearer " + adminToken)
+          .send({ status: "cancelled", adminNotes: "SC934 ISOLATED CANCELLATION TEST" });
+        test("SC934 guard cancellation rollback restores the rejected PIN hold", async () => {
+          const s = variants[2];
+          const id = await matrixCheckout(s, false);
+          const receipt = await payment(id);
+          const rejected = await request.patch("/api/payments/" + receipt.id)
+            .set("Authorization", "Bearer " + adminToken)
+            .send({status: "rejected", notes: "SC934 ROLLBACK RECEIPT"});
+          expect(rejected.status).toBe(200);
+          const before = await matrixCancellationState(id);
+          expect(before.grants[0].access_state).toBe("pending");
+          await pool.query("ALTER TABLE sport_center.booking_cancellations ADD CONSTRAINT sc934_injected_failure CHECK (reason <> 'SC934 ISOLATED CANCELLATION TEST') NOT VALID");
+          try {
+            expect((await tryCancel(id)).status).toBe(500);
+            expect(await matrixCancellationState(id)).toEqual(before);
+            expect(await commands()).toHaveLength(0);
+          } finally {
+            await pool.query("ALTER TABLE sport_center.booking_cancellations DROP CONSTRAINT sc934_injected_failure");
+          }
+          console.log("SC934 ROLLBACK_PASS");
+        });
+        test("SC934 guard rejected public PIN with existing command evidence stays held", async () => {
+          const s = variants[2];
+          const id = await matrixCheckout(s, false);
+          const receipt = await payment(id);
+          const rejected = await request.patch("/api/payments/" + receipt.id)
+            .set("Authorization", "Bearer " + adminToken)
+            .send({status: "rejected", notes: "SC934 HISTORY RECEIPT"});
+          expect(rejected.status).toBe(200);
+          const before = await grant(id);
+          // Only test evidence in this disposable SQL cluster, no connected service.
+          await pool.query("INSERT INTO sport_center.x904_user_commands(device_serial,command_type,user_pin,payload,requested_by,idempotency_key,state) VALUES($1,'ACTIVATE_USER',$2,$3,301,$4,'completed')",
+            [before.device_serial, s.pin, JSON.stringify({accessId:Number(before.access_id)}), "SC934-EXISTING-HISTORY"]);
+          const previous = await commands();
+          expect((await tryCancel(id)).status).toBe(200);
+          expect(await grant(id)).toEqual(before);
+          expect(await commands()).toEqual(previous);
+          console.log("SC934 KEEP_HISTORY_PASS");
+        });
+        for (const { s, actor } of flows) {
+          const label = actor + " " + (s.identity === "pin" ? "PIN" : "VIS");
+          test("SC934 cancel " + label, async () => {
+            await setActor(actor);
+            const id = await matrixCheckout(s, false, actor === "AdminLapangan");
+            const receipt = await payment(id);
+            expect(receipt.status).toBe("pending");
+            const before = await matrixCancellationState(id);
+            const pending = await tryCancel(id);
+            expect([pending.status, pending.body.code]).toEqual([409, "BOOKING_PAYMENT_PENDING"]);
+            expect(await matrixCancellationState(id)).toEqual(before);
+            const rejected = await request.patch("/api/payments/" + receipt.id)
+              .set("Authorization", "Bearer " + adminToken)
+              .send({ status: "rejected", notes: "SC934 SYNTHETIC RECEIPT REJECTED" });
+            expect(rejected.status).toBe(200);
+            const afterReject = await matrixCancellationState(id);
+            expect(afterReject.payments).toEqual([expect.objectContaining({status:"rejected"})]);
+            expect((await tryCancel(id)).status).toBe(200);
+            await tick(new Date(matrixStart.getTime() + 2000));
+            const after = await matrixCancellationState(id);
+            expect(after.booking.status).toBe("cancelled");
+            expect(after.payments).toEqual(afterReject.payments);
+            expect(after.cancellations).toEqual([expect.objectContaining({refund_status:"none"})]);
+            expect(Number(after.cancellations[0].refund_amount)).toBe(0);
+            expect(after.commands).toHaveLength(0);
+            if (actor === "Mandiri" && s.identity === "pin") {
+              const retry = await submit(true, matrixDay, s.name, s.pin, false);
+              console.log("SC934 Mandiri PIN cancelled, previous=" + after.grants[0]?.access_state +
+                ", new checkout HTTP=" + retry.status);
+              expect(retry.status).toBe(201);
+              expect(retry.body.id).not.toBe(id);
+              expect((await payment(retry.body.id)).status).toBe("pending");
+              expect((await matrixCancellationState(id)).payments).toEqual(afterReject.payments);
+              expect(await commands()).toHaveLength(0);
+            }
+            for (const g of after.grants) {
+              expect(g.activated_at).toBeNull();
+              expect(g.access_state).toBe("expired");
+            }
+            console.log("SC934 " + label + " CANCEL_PASS");
+          });
+          if (s.source !== "admin") continue;
+          test("SC934 protected paid " + label, async () => {
+            await setActor(actor);
+            const id = await matrixCheckout(s, false, true);
+            if (actor === "AdminLapangan") {
+              expect((await payment(id)).status).toBe("pending");
+              expect(await commands()).toHaveLength(0);
+              await matrixConfirm(id);
+            }
+            expect((await payment(id)).status).toBe("confirmed");
+            const before = await matrixCancellationState(id);
+            const locked = await tryCancel(id);
+            expect([locked.status, locked.body.code]).toEqual([409, "BOOKING_CANCELLATION_REQUIRES_REFUND"]);
+            expect(await matrixCancellationState(id)).toEqual(before);
+            await matrixLifecycle(id, s);
+            expect((await payment(id)).status).toBe("confirmed");
+            console.log("SC934 " + label + " PAID_LIFECYCLE_PASS");
+          });
+        }
+        for (const s of variants.filter(v => v.source === "gym_public_guest")) {
+          test("SC934 browser " + s.identity, async () => {
+            const { runMandiriBrowser } = await import("./gymMandiriBrowser.regressions");
+            await pool.query("UPDATE sport_center.sport_settings SET qris_image_url=$1", [
+              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+XwS9WQAAAABJRU5ErkJggg==",
+            ]);
+            await runMandiriBrowser({
+              app: browserApp, day: matrixDay,
+              customer: s.identity === "pin" ? s.name : "MATRIX PUBLIC VIS GUEST",
+              pin: s.identity === "pin" ? s.pin : undefined,
+              setAmount: value => { scanAmount = value; },
+              checkEmpty: async () => {
+                expect(await counts()).toEqual({ bookings: 0, payments: 0, grants: 0 });
+                expect(await commands()).toHaveLength(0);
+                expect(storageCalls).toBe(0);
+              },
+              confirm: async (id, orderNumber) => {
+                expect(await matrixBooking(id)).toMatchObject({
+                  order_number: orderNumber, source: s.source, status: "waiting_confirmation",
+                  booking_date: matrixDay, checked_in_at: null,
+                });
+                expect((await payment(id)).status).toBe("pending");
+                expect(storageCalls).toBe(1);
+                await tick(matrixStart);
+                expect(await commands()).toHaveLength(0);
+                await matrixConfirm(id);
+                expect((await payment(id)).status).toBe("confirmed");
+                const protectedState = await matrixCancellationState(id);
+                const refused = await tryCancel(id);
+                expect([refused.status, refused.body.code]).toEqual([409, "BOOKING_CANCELLATION_REQUIRES_REFUND"]);
+                expect(await matrixCancellationState(id)).toEqual(protectedState);
+              },
+              lifecycle: (id, observe) => matrixLifecycle(id, s, false, false, observe),
+              finish: async id => {
+                const booking = await matrixBooking(id);
+                if (s.identity === "card") {
+                  const returned = await request.post("/api/admin/wa-bookings/" + booking.order_number + "/return-vis")
+                    .set("Authorization", "Bearer " + matrixAdminToken)
+                    .send({ physicalCardReturned: true, x904ReadbackChecked: true });
+                  expect(returned.status).toBe(200);
+                  expect(returned.body.state).toBe("returned");
+                  const result = await pool.query("SELECT state, collected_at, returned_at FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1", [id]);
+                  expect(result.rows).toEqual([{ state: "returned", collected_at: expect.any(Date), returned_at: expect.any(Date) }]);
+                }
+                expect(booking).toMatchObject({ status: "completed", checked_in_at: expect.any(Date) });
+                expect(await counts()).toEqual({ bookings: 1, payments: 1, grants: 1 });
+                expect((await grant(id)).access_state).toBe("expired");
+              },
+            });
+          }, 90000);
         }
       }
 
@@ -2320,7 +2507,12 @@ suite(
             .toEqual([{ refund_status: "none", cancelled_by_user_id: 303 }]);
           await tick(new Date(matrixStart.getTime() + 2000));
           expect(await commands()).toHaveLength(0);
-          expect((await grant(id)).activated_at).toBeNull();
+          expect(await grant(id)).toMatchObject({ activated_at: null, access_state: "expired" });
+          const retry = await submit(true, matrixDay, variants[2].name, variants[2].pin, false);
+          expect(retry.status).toBe(201);
+          expect(retry.body.id).not.toBe(id);
+          expect((await payment(retry.body.id)).status).toBe("pending");
+          expect(await commands()).toHaveLength(0);
         });
 
         test("a rejected receipt cannot be confirmed later through the original payment row", async () => {
