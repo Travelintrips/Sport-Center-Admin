@@ -1,0 +1,19 @@
+export const accountingDraftFixture=()=>({
+ internalLines:[
+  {id:3391,journal_id:1128,line_type:'debit',account_code:'1-1024-CST',account_name:'Clearing',amount:'300000.00'},
+  {id:3392,journal_id:1128,line_type:'credit',account_code:'4-1017-CST',account_name:'Revenue',amount:'270270.27'},
+  {id:3393,journal_id:1128,line_type:'credit',account_code:'2-1020-CST',account_name:'VAT',amount:'29729.73'},
+ ],
+ publicLines:[33443,33462].flatMap((entry_id,i)=>[
+  {line_id:i?17658:17612,account_id:75590,debit:'300000',credit:'0'},
+  {line_id:i?17659:17613,account_id:72354,debit:'0',credit:'270270'},
+  {line_id:i?17660:17614,account_id:49109,debit:'0',credit:'29730'},
+ ].map(r=>({...r,entry_id,status:'posted',is_reversed:false,voided:false}))),
+ internalTax:[530,540].map((reference_id,i)=>({id:i?5421:5392,reference_id,reference_type:'sport_center_payment',
+  reference_number:'SCPAY-SC-'+reference_id,transaction_date:'2026-09-08',status:'posted',transaction_type:'original',
+  tax_code:'PPN_OUT_11',tax_rate:'11',dpp:'270270',tax_amount:'29730',dpp_nilai_lain:'247747.50',grand_total:'300000',reversal_of_id:null})),
+ publicTax:[530,540].map((id,i)=>({id:i?3982:3972,accounting_entry_id:i?33462:33443,company_id:1,tax_type:'PPN_OUT',
+  rate:'11',base_amount:'270270',tax_amount:'29730',direction:'out',period:'2026-09',entity_type:'sport_center_payment',
+  entity_id:String(id),is_reported:false,reported_at:null})),
+ existingPublicOffsets:0,existingPublicTaxOffsets:0,
+});

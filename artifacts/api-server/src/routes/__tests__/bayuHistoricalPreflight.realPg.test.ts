@@ -64,7 +64,7 @@ beforeAll(async()=>{
     "to_regclass('public.accounting_payments') IS NULL AND " +
     "to_regclass('public.accounting_entries') IS NULL AND " +
     "to_regclass('public.accounting_entry_lines') IS NULL AND "+
-    "to_regclass('public.financial_periods') IS NULL AND to_regclass('public.accounting_period_locks') IS NULL AND to_regclass('public.financial_closings') IS NULL AS empty"
+    "to_regclass('public.financial_periods') IS NULL AND to_regclass('public.accounting_period_locks') IS NULL AND to_regclass('public.financial_closings') IS NULL AND to_regclass('public.gl_tax_lines') IS NULL AS empty"
   );
   if(!empty.rows[0]?.empty)throw Error("BAYU_REALPG_FIXTURE_NOT_EMPTY");
   await setupClient.query("BEGIN");
@@ -116,15 +116,34 @@ beforeAll(async()=>{
  (33443,8194,530,'posted',300000,300000,false,false),
  (33462,8194,540,'posted',300000,300000,false,false);
  INSERT INTO public.accounting_entry_lines VALUES
- (1,33462,49109,0,29730),
- (2,33462,72354,0,270270),
- (3,33462,75590,300000,0),
- (4,33443,49109,0,29730),
- (5,33443,72354,0,270270),
- (6,33443,75590,300000,0);
+ (17658,33462,75590,300000,0),
+ (17659,33462,72354,0,270270),
+ (17660,33462,49109,0,29730),
+ (17612,33443,75590,300000,0),
+ (17613,33443,72354,0,270270),
+ (17614,33443,49109,0,29730);
  ALTER TABLE public.accounting_entries ADD COLUMN voided_at timestamptz,
    ADD COLUMN date date DEFAULT '2026-09-08', ADD COLUMN company_id integer DEFAULT 1,
-   ADD COLUMN branch_id integer, ADD COLUMN division_id integer, ADD COLUMN source_module text;
+   ADD COLUMN branch_id integer, ADD COLUMN division_id integer, ADD COLUMN source_module text,
+   ADD COLUMN source text DEFAULT 'sport_center_payment', ADD COLUMN previous_entry_id integer;
+ CREATE TABLE sport_center.accounting_journal_lines(id integer PRIMARY KEY,journal_id integer,line_type text,
+   account_code text,account_name text,amount numeric);
+ INSERT INTO sport_center.accounting_journal_lines VALUES
+   (3391,1128,'debit','1-1024-CST','Clearing',300000),
+   (3392,1128,'credit','4-1017-CST','Revenue',270270.27),
+   (3393,1128,'credit','2-1020-CST','VAT',29729.73);
+ CREATE TABLE sport_center.tax_transactions(id integer PRIMARY KEY,reference_id integer,reference_type text,
+   reference_number text,transaction_date date,status text,transaction_type text,tax_code text,tax_rate numeric,
+   dpp numeric,tax_amount numeric,dpp_nilai_lain numeric,grand_total numeric,reversal_of_id integer);
+ INSERT INTO sport_center.tax_transactions VALUES
+   (5392,530,'sport_center_payment','SCPAY-SC-530','2026-09-08','posted','original','PPN_OUT_11',11,270270,29730,247747.50,300000,NULL),
+   (5421,540,'sport_center_payment','SCPAY-SC-540','2026-09-08','posted','original','PPN_OUT_11',11,270270,29730,247747.50,300000,NULL);
+ CREATE TABLE public.gl_tax_lines(id integer PRIMARY KEY,accounting_entry_id integer,company_id integer,tax_type text,
+   rate numeric,base_amount numeric,tax_amount numeric,direction text,period text,entity_type text,entity_id text,
+   is_reported boolean,reported_at timestamptz);
+ INSERT INTO public.gl_tax_lines VALUES
+   (3972,33443,1,'PPN_OUT',11,270270,29730,'out','2026-09','sport_center_payment','530',false,NULL),
+   (3982,33462,1,'PPN_OUT',11,270270,29730,'out','2026-09','sport_center_payment','540',false,NULL);
  ALTER TABLE sport_center.accounting_journals ADD COLUMN journal_date date DEFAULT '2026-09-08',
    ADD COLUMN company_id integer DEFAULT 1;
  CREATE TABLE public.financial_periods(company_id integer,year integer,month integer,is_closed boolean);
@@ -151,7 +170,7 @@ afterAll(async()=>{
   // In particular, a rejected nonempty database must survive unchanged.
   if(fixtureOwned){
     await pool.query("DROP SCHEMA sport_center CASCADE");
-    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings");
+    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings,public.gl_tax_lines");
   }
  }finally{await pool.end()}
 },10000);
@@ -162,9 +181,12 @@ test("actual HTTP Owner preflight uses read-only repeatable-read PostgreSQL and 
  expect(result.status).toBe(200);
  expect(result.body.decision).toBe("NO_GO");
  expect(result.body.correctionPreview.executable).toBe(false);
- expect(result.body.reviewFingerprintVersion).toBe("v7");
+ expect(result.body.reviewFingerprintVersion).toBe("v8");
  expect(result.body.reportingImpact.status).toBe("REPORT_DEFINITION_REVIEW_REQUIRED");
  expect(result.body.postingPeriodImpact.status).toBe("NO_CLOSINGS_OBSERVED_FINANCE_REVIEW_REQUIRED");
+ expect(result.body.accountingDraft.status).toBe("EXACT_DRAFT_FINANCE_REVIEW_REQUIRED");
+ expect(result.body.accountingDraft.draft.roundingDifference).toBe("0.27");
+ expect(result.body.accountingDraft.executable).toBe(false);
  expect(result.body.reportingImpact.accounts).toContainEqual(expect.objectContaining({accountId:75590,intendedNet:300000,currentFilterAfterReversalNet:null}));
  expect(result.body.currentMembership).toEqual({id:80,start:"2026-12-11",end:"2027-01-11",status:"active"});
  expect(result.body.merchantSource).toBe("DEV_SANDBOX");
@@ -231,7 +253,7 @@ test("actual PG protects valid #46 entry in shared journal 8194",async()=>{
  }
 },15000);
 
-test("current active renewal drift invalidates preview and v7 digest without writes",async()=>{
+test("current active renewal drift invalidates preview and v8 digest without writes",async()=>{
  const before=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  await pool.query("UPDATE sport_center.sport_memberships SET status='expired' WHERE id=80");
  try{
@@ -262,4 +284,22 @@ test("actual PostgreSQL five period checks invalidate reviewed snapshot, includi
    expect(changed.body.postingPeriodImpact.dateSelected).toBe(false);expect(writeAttempted).toBe(false);
   }finally{await pool.query("DELETE FROM "+table)}
  }
+},15000);
+
+test("reported public tax and changed original internal line refuse draft and invalidate digest",async()=>{
+ const before=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+ expect(before.body.accountingDraft.sourceExact).toBe(true);
+ await pool.query("UPDATE public.gl_tax_lines SET is_reported=true WHERE id=3982");
+ try {
+  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+  expect(r.status).toBe(200);expect(r.body.accountingDraft.status).toBe("TAX_SOURCE_OR_REPORTING_REVIEW_REQUIRED");
+  expect(r.body.accountingDraft.draft).toBeNull();expect(r.body.reviewFingerprint).not.toBe(before.body.reviewFingerprint);
+ }finally{await pool.query("UPDATE public.gl_tax_lines SET is_reported=false WHERE id=3982")}
+ await pool.query("UPDATE sport_center.accounting_journal_lines SET amount=29730 WHERE id=3393");
+ try{
+  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+  expect(r.status).toBe(200);expect(r.body.accountingDraft.status).toBe("ACCOUNTING_LINE_SOURCE_DRIFT");
+  expect(r.body.accountingDraft.draft).toBeNull();expect(r.body.reviewFingerprint).not.toBe(before.body.reviewFingerprint);
+  expect(writeAttempted).toBe(false);
+ }finally{await pool.query("UPDATE sport_center.accounting_journal_lines SET amount=29729.73 WHERE id=3393")}
 },15000);

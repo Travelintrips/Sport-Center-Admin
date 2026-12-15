@@ -1,6 +1,7 @@
 import { jest, beforeAll, beforeEach, test, expect } from "@jest/globals";
 import express from "express";
 import request from "supertest";
+import {accountingDraftFixture} from "../../../scripts/bayu-accounting-draft.fixture.mjs";
 
 type MockRow={ [key:string]:unknown };
 let capturedSql=0;
@@ -22,9 +23,11 @@ const checks={
  period_closure_evidence:['2026-09','2026-10','2026-11','2026-12'].map(period=>({period,financial_period_closed:0,public_locked:0,financial_closing_closed:0,sc_locked:0,bank_closing_candidates:0})),
  report_period_entries:[33443,33462].map(id=>({id,date:'2026-09-08',company_id:1,branch_id:null,division_id:null,source_module:null})),
  sc_journal_period:{id:1128,date:'2026-09-08',company_id:1,status:'posted'},
- public_report_lines:[33443,33462].flatMap(entry_id=>[
-  {account_id:49109,debit:"0",credit:"29730"},{account_id:72354,debit:"0",credit:"270270"},{account_id:75590,debit:"300000",credit:"0"}
- ].map((line,index)=>({...line,line_id:entry_id*10+index,entry_id,status:"posted",is_reversed:false,voided:false}))),
+ public_report_lines:accountingDraftFixture().publicLines,
+ sc_accounting_draft_lines:accountingDraftFixture().internalLines,
+ sc_accounting_draft_tax:accountingDraftFixture().internalTax,
+ public_accounting_draft_tax:accountingDraftFixture().publicTax,
+ public_draft_offsets:0,public_draft_tax_offsets:0,
  public_report_definitions:[
   {viewname:"accounting_balance_sheet_v",definition_hash:"53e541e065647ed575ddcc9402f49c3a"},
   {viewname:"accounting_profit_loss_v",definition_hash:"7cf80a6bf4b1480352112b287eb7de0b"},
@@ -96,10 +99,13 @@ test("Owner receives a read-only NO_GO with exact source and fingerprint",async(
  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  expect(r.status).toBe(200);expect(r.body.readOnly).toBe(true);
  expect(r.body.decision).toBe("NO_GO");expect(r.body.reviewFingerprint).toMatch(/^[a-f0-9]{64}$/);
- expect(r.body.reviewFingerprintVersion).toBe("v7");
+ expect(r.body.reviewFingerprintVersion).toBe("v8");
  expect(r.body.reportingImpact.status).toBe("DOUBLE_OFFSET_RISK");
  expect(r.body.postingPeriodImpact.status).toBe("NO_CLOSINGS_OBSERVED_FINANCE_REVIEW_REQUIRED");
  expect(r.body.postingPeriodImpact.dateSelected).toBe(false);
+ expect(r.body.accountingDraft.status).toBe("EXACT_DRAFT_FINANCE_REVIEW_REQUIRED");
+ expect(r.body.accountingDraft.draft.roundingDifference).toBe("0.27");
+ expect(r.body.accountingDraft.executable).toBe(false);
  expect(r.body.blockers).toContain("POSTING_PERIOD_FINANCE_REVIEW_REQUIRED");
  expect(r.body.reportingImpact.accounts).toContainEqual(expect.objectContaining({accountId:75590,intendedNet:300000,currentFilterAfterReversalNet:0}));
  expect(r.body.blockers).toContain("PUBLIC_ACCOUNTING_REPORT_DOUBLE_OFFSET_RISK");
