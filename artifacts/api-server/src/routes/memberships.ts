@@ -31,6 +31,7 @@ import { uploadFile, BUCKETS } from "../lib/storage";
 import { isWithinGymGracePeriod, resolveGymRenewalStart } from "../services/gymMembershipEntitlement";
 import { x904PaymentConfirmedEventKey } from "../services/x904AutomationDecision";
 import { bayuEvidenceFingerprint } from "../../scripts/bayu-review-snapshot.mjs";
+import { buildBayuReportImpact } from "../../scripts/bayu-report-impact.mjs";
 import { buildBayuCorrectionPreview } from "../../scripts/bayu-correction-preview.mjs";
 import { chooseThreeDigitX904Pin } from "../lib/x904NewMemberPin";
 
@@ -1063,7 +1064,17 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
         (SELECT COALESCE(SUM(credit),0) FROM public.accounting_entry_lines
          WHERE entry_id=33462 AND account_id=72354) AS duplicate_public_revenue,
         (SELECT COALESCE(SUM(debit),0) FROM public.accounting_entry_lines
-         WHERE entry_id=33462 AND account_id=75590) AS duplicate_public_clearing
+         WHERE entry_id=33462 AND account_id=75590) AS duplicate_public_clearing,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+          'line_id',l.id,'entry_id',e.id,'account_id',l.account_id,'debit',l.debit::text,'credit',l.credit::text,
+          'status',e.status::text,'is_reversed',COALESCE(e.is_reversed,false),'voided',e.voided_at IS NOT NULL)
+          ORDER BY e.id,l.id),'[]'::jsonb)
+         FROM public.accounting_entry_lines l JOIN public.accounting_entries e ON e.id=l.entry_id
+         WHERE e.id IN (33443,33462)) AS public_report_lines,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('viewname',viewname,'definition_hash',md5(definition))
+          ORDER BY viewname),'[]'::jsonb) FROM pg_views WHERE schemaname='public' AND viewname IN
+          ('accounting_balance_sheet_v','accounting_profit_loss_v','accounting_trial_balance_v',
+           'accounting_general_ledger_v','v_ledger_balance_view','v_ledger_journal_view')) AS public_report_definitions
     `);
     if (checks.rows.length!==1) throw new Error("GYM_CORRECTION_SOURCE_INCOMPLETE");
     const check=checks.rows[0] as any;
@@ -1112,7 +1123,14 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       Number(check.duplicate_public_tax)===29730 &&
       Number(check.duplicate_public_revenue)===270270 &&
       Number(check.duplicate_public_clearing)===300000;
+    const reportEvidence={
+      lines:Array.isArray(check.public_report_lines)?check.public_report_lines:[],
+      definitions:Array.isArray(check.public_report_definitions)?check.public_report_definitions:[],
+    };
+    const reportingImpact=buildBayuReportImpact(reportEvidence);
     const blockers:string[]=[];
+    blockers.push(reportingImpact.status==="DOUBLE_OFFSET_RISK"
+      ?"PUBLIC_ACCOUNTING_REPORT_DOUBLE_OFFSET_RISK":"PUBLIC_ACCOUNTING_REPORT_EFFECT_UNVERIFIED");
     if (!sourceReady) blockers.push("SOURCE_STATE_DRIFT");
     if (!currentMembershipExact) blockers.push("CURRENT_MEMBERSHIP_DRIFT_REVIEW_REQUIRED");
     if (!journalExact) blockers.push("ORIGINAL_JOURNAL_DRIFT");
@@ -1148,7 +1166,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
         })
       : null;
     const reviewFingerprint=bayuEvidenceFingerprint({
-      membershipId,currentMembership,historyRows:rows.rows as Array<Record<string,unknown>>,
+      membershipId,currentMembership,historyRows:rows.rows as Array<Record<string,unknown>>,reportEvidence,
       payment46:{id:46,status:String(p46?.status??"missing"),start:String(p46?.period_start??""),
         end:String(p46?.period_end??""),settlement:String(p46?.settlement_status??"missing"),
         canonicalPaymentId:Number(p46?.canonical_payment_id??0),canonicalBookingId:Number(p46?.canonical_booking_id??0),
@@ -1193,7 +1211,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     });
       return {
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
-      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v5",
+      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v6", reportingImpact,
       correctionPreview, correctionPreviewIsExecutable:false,
       sourceState:sourceReady&&currentMembershipExact?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
       currentMembership, currentMembershipMustBePreserved:true,

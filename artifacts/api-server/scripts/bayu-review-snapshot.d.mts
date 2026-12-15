@@ -3,6 +3,7 @@ export type BayuReviewSnapshot = {
   membershipId:number;
   currentMembership:Record<string,unknown>|null;
   historyRows:Array<Record<string,unknown>>;
+  reportEvidence:{lines:Array<Record<string,unknown>>;definitions:Array<Record<string,unknown>>};
   payment46:BayuReviewPayment;payment51:BayuReviewPayment;payment75:BayuReviewPayment;
   originalJournal:{id:number;status:string;gross:string;revenue:string;tax:string;bookingId:number;paymentId:number;isReversal:boolean};
   originalJournalCount:number;

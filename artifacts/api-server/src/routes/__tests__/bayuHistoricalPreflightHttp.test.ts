@@ -19,6 +19,14 @@ const payments:MockRow[]=[
  {id:138,period_start:"2026-12-11",period_end:"2027-01-11",status:"confirmed",canonical_status:"confirmed",payment_date:"2026-12-15",canonical_payment_id:926,canonical_booking_id:1890,source_booking_id:1890,settlement_status:"unsettled"},
 ];
 const checks={
+ public_report_lines:[33443,33462].flatMap(entry_id=>[
+  {account_id:49109,debit:"0",credit:"29730"},{account_id:72354,debit:"0",credit:"270270"},{account_id:75590,debit:"300000",credit:"0"}
+ ].map((line,index)=>({...line,line_id:entry_id*10+index,entry_id,status:"posted",is_reversed:false,voided:false}))),
+ public_report_definitions:[
+  {viewname:"accounting_balance_sheet_v",definition_hash:"53e541e065647ed575ddcc9402f49c3a"},
+  {viewname:"accounting_profit_loss_v",definition_hash:"7cf80a6bf4b1480352112b287eb7de0b"},
+  {viewname:"accounting_trial_balance_v",definition_hash:"8959fe60c3ece70b90ab99b886ae7a83"},
+ ],
  current_membership:{id:80,start:"2026-12-11",end:"2027-01-11",status:"active"},
  public_payment_count:1,public_accounting_payment_count:1,duplicate_public_entry_count:1,valid_public_entry_count:1,duplicate_public_line_count:3,duplicate_public_debits:"300000",duplicate_public_credits:"300000",duplicate_public_tax:"29730",duplicate_public_revenue:"270270",duplicate_public_clearing:"300000",
  public_payment_actual:{id:205515,paymentNumber:"SCPAY-SC-540",postingStatus:"posted",accountingPaymentId:11628,amount:"300000"},
@@ -85,7 +93,10 @@ test("Owner receives a read-only NO_GO with exact source and fingerprint",async(
  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  expect(r.status).toBe(200);expect(r.body.readOnly).toBe(true);
  expect(r.body.decision).toBe("NO_GO");expect(r.body.reviewFingerprint).toMatch(/^[a-f0-9]{64}$/);
- expect(r.body.reviewFingerprintVersion).toBe("v5");
+ expect(r.body.reviewFingerprintVersion).toBe("v6");
+ expect(r.body.reportingImpact.status).toBe("DOUBLE_OFFSET_RISK");
+ expect(r.body.reportingImpact.accounts).toContainEqual(expect.objectContaining({accountId:75590,intendedNet:300000,currentFilterAfterReversalNet:0}));
+ expect(r.body.blockers).toContain("PUBLIC_ACCOUNTING_REPORT_DOUBLE_OFFSET_RISK");
  expect(r.body.currentMembership).toEqual(checks.current_membership);
  expect(r.body.currentMembershipMustBePreserved).toBe(true);
  expect(r.body.correctionPreview.executable).toBe(false);

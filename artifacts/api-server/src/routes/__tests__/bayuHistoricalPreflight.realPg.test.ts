@@ -117,7 +117,11 @@ beforeAll(async()=>{
  INSERT INTO public.accounting_entry_lines VALUES
  (1,33462,49109,0,29730),
  (2,33462,72354,0,270270),
- (3,33462,75590,300000,0);
+ (3,33462,75590,300000,0),
+ (4,33443,49109,0,29730),
+ (5,33443,72354,0,270270),
+ (6,33443,75590,300000,0);
+ ALTER TABLE public.accounting_entries ADD COLUMN voided_at timestamptz;
  `);
   await setupClient.query("COMMIT");
   transactionStarted=false;
@@ -148,7 +152,9 @@ test("actual HTTP Owner preflight uses read-only repeatable-read PostgreSQL and 
  expect(result.status).toBe(200);
  expect(result.body.decision).toBe("NO_GO");
  expect(result.body.correctionPreview.executable).toBe(false);
- expect(result.body.reviewFingerprintVersion).toBe("v5");
+ expect(result.body.reviewFingerprintVersion).toBe("v6");
+ expect(result.body.reportingImpact.status).toBe("REPORT_DEFINITION_REVIEW_REQUIRED");
+ expect(result.body.reportingImpact.accounts).toContainEqual(expect.objectContaining({accountId:75590,intendedNet:300000,currentFilterAfterReversalNet:null}));
  expect(result.body.currentMembership).toEqual({id:80,start:"2026-12-11",end:"2027-01-11",status:"active"});
  expect(result.body.merchantSource).toBe("DEV_SANDBOX");
  expect(result.body.blockers).toContain("NOVEMBER_MERCHANT_SOURCE_NOT_CANONICAL");
@@ -214,7 +220,7 @@ test("actual PG protects valid #46 entry in shared journal 8194",async()=>{
  }
 },15000);
 
-test("current active renewal drift invalidates preview and v5 digest without writes",async()=>{
+test("current active renewal drift invalidates preview and v6 digest without writes",async()=>{
  const before=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  await pool.query("UPDATE sport_center.sport_memberships SET status='expired' WHERE id=80");
  try{

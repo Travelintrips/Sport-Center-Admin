@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 // Canonical, non-PII financial evidence digest for independent reviewer/Owner gating.
 // Only stable, explicitly named fields enter the digest. Untrusted extra keys ignored.
 export function bayuEvidenceFingerprint(rows) {
-  const required=['membershipId','payment46','payment51','payment75','originalJournal','originalJournalCount','reversalCount','octoberClaimCount','octoberBankClaim','merchantSource','novemberCandidate','pendingCount','publicPosting','currentMembership','historyRows'];
+  const required=['membershipId','payment46','payment51','payment75','originalJournal','originalJournalCount','reversalCount','octoberClaimCount','octoberBankClaim','merchantSource','novemberCandidate','pendingCount','publicPosting','currentMembership','historyRows','reportEvidence'];
   for (const key of required) if (!(key in rows)) throw new Error('BAYU_EVIDENCE_MISSING_'+key);
   const integer=(x,name)=>{if(!Number.isSafeInteger(Number(x)) || Number(x)<0) throw new Error('BAYU_BAD_'+name);return Number(x)};
   const payment=(x,id)=>({
@@ -21,7 +21,7 @@ export function bayuEvidenceFingerprint(rows) {
     return result;
   };
   const canonical={
-    case:'SC-BAYU-80-20261214-v5',
+    case:'SC-BAYU-80-20261214-v6',
     membershipId:integer(rows.membershipId,'membershipId'),
     currentMembership:actualRow(rows.currentMembership,['id','start','end','status']),
     // Include all current payment rows, not only the correction targets. A
@@ -31,6 +31,12 @@ export function bayuEvidenceFingerprint(rows) {
       'canonical_payment_id','canonical_booking_id','source_booking_id',
       'settlement_status','canonical_status','paid_at','booking_date'
     ])).sort((a,b)=>Number(a.id)-Number(b.id)||Number(a.canonical_payment_id)-Number(b.canonical_payment_id)),
+    reportEvidence:{
+      lines:rows.reportEvidence.lines.map(row=>actualRow(row,['line_id','entry_id','account_id','debit','credit','status','is_reversed','voided']))
+        .sort((a,b)=>Number(a.entry_id)-Number(b.entry_id)||Number(a.line_id)-Number(b.line_id)),
+      definitions:rows.reportEvidence.definitions.map(row=>actualRow(row,['viewname','definition_hash']))
+        .sort((a,b)=>String(a.viewname).localeCompare(String(b.viewname))),
+    },
     payments:[payment(rows.payment46,46),payment(rows.payment51,51),payment(rows.payment75,75)],
     journal:{id:integer(rows.originalJournal?.id,'journalId'),status:String(rows.originalJournal?.status??''),
       gross:String(rows.originalJournal?.gross??''),revenue:String(rows.originalJournal?.revenue??''),tax:String(rows.originalJournal?.tax??''),
