@@ -46,10 +46,10 @@ test("DEV database parser rejects all connection-string overrides",()=>{
  assert.match(route,/uri\.username = `postgres\.\$\{projectRef\}`/);
 });
 
-test("approval target is immutable and bound to PR 939 SHA",()=>{
+test("approval target is immutable and bound to PR 938 SHA",()=>{
  assert.match(route,/Travelintrips\/Sport-Center-Admin/);
- assert.match(route,/pullRequest: 939/);
- assert.match(route,/02e233285c0727c0793ef6c7d2164a9ee37d7da4/);
+ assert.match(route,/pullRequest: 938/);
+ assert.match(route,/8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81/);
  assert.match(route,/TARGET\.purpose/);
  assert.doesNotMatch(route,/req\.body\?\.(repository|pullRequest|headSha)/);
 });
