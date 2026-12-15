@@ -78,12 +78,13 @@ beforeAll(async()=>{
    status text,total_debit numeric,total_credit numeric,is_voided boolean,is_reversed boolean);
  CREATE TABLE public.accounting_entry_lines(id integer PRIMARY KEY,entry_id integer,account_id integer,
    debit numeric,credit numeric);
+ CREATE TABLE sport_center.sport_memberships(id integer PRIMARY KEY,start_date text,end_date text,status text);
  CREATE TABLE sport_center.sport_membership_payments (
   id integer PRIMARY KEY, membership_id integer NOT NULL, period_start text NOT NULL,
-  period_end text NOT NULL, status text NOT NULL, payment_proof_url text);
- CREATE TABLE sport_center.sport_bookings(id integer PRIMARY KEY,membership_payment_id integer);
+  period_end text NOT NULL, status text NOT NULL, payment_proof_url text,payment_date text);
+ CREATE TABLE sport_center.sport_bookings(id integer PRIMARY KEY,membership_payment_id integer,booking_date text);
  CREATE TABLE sport_center.sport_payments(id integer PRIMARY KEY,source_membership_payment_id integer,
-   booking_id integer,settlement_status text);
+   booking_id integer,settlement_status text,status text,paid_at timestamptz);
  CREATE TABLE sport_center.accounting_journals(id integer PRIMARY KEY,booking_id integer,
    payment_id integer,status text,is_reversal boolean,debit_amount numeric,
    credit_revenue_amount numeric,credit_ppn_amount numeric,reversal_of_id integer);
@@ -91,13 +92,16 @@ beforeAll(async()=>{
    credit_amount numeric,provider_order_id text);
  CREATE TABLE sport_center.qris_email_transactions_dev(id integer PRIMARY KEY,amount numeric,
    match_status text,provider_reference text,issuer_rrn text,acquirer text);
+ INSERT INTO sport_center.sport_memberships VALUES(80,'2026-12-11','2027-01-11','active');
  INSERT INTO sport_center.sport_membership_payments VALUES
- (46,80,'2026-09-08','2026-10-08','confirmed','proof-46'),
- (51,80,'2026-10-09','2026-11-09','confirmed','proof-51'),
- (75,80,'2026-11-10','2026-12-10','confirmed','proof-75');
- INSERT INTO sport_center.sport_bookings VALUES(758,46),(791,51),(1347,75);
+ (36,80,'2026-08-03','2026-09-03','confirmed','proof-36',NULL),
+ (46,80,'2026-09-08','2026-10-08','confirmed','proof-46',NULL),
+ (51,80,'2026-10-09','2026-11-09','confirmed','proof-51',NULL),
+ (75,80,'2026-11-10','2026-12-10','confirmed','proof-75',NULL),
+ (138,80,'2026-12-11','2027-01-11','confirmed','proof-138','2026-12-15');
+ INSERT INTO sport_center.sport_bookings VALUES(733,36,'2026-08-03'),(758,46,'2026-09-08'),(791,51,'2026-10-09'),(1347,75,'2026-10-05'),(1890,138,'2026-12-11');
  INSERT INTO sport_center.sport_payments VALUES
- (530,46,758,'settled'),(540,51,791,'unsettled'),(731,75,1347,'settled');
+ (512,36,733,'settled','confirmed','2026-08-03T05:00:00Z'),(530,46,758,'settled','confirmed','2026-09-08T02:04:54Z'),(540,51,791,'unsettled','confirmed','2026-05-07T17:00:00Z'),(731,75,1347,'settled','confirmed','2026-10-05T09:11:38Z'),(926,138,1890,'unsettled','confirmed','2026-12-14T23:07:28Z');
  INSERT INTO sport_center.accounting_journals VALUES
  (1128,791,540,'posted',false,300000,270270.27,29729.73,NULL);
  INSERT INTO sport_center.bank_mutations VALUES(688,1347,300000,'SC-MBP-75');
@@ -144,6 +148,8 @@ test("actual HTTP Owner preflight uses read-only repeatable-read PostgreSQL and 
  expect(result.status).toBe(200);
  expect(result.body.decision).toBe("NO_GO");
  expect(result.body.correctionPreview.executable).toBe(false);
+ expect(result.body.reviewFingerprintVersion).toBe("v5");
+ expect(result.body.currentMembership).toEqual({id:80,start:"2026-12-11",end:"2027-01-11",status:"active"});
  expect(result.body.merchantSource).toBe("DEV_SANDBOX");
  expect(result.body.blockers).toContain("NOVEMBER_MERCHANT_SOURCE_NOT_CANONICAL");
  expect(result.body.blockers).toContain("PUBLIC_ENTRY_33462_REVERSAL_REQUIRED_PRESERVE_33443");
@@ -207,3 +213,14 @@ test("actual PG protects valid #46 entry in shared journal 8194",async()=>{
   await pool.query("UPDATE public.accounting_entries SET is_reversed=false WHERE id=33443");
  }
 },15000);
+
+test("current active renewal drift invalidates preview and v5 digest without writes",async()=>{
+ const before=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+ await pool.query("UPDATE sport_center.sport_memberships SET status='expired' WHERE id=80");
+ try{
+  const changed=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+  expect(changed.status).toBe(200);expect(changed.body.sourceState).toBe("DRIFT_REVIEW_REQUIRED");
+  expect(changed.body.correctionPreview).toBeNull();expect(changed.body.reviewFingerprint).not.toBe(before.body.reviewFingerprint);
+  expect(changed.body.blockers).toContain("CURRENT_MEMBERSHIP_DRIFT_REVIEW_REQUIRED");
+ }finally{await pool.query("UPDATE sport_center.sport_memberships SET status='active' WHERE id=80")}
+});

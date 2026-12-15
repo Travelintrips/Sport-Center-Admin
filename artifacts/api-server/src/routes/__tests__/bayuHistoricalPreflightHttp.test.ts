@@ -14,9 +14,12 @@ const payments:MockRow[]=[
  {id:51,period_start:"2026-10-09",period_end:"2026-11-09",status:"confirmed",payment_proof_url:"proof-51",
   canonical_payment_id:540,canonical_booking_id:791,source_booking_id:791,settlement_status:"unsettled"},
  {id:75,period_start:"2026-11-10",period_end:"2026-12-10",status:"confirmed",payment_proof_url:"proof-75",
-  canonical_payment_id:731,canonical_booking_id:1347,source_booking_id:1347,settlement_status:"settled"},
+  canonical_payment_id:731,canonical_booking_id:1347,source_booking_id:1347,settlement_status:"settled",payment_date:null,booking_date:"2026-10-05"},
+ {id:36,period_start:"2026-08-03",period_end:"2026-09-03",status:"confirmed",canonical_payment_id:512,canonical_booking_id:733,source_booking_id:733,settlement_status:"settled"},
+ {id:138,period_start:"2026-12-11",period_end:"2027-01-11",status:"confirmed",canonical_status:"confirmed",payment_date:"2026-12-15",canonical_payment_id:926,canonical_booking_id:1890,source_booking_id:1890,settlement_status:"unsettled"},
 ];
 const checks={
+ current_membership:{id:80,start:"2026-12-11",end:"2027-01-11",status:"active"},
  public_payment_count:1,public_accounting_payment_count:1,duplicate_public_entry_count:1,valid_public_entry_count:1,duplicate_public_line_count:3,duplicate_public_debits:"300000",duplicate_public_credits:"300000",duplicate_public_tax:"29730",duplicate_public_revenue:"270270",duplicate_public_clearing:"300000",
  public_payment_actual:{id:205515,paymentNumber:"SCPAY-SC-540",postingStatus:"posted",accountingPaymentId:11628,amount:"300000"},
  public_accounting_actual:{id:11628,status:"posted",entryId:33462,journalId:8194,amount:"300000",voidEntryId:null},
@@ -35,7 +38,7 @@ const transaction=jest.fn(async (fn:(tx:{execute:(query:unknown)=>Promise<{rows:
  return fn({execute:async()=>{
    capturedSql++;step++;
    if(step===1)return {rows:[]}; // SET TRANSACTION ... READ ONLY
-   if(step===2)return {rows:drift?[...payments.slice(0,2),{...payments[2],period_start:"2026-10-09"}]:septemberDrift?[{...payments[0],period_end:"2026-10-09"},...payments.slice(1)]:payments};
+   if(step===2)return {rows:drift?[...payments.slice(0,2),{...payments[2],period_start:"2026-10-09"},...payments.slice(3)]:septemberDrift?[{...payments[0],period_end:"2026-10-09"},...payments.slice(1)]:payments};
    if(step===3)return {rows:[checks]};
    if(step===4)return {rows:[{canonical:sandbox?null:"sport_center.qris_email_transactions",
       sandbox:sandbox?"sport_center.qris_email_transactions_dev":null}]};
@@ -82,7 +85,9 @@ test("Owner receives a read-only NO_GO with exact source and fingerprint",async(
  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  expect(r.status).toBe(200);expect(r.body.readOnly).toBe(true);
  expect(r.body.decision).toBe("NO_GO");expect(r.body.reviewFingerprint).toMatch(/^[a-f0-9]{64}$/);
- expect(r.body.reviewFingerprintVersion).toBe("v4");
+ expect(r.body.reviewFingerprintVersion).toBe("v5");
+ expect(r.body.currentMembership).toEqual(checks.current_membership);
+ expect(r.body.currentMembershipMustBePreserved).toBe(true);
  expect(r.body.correctionPreview.executable).toBe(false);
  expect(r.body.correctionPreview.prodWritesAllowed).toBe(false);
  expect(r.body.correctionPreview.corrections.map((c:any)=>c.kind)).toEqual(["VOID_DUPLICATE_ENTITLEMENT","REMAP_PERIOD_ONLY"]);

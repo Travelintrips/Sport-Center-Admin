@@ -1,6 +1,9 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {bayuEvidenceFingerprint as fingerprint} from './bayu-review-snapshot.mjs';
 const fixture=()=>({membershipId:80,
+ currentMembership:{id:80,start:'2026-12-11',end:'2027-01-11',status:'active'},
+ historyRows:[{id:138,period_start:'2026-12-11',period_end:'2027-01-11',status:'confirmed',payment_date:'2026-12-15',canonical_payment_id:926,canonical_booking_id:1890},
+ {id:75,period_start:'2026-11-10',period_end:'2026-12-10',payment_date:null,booking_date:'2026-10-05',settlement_status:'settled'}],
  payment46:{id:46,status:'confirmed',start:'2026-09-08',end:'2026-10-08',settlement:'settled',canonicalPaymentId:530,canonicalBookingId:758,sourceBookingId:758,proofRef:'proof-46'},
  payment51:{id:51,status:'confirmed',start:'2026-10-09',end:'2026-11-09',settlement:'unsettled',canonicalPaymentId:540,canonicalBookingId:791,sourceBookingId:791,proofRef:'proof-51'},
  payment75:{id:75,status:'confirmed',start:'2026-11-10',end:'2026-12-10',settlement:'settled',canonicalPaymentId:731,canonicalBookingId:1347,sourceBookingId:1347,proofRef:'proof-75'},
@@ -42,21 +45,30 @@ test('posted BizPortal entry-level tax drift invalidates fingerprint',()=>{const
 test('posted valid #46 shared journal change invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.validEntryCount=0;assert.notEqual(fingerprint(a),fingerprint(b))});
 test('posted duplicate entry count change invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.duplicateEntryCount=0;assert.notEqual(fingerprint(a),fingerprint(b))});
 
-test('two distinct invalid posted public amounts have distinct v4 fingerprints',()=>{
+test('two distinct invalid posted public amounts have distinct v5 fingerprints',()=>{
  const a=fixture(),b=fixture();
  a.publicPosting.publicPaymentCount=0;b.publicPosting.publicPaymentCount=0;
  a.publicPosting.publicPaymentActual.amount='300001';
  b.publicPosting.publicPaymentActual.amount='300002';
  assert.notEqual(fingerprint(a),fingerprint(b));
 });
-test('different invalid public status strings change v4 fingerprint despite same failed count',()=>{
+test('different invalid public status strings change v5 fingerprint despite same failed count',()=>{
  const a=fixture(),b=fixture();
  a.publicPosting.duplicateEntryCount=0;b.publicPosting.duplicateEntryCount=0;
  a.publicPosting.duplicateEntryActual.status='voided';
  b.publicPosting.duplicateEntryActual.status='pending';
  assert.notEqual(fingerprint(a),fingerprint(b));
 });
-test('valid companion entry actual reversal flag changes v4 review hash',()=>{
+test('valid companion entry actual reversal flag changes v5 review hash',()=>{
  const a=fixture(),b=fixture();b.publicPosting.validEntryActual.isReversed=true;
  assert.notEqual(fingerprint(a),fingerprint(b));
+});
+
+test('latest valid renewal and current member period are bound to v5',()=>{
+ const a=fixture(),b=fixture();b.historyRows[0].period_end='2027-01-12';assert.notEqual(fingerprint(a),fingerprint(b));
+ const c=fixture();c.currentMembership.status='expired';assert.notEqual(fingerprint(a),fingerprint(c));
+});
+test('legacy NULL date and actual October booking date are bound to v5',()=>{
+ const a=fixture(),b=fixture();b.historyRows[1].payment_date='2026-10-05';assert.notEqual(fingerprint(a),fingerprint(b));
+ const c=fixture();c.historyRows[1].booking_date='2026-10-09';assert.notEqual(fingerprint(a),fingerprint(c));
 });

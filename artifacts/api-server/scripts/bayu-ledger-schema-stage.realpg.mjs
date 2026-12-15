@@ -16,17 +16,18 @@ const snapshot=async()=>{
 };
 test('actual-name ledger stage uses catalog guards, draft posting, projection readback and replay refusal',async()=>{
  try{
-  await q(`INSERT INTO sport_center.sport_memberships(id,start_date,end_date,status) VALUES(80,'2026-11-10','2026-12-10','active'),(81,'2026-12-01','2027-01-01','active');
+  await q(`INSERT INTO sport_center.sport_memberships(id,start_date,end_date,status) VALUES(80,'2026-12-11','2027-01-11','active'),(81,'2026-12-01','2027-01-01','active');
    INSERT INTO sport_center.sport_membership_payments(id,membership_id,period_start,period_end,amount,status,payment_date,payment_proof_url,confirmed_at,mutation_key,accounting_ref) VALUES
-   (36,80,'2026-08-03','2026-09-03',300000,'confirmed','2026-08-03','qa-proof-36','2026-08-03T10:00:00Z','qa-36','qa-account-36'),
-   (46,80,'2026-09-08','2026-10-08',300000,'confirmed','2026-09-08','qa-proof-46','2026-09-08T10:00:00Z','qa-46','qa-account-46'),
-   (51,80,'2026-10-09','2026-11-09',300000,'confirmed','2026-09-08','qa-proof-46-duplicate','2026-09-09T10:00:00Z','qa-51','qa-account-51'),
-   (75,80,'2026-11-10','2026-12-10',300000,'confirmed','2026-10-05','qa-proof-75','2026-10-05T10:00:00Z','qa-75','qa-account-75'),
+   (36,80,'2026-08-03','2026-09-03',300000,'confirmed',NULL,'qa-proof-36','2026-08-03T10:00:00Z','qa-36','qa-account-36'),
+   (46,80,'2026-09-08','2026-10-08',300000,'confirmed',NULL,'qa-proof-46','2026-09-08T10:00:00Z','qa-46','qa-account-46'),
+   (51,80,'2026-10-09','2026-11-09',300000,'confirmed',NULL,'qa-proof-46-duplicate','2026-09-09T10:00:00Z','qa-51','qa-account-51'),
+   (75,80,'2026-11-10','2026-12-10',300000,'confirmed',NULL,'qa-proof-75','2026-10-05T10:00:00Z','qa-75','qa-account-75'),
+   (138,80,'2026-12-11','2027-01-11',300000,'confirmed','2026-12-15','qa-proof-138','2026-12-14T23:07:28Z','qa-138','qa-account-138'),
    (900,81,'2026-12-01','2027-01-01',300000,'confirmed','2026-12-01','qa-unrelated','2026-12-01T10:00:00Z','qa-900','qa-account-900');
    INSERT INTO sport_center.sport_bookings(id,membership_id,membership_payment_id,booking_date,status,paid_at,notes)
-   SELECT CASE id WHEN 51 THEN 791 WHEN 75 THEN 792 ELSE id+1000 END,membership_id,id,period_start,'confirmed',confirmed_at,'qa original' FROM sport_center.sport_membership_payments;
+   SELECT CASE id WHEN 51 THEN 791 WHEN 75 THEN 1347 WHEN 138 THEN 1890 ELSE id+1000 END,membership_id,id,CASE id WHEN 75 THEN '2026-10-05' ELSE period_start END,'confirmed',confirmed_at,'qa original' FROM sport_center.sport_membership_payments;
    INSERT INTO sport_center.sport_payments(id,booking_id,source_membership_payment_id,amount,status,settlement_status,paid_at,confirmed_at)
-   SELECT CASE p.id WHEN 46 THEN 530 WHEN 51 THEN 540 ELSE p.id+1000 END,b.id,p.id,p.amount,'confirmed',CASE p.id WHEN 51 THEN 'unsettled' ELSE 'settled' END,p.confirmed_at,p.confirmed_at
+   SELECT CASE p.id WHEN 46 THEN 530 WHEN 51 THEN 540 WHEN 75 THEN 731 WHEN 138 THEN 926 ELSE p.id+1000 END,b.id,p.id,p.amount,'confirmed',CASE WHEN p.id IN(51,138) THEN 'unsettled' ELSE 'settled' END,p.confirmed_at,p.confirmed_at
    FROM sport_center.sport_membership_payments p JOIN sport_center.sport_bookings b ON b.membership_payment_id=p.id;
    INSERT INTO public.accounting_journals(id,code,name,type,company_id) VALUES(8194,'QA','QA','general',5);
    INSERT INTO public.chart_of_accounts(id,code,name,type,company_id) VALUES
@@ -45,7 +46,12 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
    UPDATE public.accounting_entries SET status='posted',entry_status='POSTED' WHERE id IN(33443,33462);
    SELECT setval(pg_get_serial_sequence('sport_center.accounting_journals','id'),1128);
    SELECT setval(pg_get_serial_sequence('public.accounting_entries','id'),33462);`);
+  await q(`CREATE FUNCTION sport_center.qa_detect_membership_bridge() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'QA_CANONICAL_BRIDGE_WOULD_FIRE'; END $$;
+   CREATE TRIGGER qa_detect_membership_bridge AFTER INSERT OR UPDATE OF amount,payment_method,payment_proof_url,status,confirmed_at,mutation_key,accounting_ref,updated_at ON sport_center.sport_membership_payments FOR EACH ROW WHEN (lower(COALESCE(new.status,''))='confirmed') EXECUTE FUNCTION sport_center.qa_detect_membership_bridge()`);
   const initial=await snapshot();
+  await assert.rejects(q("UPDATE sport_center.sport_membership_payments SET period_start='2026-10-09',updated_at=now() WHERE id=75"),/QA_CANONICAL_BRIDGE_WOULD_FIRE/);
+  assert.deepEqual(await snapshot(),initial);
+  console.log('PASS_BAYU_CATALOG_TRIGGER_UNSAFE_UPDATED_AT_REFUSED');
   await assert.rejects(q("UPDATE sport_center.accounting_journal_lines SET amount=0 WHERE journal_id=1128"),/POSTED_ACCOUNTING_JOURNAL_LINES_IMMUTABLE/);
   await assert.rejects(q("UPDATE public.accounting_entry_lines SET credit=0 WHERE entry_id=33443"),/IMMUTABILITY_VIOLATION/);
   await q("UPDATE public.financial_periods SET is_closed=true WHERE company_id=5 AND month=12");
@@ -62,29 +68,36 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
    assert.deepEqual(await snapshot(),initial);
   }finally{await q('DROP TRIGGER qa_reject_projection ON public.fleet_ledger_entries; DROP FUNCTION public.qa_reject_projection()')}
   console.log('PASS_BAYU_ACTUAL_SCHEMA_PROJECTION_FAILURE_ROLLBACK');
-  // Force the last membership mutation to fail AFTER both real-name
+  // Force the last booking-notes mutation to fail AFTER both real-name
   // reversals have posted. Every row in the full snapshot must roll back.
   await q(`CREATE FUNCTION sport_center.qa_reject_member_remap() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'QA_MEMBER_REMAP_BLOCK'; END $$;
-   CREATE TRIGGER qa_reject_member_remap BEFORE UPDATE ON sport_center.sport_memberships FOR EACH ROW WHEN(OLD.id=80) EXECUTE FUNCTION sport_center.qa_reject_member_remap()`);
+   CREATE TRIGGER qa_reject_member_remap BEFORE UPDATE ON sport_center.sport_bookings FOR EACH ROW WHEN(OLD.id=1347) EXECUTE FUNCTION sport_center.qa_reject_member_remap()`);
   try{
    await assert.rejects(run(),/QA_MEMBER_REMAP_BLOCK/);
    assert.deepEqual(await snapshot(),initial);
-  }finally{await q('DROP TRIGGER qa_reject_member_remap ON sport_center.sport_memberships; DROP FUNCTION sport_center.qa_reject_member_remap()')}
+  }finally{await q('DROP TRIGGER qa_reject_member_remap ON sport_center.sport_bookings; DROP FUNCTION sport_center.qa_reject_member_remap()')}
   console.log('PASS_BAYU_MEMBERSHIP_AND_LEDGER_FULL_ROLLBACK');
   const result=await run();
   assert.ok(result.sportReversalId>1128&&result.publicReversalId>33462);
   assert.equal(result.ownerManualBookingRequired,true);
   assert.equal(result.bookingPaymentId,null);
   assert.equal(result.canonicalVoidPending,true);
+  assert.equal(result.currentMembershipPreserved,true);
   const h=await q("SELECT id,period_start,period_end,status,payment_date FROM sport_center.sport_membership_payments WHERE membership_id=80 ORDER BY id");
   assert.deepEqual(h.rows,[
-   {id:36,period_start:'2026-08-03',period_end:'2026-09-03',status:'confirmed',payment_date:'2026-08-03'},
-   {id:46,period_start:'2026-09-08',period_end:'2026-10-08',status:'confirmed',payment_date:'2026-09-08'},
-   {id:51,period_start:'2026-10-09',period_end:'2026-11-09',status:'cancelled',payment_date:'2026-09-08'},
-   {id:75,period_start:'2026-10-09',period_end:'2026-11-09',status:'confirmed',payment_date:'2026-10-05'}
+   {id:36,period_start:'2026-08-03',period_end:'2026-09-03',status:'confirmed',payment_date:null},
+   {id:46,period_start:'2026-09-08',period_end:'2026-10-08',status:'confirmed',payment_date:null},
+   {id:51,period_start:'2026-10-09',period_end:'2026-11-09',status:'cancelled',payment_date:null},
+   {id:75,period_start:'2026-10-09',period_end:'2026-11-09',status:'confirmed',payment_date:null},
+   {id:138,period_start:'2026-12-11',period_end:'2027-01-11',status:'confirmed',payment_date:'2026-12-15'}
   ]);
   const finalHistory=await snapshot();
   assert.deepEqual(finalHistory['sport_center.sport_payments'],initial['sport_center.sport_payments']);
+  assert.deepEqual(finalHistory['sport_center.sport_memberships'],initial['sport_center.sport_memberships']);
+  for(const [table,id] of [['sport_center.sport_membership_payments',138],['sport_center.sport_bookings',1890]]){
+   assert.deepEqual(finalHistory[table].filter(x=>x.r.id===id),initial[table].filter(x=>x.r.id===id));
+  }
+  console.log('PASS_BAYU_ACTIVE_138_AND_SETTLED_75_UNCHANGED');
   for(const t of ['sport_center.sport_memberships','sport_center.sport_membership_payments','sport_center.sport_bookings']){
    const unrelated=x=>x[t].filter(row=>row.r.membership_id===81||(t.endsWith('sport_memberships')&&row.r.id===81));
    assert.deepEqual(unrelated(finalHistory),unrelated(initial));

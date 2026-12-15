@@ -948,7 +948,9 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     const snapshot=await db.transaction(async(tx)=>{
       await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
       const rows=await tx.execute(sql`
-      SELECT p.id,p.period_start,p.period_end,p.status,p.payment_proof_url,
+      SELECT p.id,p.period_start,p.period_end,p.status,p.payment_proof_url,p.payment_date,
+             sp.status::text AS canonical_status,sp.paid_at::text AS paid_at,
+             (SELECT sb.booking_date FROM sport_center.sport_bookings sb WHERE sb.id=sp.booking_id) AS booking_date,
              sp.id AS canonical_payment_id,sp.booking_id AS canonical_booking_id,
              (SELECT MIN(sb.id) FROM sport_center.sport_bookings sb WHERE sb.membership_payment_id=p.id) AS source_booking_id,
              sp.settlement_status,
@@ -958,12 +960,13 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       FROM sport_center.sport_membership_payments p
       LEFT JOIN sport_center.sport_payments sp
              ON sp.source_membership_payment_id=p.id
-      WHERE p.membership_id=${membershipId} AND p.id IN (46,51,75)
+      WHERE p.membership_id=${membershipId}
       ORDER BY p.id
     `);
     const byId=new Map(rows.rows.map((row:any)=>[Number(row.id),row]));
     const p46=byId.get(46) as any,p51=byId.get(51) as any,p75=byId.get(75) as any;
-    const sourceReady=rows.rows.length===3
+    const p36=byId.get(36) as any,p138=byId.get(138) as any;
+    const sourceReady=rows.rows.length===5
       && p46?.status==="confirmed" && p46?.settlement_status==="settled"
       && p51?.status==="confirmed" && p51?.settlement_status==="unsettled"
       && p75?.status==="confirmed" && p75?.settlement_status==="settled"
@@ -975,11 +978,19 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       && Number(p51?.canonical_payment_id)===540 && Number(p51?.canonical_booking_id)===791
       && Number(p51?.source_booking_id)===791
       && Number(p75?.canonical_payment_id)===731 && Number(p75?.canonical_booking_id)===1347
-      && Number(p75?.source_booking_id)===1347;
+      && Number(p75?.source_booking_id)===1347
+      && p75?.payment_date===null && p75?.booking_date==="2026-10-05"
+      && p36?.status==="confirmed" && p36?.period_start==="2026-08-03" && p36?.period_end==="2026-09-03"
+      && p36?.settlement_status==="settled" && Number(p36?.canonical_payment_id)===512 && Number(p36?.canonical_booking_id)===733
+      && p138?.status==="confirmed" && p138?.period_start==="2026-12-11" && p138?.period_end==="2027-01-11"
+      && p138?.payment_date==="2026-12-15" && p138?.canonical_status==="confirmed"
+      && Number(p138?.canonical_payment_id)===926 && Number(p138?.canonical_booking_id)===1890;
     // Independently check source accounting and source-specific bank claim.
     // No automatic reconciliation follows from near-identical timestamps.
     const checks=await tx.execute(sql`
       SELECT
+        (SELECT jsonb_build_object('id',id,'start',start_date,'end',end_date,'status',status::text)
+         FROM sport_center.sport_memberships WHERE id=${membershipId}) AS current_membership,
         (SELECT COUNT(*) FROM sport_center.accounting_journals
          WHERE id=1128 AND booking_id=791 AND payment_id=540
            AND status='posted' AND is_reversal=FALSE AND debit_amount=300000
@@ -1055,6 +1066,9 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     `);
     if (checks.rows.length!==1) throw new Error("GYM_CORRECTION_SOURCE_INCOMPLETE");
     const check=checks.rows[0] as any;
+    const currentMembership=check.current_membership??null;
+    const currentMembershipExact=currentMembership?.id===80&&currentMembership.start==="2026-12-11"
+      &&currentMembership.end==="2027-01-11"&&currentMembership.status==="active";
     // DEV uses a separate sanitized fixture table. Never treat DEV rows as
     // independent bank provenance or permit historical booking release.
     const tableLookup=await tx.execute(sql`
@@ -1099,6 +1113,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       Number(check.duplicate_public_clearing)===300000;
     const blockers:string[]=[];
     if (!sourceReady) blockers.push("SOURCE_STATE_DRIFT");
+    if (!currentMembershipExact) blockers.push("CURRENT_MEMBERSHIP_DRIFT_REVIEW_REQUIRED");
     if (!journalExact) blockers.push("ORIGINAL_JOURNAL_DRIFT");
     if (reversalCount>1) blockers.push("DUPLICATE_REVERSAL_DETECTED");
     if (reversalCount===0) blockers.push("REVERSAL_NOT_POSTED");
@@ -1117,7 +1132,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     // The digest binds the reviewer to a concrete immutable *reading* of
     // payment periods, journal, bank claim and candidate state. It does NOT
     // authorize financial posting and is not an Owner OTP receipt.
-    const correctionPreview = sourceReady && journalExact && reversalCount===0
+    const correctionPreview = sourceReady && currentMembershipExact && journalExact && reversalCount===0
       ? buildBayuCorrectionPreview({
           membershipId,
           payments:[
@@ -1132,7 +1147,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
         })
       : null;
     const reviewFingerprint=bayuEvidenceFingerprint({
-      membershipId,
+      membershipId,currentMembership,historyRows:rows.rows as Array<Record<string,unknown>>,
       payment46:{id:46,status:String(p46?.status??"missing"),start:String(p46?.period_start??""),
         end:String(p46?.period_end??""),settlement:String(p46?.settlement_status??"missing"),
         canonicalPaymentId:Number(p46?.canonical_payment_id??0),canonicalBookingId:Number(p46?.canonical_booking_id??0),
@@ -1177,9 +1192,10 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     });
       return {
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
-      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v4",
+      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v5",
       correctionPreview, correctionPreviewIsExecutable:false,
-      sourceState:sourceReady?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
+      sourceState:sourceReady&&currentMembershipExact?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
+      currentMembership, currentMembershipMustBePreserved:true,
       originalJournal:journalExact?"VERIFIED":"DRIFT_REVIEW_REQUIRED",
       journalReversal:reversalCount===0?"MISSING":reversalCount===1?"PRESENT_VERIFY_ACCOUNTS":"DUPLICATE",
       octoberBankClaim:octoberClaimExact?"ONE_INTERNAL_CLAIM":"REVIEW_REQUIRED",

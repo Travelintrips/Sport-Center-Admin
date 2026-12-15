@@ -27,15 +27,15 @@ export async function postBayuLedgerStageOnIsolatedPg(client) {
   const member=(await client.query("SELECT * FROM sport_center.sport_memberships WHERE id=80 FOR UPDATE")).rows[0];
   const history=(await client.query("SELECT * FROM sport_center.sport_membership_payments WHERE membership_id=80 ORDER BY id FOR UPDATE")).rows;
   const bookings=(await client.query("SELECT * FROM sport_center.sport_bookings WHERE membership_id=80 ORDER BY membership_payment_id FOR UPDATE")).rows;
-  const payments=(await client.query("SELECT * FROM sport_center.sport_payments WHERE source_membership_payment_id IN (36,46,51,75) ORDER BY source_membership_payment_id FOR UPDATE")).rows;
+  const payments=(await client.query("SELECT * FROM sport_center.sport_payments WHERE source_membership_payment_id IN (36,46,51,75,138) ORDER BY source_membership_payment_id FOR UPDATE")).rows;
   const expectedPeriods=[
    [36,'2026-08-03','2026-09-03'],[46,'2026-09-08','2026-10-08'],
-   [51,'2026-10-09','2026-11-09'],[75,'2026-11-10','2026-12-10']
+   [51,'2026-10-09','2026-11-09'],[75,'2026-11-10','2026-12-10'],[138,'2026-12-11','2027-01-11']
   ];
-  check(member?.start_date==='2026-11-10'&&member?.end_date==='2026-12-10'&&['active','expired'].includes(member.status),'MEMBERSHIP_SOURCE');
-  check(exactly(history.map(p=>[p.id,p.period_start,p.period_end]),expectedPeriods)&&history.every(p=>p.status==='confirmed'&&Number(p.amount)===300000&&p.payment_proof_url&&p.confirmed_at)&&history[3].payment_date==='2026-10-05','MEMBERSHIP_HISTORY_SOURCE');
-  check(bookings.length===4&&bookings.every((b,i)=>b.membership_payment_id===expectedPeriods[i][0]&&b.booking_date===expectedPeriods[i][1]&&b.status==='confirmed')&&bookings[2].id===791,'BOOKING_SOURCE');
-  check(payments.length===4&&payments.every((p,i)=>p.source_membership_payment_id===expectedPeriods[i][0]&&p.booking_id===bookings[i].id&&Number(p.amount)===300000&&p.status==='confirmed')&&payments[1].id===530&&payments[2].id===540&&payments[2].settlement_status==='unsettled'&&payments[3].settlement_status==='settled','CANONICAL_PAYMENT_SOURCE');
+  check(member?.start_date==='2026-12-11'&&member?.end_date==='2027-01-11'&&member.status==='active','MEMBERSHIP_SOURCE');
+  check(exactly(history.map(p=>[p.id,p.period_start,p.period_end]),expectedPeriods)&&history.every(p=>p.status==='confirmed'&&Number(p.amount)===300000&&p.payment_proof_url&&p.confirmed_at)&&history.slice(0,4).every(p=>p.payment_date===null)&&history[4].payment_date==='2026-12-15','MEMBERSHIP_HISTORY_SOURCE');
+  check(bookings.length===5&&bookings.every((b,i)=>b.membership_payment_id===expectedPeriods[i][0]&&b.booking_date===(i===3?'2026-10-05':expectedPeriods[i][1])&&b.status==='confirmed')&&bookings[2].id===791&&bookings[3].id===1347&&bookings[4].id===1890,'BOOKING_SOURCE');
+  check(payments.length===5&&payments.every((p,i)=>p.source_membership_payment_id===expectedPeriods[i][0]&&p.booking_id===bookings[i].id&&Number(p.amount)===300000&&p.status==='confirmed')&&payments[1].id===530&&payments[2].id===540&&payments[2].settlement_status==='unsettled'&&payments[3].id===731&&payments[3].settlement_status==='settled'&&payments[4].id===926&&payments[4].settlement_status==='unsettled','CANONICAL_PAYMENT_SOURCE');
 
   // A new adjustment is posted into the synthetic open period, not silently
   // backdated. Production date, review, linking and tax policy remain pending.
@@ -75,19 +75,24 @@ export async function postBayuLedgerStageOnIsolatedPg(client) {
   // cash or creating a new payment. Live canonical/public void transitions
   // still require catalog-verified trigger handling and release approval.
   check((await client.query("UPDATE sport_center.sport_membership_payments SET status='cancelled',updated_at=now() WHERE id=51 AND membership_id=80 AND status='confirmed'")).rowCount===1,'DUPLICATE_CANCEL');
-  check((await client.query("UPDATE sport_center.sport_membership_payments SET period_start='2026-10-09',period_end='2026-11-09',updated_at=now() WHERE id=75 AND membership_id=80 AND status='confirmed' AND payment_date='2026-10-05'")).rowCount===1,'OCTOBER_REMAP');
+  // DEV and PROD catalog 15 Dec: the confirmed membership bridge fires on
+  // UPDATE OF updated_at (and payment columns), NOT period_start/period_end.
+  // A period-only edit must not reset settled canonical payment 731.
+  // Keep the legacy NULL payment_date, actual booking date, and every
+  // financial field unchanged. Audit the correction separately.
+  check((await client.query("UPDATE sport_center.sport_membership_payments SET period_start='2026-10-09',period_end='2026-11-09' WHERE id=75 AND membership_id=80 AND status='confirmed' AND period_start='2026-11-10' AND period_end='2026-12-10' AND payment_date IS NULL")).rowCount===1,'OCTOBER_REMAP');
   check((await client.query("UPDATE sport_center.sport_bookings SET status='cancelled',updated_at=now() WHERE id=791 AND membership_id=80 AND membership_payment_id=51 AND status='confirmed'")).rowCount===1,'BOOKING_CANCEL');
-  check((await client.query("UPDATE sport_center.sport_bookings SET booking_date='2026-10-09',notes='Pembayaran membership gym #80 | Payment #75 | Periode 2026-10-09 s/d 2026-11-09',updated_at=now() WHERE membership_id=80 AND membership_payment_id=75 AND status='confirmed'")).rowCount===1,'BOOKING_REMAP');
-  check((await client.query("UPDATE sport_center.sport_memberships SET start_date='2026-10-09',end_date='2026-11-09',status='expired',updated_at=now() WHERE id=80 AND end_date='2026-12-10'")).rowCount===1,'MEMBERSHIP_REMAP');
+  check((await client.query("UPDATE sport_center.sport_bookings SET notes=COALESCE(notes,'') || ' | Koreksi periode #75: 2026-10-09 s/d 2026-11-09',updated_at=now() WHERE id=1347 AND membership_id=80 AND membership_payment_id=75 AND status='confirmed' AND booking_date='2026-10-05'")).rowCount===1,'BOOKING_REMAP');
+  // No master-member update: #138 is the latest paid period and remains active.
   const after=(await client.query("SELECT * FROM sport_center.sport_membership_payments WHERE membership_id=80 ORDER BY id")).rows;
   const bookingsAfter=(await client.query("SELECT * FROM sport_center.sport_bookings WHERE membership_id=80 ORDER BY membership_payment_id")).rows;
-  const paymentsAfter=(await client.query("SELECT * FROM sport_center.sport_payments WHERE source_membership_payment_id IN (36,46,51,75) ORDER BY source_membership_payment_id")).rows;
+  const paymentsAfter=(await client.query("SELECT * FROM sport_center.sport_payments WHERE source_membership_payment_id IN (36,46,51,75,138) ORDER BY source_membership_payment_id")).rows;
   const memberAfter=(await client.query("SELECT * FROM sport_center.sport_memberships WHERE id=80")).rows[0];
   const omit=(x,keys)=>Object.fromEntries(Object.entries(x).filter(([k])=>!keys.includes(k)));
-  check(after.length===4&&exactly(after.slice(0,2),history.slice(0,2))&&after[2].status==='cancelled'&&after[3].period_start==='2026-10-09'&&after[3].period_end==='2026-11-09'&&exactly(omit(after[2],['status','updated_at']),omit(history[2],['status','updated_at']))&&exactly(omit(after[3],['period_start','period_end','updated_at']),omit(history[3],['period_start','period_end','updated_at'])),'HISTORY_READBACK');
-  check(bookingsAfter.length===4&&exactly(bookingsAfter.slice(0,2),bookings.slice(0,2))&&bookingsAfter[2].status==='cancelled'&&bookingsAfter[3].booking_date==='2026-10-09'&&exactly(omit(bookingsAfter[2],['status','updated_at']),omit(bookings[2],['status','updated_at']))&&exactly(omit(bookingsAfter[3],['booking_date','notes','updated_at']),omit(bookings[3],['booking_date','notes','updated_at'])),'BOOKING_READBACK');
-  check(exactly(paymentsAfter,payments)&&memberAfter.start_date==='2026-10-09'&&memberAfter.end_date==='2026-11-09'&&memberAfter.status==='expired','ENTITLEMENT_READBACK');
+  check(after.length===5&&exactly(after.slice(0,2),history.slice(0,2))&&after[2].status==='cancelled'&&after[3].period_start==='2026-10-09'&&after[3].period_end==='2026-11-09'&&exactly(omit(after[2],['status','updated_at']),omit(history[2],['status','updated_at']))&&exactly(omit(after[3],['period_start','period_end']),omit(history[3],['period_start','period_end']))&&exactly(after[4],history[4]),'HISTORY_READBACK');
+  check(bookingsAfter.length===5&&exactly(bookingsAfter.slice(0,2),bookings.slice(0,2))&&bookingsAfter[2].status==='cancelled'&&bookingsAfter[3].booking_date==='2026-10-05'&&exactly(omit(bookingsAfter[2],['status','updated_at']),omit(bookings[2],['status','updated_at']))&&exactly(omit(bookingsAfter[3],['notes','updated_at']),omit(bookings[3],['notes','updated_at']))&&exactly(bookingsAfter[4],bookings[4]),'BOOKING_READBACK');
+  check(exactly(paymentsAfter,payments)&&exactly(memberAfter,member),'ENTITLEMENT_READBACK');
   await client.query('COMMIT');
-  return {sportReversalId:a,publicReversalId:b,ownerManualBookingRequired:true,bookingPaymentId:null,canonicalVoidPending:true};
+  return {sportReversalId:a,publicReversalId:b,ownerManualBookingRequired:true,bookingPaymentId:null,canonicalVoidPending:true,currentMembershipPreserved:true};
  }catch(e){await client.query('ROLLBACK');throw e}
 }
