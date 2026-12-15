@@ -1211,6 +1211,25 @@ export const MembershipPaymentStatus = {
   cancelled: 'cancelled',
 } as const;
 
+export type MembershipPaymentBookingLinkStatus = typeof MembershipPaymentBookingLinkStatus[keyof typeof MembershipPaymentBookingLinkStatus];
+
+
+export const MembershipPaymentBookingLinkStatus = {
+  linked: 'linked',
+  missing: 'missing',
+  ambiguous: 'ambiguous',
+} as const;
+
+export type MembershipPaymentCanonicalLinkStatus = typeof MembershipPaymentCanonicalLinkStatus[keyof typeof MembershipPaymentCanonicalLinkStatus];
+
+
+export const MembershipPaymentCanonicalLinkStatus = {
+  linked: 'linked',
+  missing: 'missing',
+  ambiguous: 'ambiguous',
+  unavailable: 'unavailable',
+} as const;
+
 export interface MembershipPayment {
   id: number;
   membershipId: number;
@@ -1227,6 +1246,34 @@ export interface MembershipPayment {
   submittedAt?: string | null;
   /** @nullable */
   confirmedAt?: string | null;
+  /**
+     * Recorded membership payment date; not inferred from confirmation or period.
+     * @nullable
+     */
+  paymentDate?: string | null;
+  memberName?: string;
+  bookingLinkStatus?: MembershipPaymentBookingLinkStatus;
+  /** @nullable */
+  bookingId?: number | null;
+  /** @nullable */
+  orderNumber?: string | null;
+  /** @nullable */
+  bookingCustomerName?: string | null;
+  /** @nullable */
+  bookingDate?: string | null;
+  /** @nullable */
+  bookingStatus?: string | null;
+  /** @nullable */
+  facilityName?: string | null;
+  canonicalLinkStatus?: MembershipPaymentCanonicalLinkStatus;
+  /** @nullable */
+  canonicalPaymentId?: number | null;
+  /** @nullable */
+  canonicalPaymentStatus?: string | null;
+  /** @nullable */
+  canonicalPaidAt?: string | null;
+  /** @nullable */
+  settlementStatus?: string | null;
   /** @nullable */
   mutationKey?: string | null;
   /** @nullable */
