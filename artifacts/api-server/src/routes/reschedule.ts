@@ -6,6 +6,7 @@ import { requireBookingActorAccess } from "../lib/bookingReadAccess";
 import { checkSlotAvailable, closeTimeToMinutes, getEffectiveCloseTime, timeToMinutes } from "../lib/availability";
 import { logAudit, getClientInfo, getUserFromReq } from "../lib/auditLog";
 import { notifyRescheduleApproved, notifyRescheduleRejected } from "../lib/notifications";
+import { rescheduleEligibility } from "../lib/reschedulePolicy";
 
 const router = Router();
 
@@ -24,18 +25,16 @@ router.post("/bookings/:id/reschedule", authMiddleware, async (req, res) => {
     if (!booking) { res.status(404).json({ error: "Booking tidak ditemukan" }); return; }
 
     if (!await requireBookingActorAccess(req, res, booking)) return;
-    if (!["pending_payment", "paid", "confirmed", "waiting_confirmation"].includes(booking.status)) {
-      res.status(400).json({ error: `Booking berstatus '${booking.status}' tidak dapat direschedule` });
+    const todayWib = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
+    const eligibilityError = rescheduleEligibility(booking, newDate, newStartTime, newEndTime, todayWib);
+    if (eligibilityError) {
+      res.status(400).json({ error: eligibilityError });
       return;
     }
 
     const [facility] = await db.select().from(facilitiesTable).where(eq(facilitiesTable.id, booking.facilityId)).limit(1);
     if (!facility) { res.status(404).json({ error: "Fasilitas tidak ditemukan" }); return; }
     const newDurationHours = (timeToMinutes(newEndTime) - timeToMinutes(newStartTime)) / 60;
-    const todayWib = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(newDate)) || newDate < todayWib) {
-      res.status(400).json({ error: "Tanggal reschedule tidak valid atau sudah lewat" }); return;
-    }
     if (!Number.isInteger(newDurationHours) || newDurationHours < 1) {
       res.status(400).json({ error: "Durasi reschedule tidak valid" }); return;
     }
@@ -147,18 +146,26 @@ router.patch("/reschedule-requests/:id", adminMiddleware, async (req, res) => {
     await db.transaction(async (tx) => {
       const [lockedRequest] = await tx.select().from(rescheduleRequestsTable)
         .where(and(eq(rescheduleRequestsTable.id, id), eq(rescheduleRequestsTable.status, "pending")))
-        .limit(1);
+        .limit(1).for("update");
       if (!lockedRequest) throw new Error("RESCHEDULE_ALREADY_PROCESSED");
       const [currentBooking] = await tx.select().from(bookingsTable)
-        .where(eq(bookingsTable.id, request.bookingId)).limit(1);
+        .where(eq(bookingsTable.id, request.bookingId)).limit(1).for("update");
       if (!currentBooking) throw new Error("BOOKING_NOT_FOUND");
 
       const reviewedAt = new Date();
       if (action === "approve") {
+        const nowWib = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
+        const eligibilityError = rescheduleEligibility(currentBooking, lockedRequest.newDate, lockedRequest.newStartTime, lockedRequest.newEndTime, nowWib);
+        if (eligibilityError) throw new Error("RESCHEDULE_INELIGIBLE:" + eligibilityError);
         // Serialize approvals for the same facility, then validate every
         // reservation blocker in the same transaction as the booking update.
-        await tx.select({ id: facilitiesTable.id }).from(facilitiesTable)
+        const [lockedFacility] = await tx.select().from(facilitiesTable)
           .where(eq(facilitiesTable.id, currentBooking.facilityId)).for("update");
+        if (!lockedFacility ||
+            timeToMinutes(lockedRequest.newStartTime) < timeToMinutes(lockedFacility.openTime) ||
+            timeToMinutes(lockedRequest.newEndTime) > closeTimeToMinutes(getEffectiveCloseTime(lockedFacility))) {
+          throw new Error("RESCHEDULE_SLOT_UNAVAILABLE");
+        }
         // Re-check inside the transaction so two approvals cannot reserve
         // the same slot after the initial request-time check.
         const competingBookings = await tx.select({
@@ -256,6 +263,10 @@ router.patch("/reschedule-requests/:id", adminMiddleware, async (req, res) => {
     res.json({ success: true, action });
   } catch (err) {
     req.log.error({ err }, "Review reschedule error");
+    if (err instanceof Error && err.message.startsWith("RESCHEDULE_INELIGIBLE:")) {
+      res.status(409).json({ error: err.message.slice("RESCHEDULE_INELIGIBLE:".length) });
+      return;
+    }
     if (err instanceof Error && err.message === "RESCHEDULE_SLOT_UNAVAILABLE") {
       res.status(409).json({ error: "Slot baru sudah tidak tersedia. Pilih jadwal lain." });
       return;

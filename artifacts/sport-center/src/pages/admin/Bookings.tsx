@@ -479,6 +479,71 @@ function BookingCustomerContact({
   );
 }
 
+function RescheduleBookingAction({ booking }: { booking: any }) {
+  const [expanded, setExpanded] = useState(false);
+  const [newDate, setNewDate] = useState("");
+  const [newStartTime, setNewStartTime] = useState(String(booking.startTime ?? "").slice(0, 5));
+  const [reason, setReason] = useState("");
+  const { toast } = useToast();
+  const qc = useQueryClient();
+  const toMinutes = (value: string) => {
+    const [hours, minutes] = value.split(":").map(Number);
+    return hours * 60 + minutes;
+  };
+  const duration = toMinutes(String(booking.endTime ?? "")) - toMinutes(String(booking.startTime ?? ""));
+  const newEnd = toMinutes(newStartTime) + duration;
+  const validEnd = Number.isFinite(newEnd) && newEnd > 0 && newEnd <= 1440 && duration > 0;
+  const newEndTime = validEnd
+    ? String(Math.floor(newEnd / 60)).padStart(2, "0") + ":" + String(newEnd % 60).padStart(2, "0")
+    : "";
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
+  const canSubmit = Boolean(newDate && newDate >= today && newStartTime && validEnd && reason.trim());
+  const mutation = useMutation({
+    mutationFn: async () => {
+      if (!canSubmit) throw new Error("Lengkapi jadwal dan alasan reschedule.");
+      const response = await fetch(`${API_BASE}/bookings/${booking.id}/reschedule`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken() ?? ""}` },
+        body: JSON.stringify({ newDate, newStartTime, newEndTime, reason: reason.trim() }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error ?? "Gagal mengajukan reschedule");
+      return data;
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["reschedule-requests"] });
+      setExpanded(false);
+      setNewDate("");
+      setReason("");
+      toast({ title: "Permintaan reschedule dibuat", description: "Tinjau dan setujui di menu Permintaan Reschedule. Jadwal lama masih berlaku sampai disetujui." });
+    },
+    onError: (error) => toast({ title: "Reschedule belum berhasil", description: error.message, variant: "destructive" }),
+  });
+  if (!["pending_payment", "paid", "confirmed", "waiting_confirmation"].includes(booking.status) ||
+      booking.checkedInAt || booking.completedAt || booking.membershipId || booking.membershipPayment ||
+      booking.bookingType === "membership" || !Number.isFinite(duration) || duration <= 0) return null;
+  return (
+    <div className="space-y-2">
+      <Button type="button" size="sm" variant="outline" className="gap-1.5 text-xs" onClick={() => setExpanded(!expanded)} disabled={mutation.isPending}>
+        <CalendarDays size={13} /> Reschedule
+      </Button>
+      {expanded && (
+        <div className="rounded-lg border p-3 space-y-2">
+          <div className="text-xs font-medium">Jadwal baru · fasilitas dan durasi tetap</div>
+          <Label>Tanggal baru<Input type="date" min={today} value={newDate} onChange={(e) => setNewDate(e.target.value)} /></Label>
+          <Label>Jam mulai<Input type="time" value={newStartTime} onChange={(e) => setNewStartTime(e.target.value)} /></Label>
+          <div className="text-xs text-muted-foreground">Jam selesai: {newEndTime || "Di luar jadwal hari yang sama"}</div>
+          <Label>Alasan<Textarea value={reason} onChange={(e) => setReason(e.target.value)} /></Label>
+          <p className="text-xs text-muted-foreground">Pembayaran dan grup tidak berubah. Jadwal baru berlaku setelah disetujui.</p>
+          <Button type="button" size="sm" disabled={!canSubmit || mutation.isPending} onClick={() => mutation.mutate()}>
+            {mutation.isPending ? "Mengirim..." : "Ajukan reschedule"}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function BookingGroupSessionsDialog({
   groupRef,
   sessions,
@@ -547,7 +612,7 @@ function BookingGroupSessionsDialog({
             {sortedSessions.map((session, index) => (
               <div
                 key={session.id}
-                className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 px-3 py-3 dark:border-slate-700"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 px-3 py-3 dark:border-slate-700"
               >
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
@@ -569,15 +634,18 @@ function BookingGroupSessionsDialog({
                     {session.facilityName} · {formatCurrency(getBookingInvoiceTax(session).netAmount)}
                   </div>
                 </div>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="shrink-0 gap-1.5 text-xs"
-                  onClick={() => onSelectSession(session)}
-                >
-                  <Eye size={12} />
-                  Detail
-                </Button>
+                <div className="min-w-0 space-y-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="gap-1.5 text-xs"
+                    onClick={() => onSelectSession(session)}
+                  >
+                    <Eye size={12} />
+                    Detail
+                  </Button>
+                  {!isCombinedGym && <RescheduleBookingAction key={session.id} booking={session} />}
+                </div>
               </div>
             ))}
           </div>
@@ -2849,6 +2917,8 @@ function BookingDetailDrawer({
               <div className="text-sm text-slate-700 dark:text-slate-300">{booking.notes}</div>
             </div>
           )}
+
+          <RescheduleBookingAction key={booking.id} booking={booking} />
 
           {/* Show remaining-balance collection after any confirmed partial payment,
               including an original full_payment followed by added booking hours. */}
