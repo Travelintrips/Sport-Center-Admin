@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Candidate Finance envelope has no runtime auth or writes; regress independently.
+node --test "$(dirname "$0")/bayu-projection-finance-review.candidate.test.mjs" "$(dirname "$0")/bayu-review-snapshot.test.mjs"
 container="sc-bayu-executor-pg17-$$"
 cleanup(){ docker rm -f "$container" >/dev/null 2>&1 || true; }
 trap cleanup EXIT

@@ -4,6 +4,7 @@ import pg from 'pg';
 import {readFileSync} from 'node:fs';
 import {postBayuLedgerStageOnIsolatedPg} from './bayu-ledger-schema-stage.mjs';
 import {buildBayuHistoricalFleetReversalDraft} from './bayu-fleet-reversal-draft.mjs';
+import {buildBayuProjectionFinanceReviewCandidate} from './bayu-projection-finance-review.candidate.mjs';
 const uri=new URL(process.env.BAYU_SCHEMA_QA_PG_URL??'postgresql://invalid@invalid.invalid/invalid');
 if(process.env.NODE_ENV!=='test'||uri.hostname!=='127.0.0.1'||uri.port!=='55487'||!['/bayu_schema_ci','/bayu_schema_mirror_ci'].includes(uri.pathname)||uri.username!=='postgres')throw Error('QA_LOCALHOST_ONLY');
 const mirrorMode=uri.pathname==='/bayu_schema_mirror_ci';
@@ -17,6 +18,13 @@ const snapshot=async()=>{
  }
  return result;
 };
+const readHistoricalEvidence=async(q)=>({
+   entries:(await q(`SELECT id,company_id,source_id,source::text,status::text,date::text,entry_number,is_reversed,is_voided,voided_at,void_entry_id FROM public.accounting_entries WHERE id IN(33443,33462)`)).rows,
+   publicLines:(await q(`SELECT id,entry_id,company_id,account_id,debit::text,credit::text FROM public.accounting_entry_lines WHERE entry_id IN(33443,33462)`)).rows,
+   fleetLines:(await q(`SELECT id,company_id,account_id,debit::text,credit::text,source_type,source_id,source_ref,ledger_date::text,period,is_voided FROM public.fleet_ledger_entries WHERE company_id=1 AND source_ref IN('QA46','QA51')`)).rows,
+   existingPublicOffsets:(await q(`SELECT count(*)::int n FROM public.accounting_entries WHERE previous_entry_id IN(33443,33462) OR (source='historical_duplicate_reversal' AND source_id IN(33443,33462))`)).rows[0].n,
+   existingFleetOffsets:(await q(`SELECT count(*)::int n FROM public.fleet_ledger_entries WHERE company_id=1 AND source_type='historical_duplicate_reversal' AND source_id IN(33443,33462)`)).rows[0].n,
+});
 test('actual-name ledger stage uses catalog guards, draft posting, projection readback and replay refusal',async()=>{
  try{
   await q(`INSERT INTO sport_center.sport_memberships(id,start_date,end_date,status) VALUES(80,'2026-12-11','2027-01-11','active'),(81,'2026-12-01','2027-01-01','active');
@@ -90,6 +98,60 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
    const guard=(await q("SELECT md5(pg_get_functiondef(p.oid)) hash,t.tgenabled FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgname='trg_sync_sport_payment_to_accounting' AND t.tgrelid='public.sport_payments'::regclass")).rows[0];
    assert.deepEqual(guard,{hash:'020899e0125cb64c75c82e2481894e7a',tgenabled:'O'});
    console.log('PASS_BAYU_ACTUAL_MIRROR_REVIEW_FULL_ROLLBACK');
+   // Model the observed historical divergence in a disposable transaction.
+   // Read the exact catalog definitions and actual fixture line IDs for the
+   // candidate handoff. Parent v9 metadata is synthetic, not an approval.
+   const reviewClient=await pool.connect();
+   try{
+    await reviewClient.query('BEGIN');
+    const rq=(sql,params)=>reviewClient.query(sql,params);
+    const drift=await rq(`UPDATE public.fleet_ledger_entries SET account_id=49098,account_code='1-1020-CST',account_name='QA historical clearing' WHERE company_id=1 AND source_ref IN('QA46','QA51') AND account_id=75590`);
+    assert.equal(drift.rowCount,2);
+    const source=await readHistoricalEvidence(rq);
+    const cats=(await rq(`SELECT p.proname,md5(pg_get_functiondef(p.oid)) hash,t.tgenabled FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE (t.tgrelid='public.accounting_entry_lines'::regclass AND p.proname='fn_sync_entry_line_to_ledger') OR (t.tgrelid='public.sport_payments'::regclass AND p.proname='sync_sport_payment_to_accounting')`)).rows;
+    assert.equal(cats.length,2);
+    const projector=cats.find(c=>c.proname==='fn_sync_entry_line_to_ledger');
+    const mirror=cats.find(c=>c.proname==='sync_sport_payment_to_accounting');
+    const catalog={projectorHash:projector?.hash,projectorEnabled:projector?.tgenabled,mirrorSyncHash:mirror?.hash,mirrorSyncEnabled:mirror?.tgenabled};
+    assert.deepEqual(catalog,{projectorHash:'de12fb2b61680f63b35c96235b822d84',projectorEnabled:'O',mirrorSyncHash:'020899e0125cb64c75c82e2481894e7a',mirrorSyncEnabled:'O'});
+    const digest='a'.repeat(64);
+    const baseSnapshot={caseId:'SC-BAYU-80-20261214',membershipId:80,decision:'NO_GO',readOnly:true,reviewFingerprintVersion:'v9',reviewFingerprint:digest,financeReviewHandoff:{purpose:'sc-bayu-80-historical-duplicate-finance-review-v1',status:'DRAFT_READY_FOR_FINANCE_REVIEW',snapshotVersion:'v9',snapshotDigest:digest,companyId:1,membershipId:80,duplicateMembershipPaymentId:51,duplicatePublicEntryId:33462,preservePublicEntryId:33443,originalSportCenterJournalId:1128,publicAccountingPaymentId:11628,draftPostingDate:'2026-09-08',executionAllowed:false,cashOutflowAllowed:false,novemberReceiptCreationAllowed:false}};
+    const handoff=buildBayuProjectionFinanceReviewCandidate({baseSnapshot,evidence:source,projectionCatalog:catalog});
+    assert.equal(handoff.status,'PROJECTION_DRAFT_READY_FOR_INDEPENDENT_REVIEW_ONLY');
+    assert.match(handoff.candidateDigest,/^[a-f0-9]{64}$/);
+    assert.equal(handoff.executionAllowed,false);assert.equal(handoff.ownerOtpIssuanceEnabled,false);
+    const candidateAfterDrift=buildBayuProjectionFinanceReviewCandidate({baseSnapshot,evidence:{...source,existingFleetOffsets:1},projectionCatalog:catalog});
+    assert.equal(candidateAfterDrift.candidateDigest,null);
+    // The current production/DEV review roles are NOT changed. Demonstrate
+    // the additional candidate read surface only in this disposable DB.
+    // A witness ledger row outside the case must be invisible to the role.
+    await rq(`INSERT INTO public.fleet_ledger_entries(company_id,ledger_date,period,source_type,source_id,source_ref,account_id,account_code,account_name,account_type,debit,credit,description,created_by)
+      SELECT company_id,ledger_date,period,source_type,999999,'QA-UNRELATED',account_id,account_code,account_name,account_type,debit,credit,'QA unrelated witness',created_by FROM public.fleet_ledger_entries WHERE source_ref='QA46' LIMIT 1`);
+    await rq(`CREATE ROLE bayu_projection_read_qa NOLOGIN NOSUPERUSER NOBYPASSRLS; GRANT USAGE ON SCHEMA public TO bayu_projection_read_qa;
+      ALTER TABLE public.accounting_entries ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.accounting_entry_lines ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.fleet_ledger_entries ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY qa_projection_entries ON public.accounting_entries FOR SELECT TO bayu_projection_read_qa USING (company_id=1 AND (id IN(33443,33462) OR previous_entry_id IN(33443,33462) OR (source::text='historical_duplicate_reversal' AND source_id IN(33443,33462))));
+      CREATE POLICY qa_projection_lines ON public.accounting_entry_lines FOR SELECT TO bayu_projection_read_qa USING (company_id=1 AND entry_id IN(33443,33462));
+      CREATE POLICY qa_projection_fleet ON public.fleet_ledger_entries FOR SELECT TO bayu_projection_read_qa USING (company_id=1 AND (source_ref IN('QA46','QA51') OR (source_type='historical_duplicate_reversal' AND source_id IN(33443,33462))));
+      GRANT SELECT(id,company_id,source_id,source,status,date,entry_number,is_reversed,is_voided,voided_at,void_entry_id,previous_entry_id) ON public.accounting_entries TO bayu_projection_read_qa;
+      GRANT SELECT(id,entry_id,company_id,account_id,debit,credit) ON public.accounting_entry_lines TO bayu_projection_read_qa;
+      SAVEPOINT no_fleet_scope; SET LOCAL ROLE bayu_projection_read_qa`);
+    await assert.rejects(readHistoricalEvidence(rq),/permission denied/);
+    await rq('ROLLBACK TO SAVEPOINT no_fleet_scope');
+    // Rollback above also restores the prior role. This grant is test-only;
+    // a real scoped read policy requires separate review, never a fallback.
+    await rq(`GRANT SELECT(id,company_id,account_id,debit,credit,source_type,source_id,source_ref,ledger_date,period,is_voided) ON public.fleet_ledger_entries TO bayu_projection_read_qa; SET LOCAL ROLE bayu_projection_read_qa`);
+    const restricted=await readHistoricalEvidence(rq);
+    const scopedHandoff=buildBayuProjectionFinanceReviewCandidate({baseSnapshot,evidence:restricted,projectionCatalog:catalog});
+    assert.equal(scopedHandoff.candidateDigest,handoff.candidateDigest);
+    const scope=(await rq(`SELECT count(id)::int n,has_table_privilege('public.fleet_ledger_entries','INSERT') AS can_insert,has_table_privilege('public.fleet_ledger_entries','UPDATE') AS can_update,has_table_privilege('public.fleet_ledger_entries','DELETE') AS can_delete FROM public.fleet_ledger_entries`)).rows[0];
+    assert.deepEqual(scope,{n:6,can_insert:false,can_update:false,can_delete:false});
+    await rq('RESET ROLE');
+    console.log('PASS_BAYU_CANDIDATE_SCOPED_READ_WITHOUT_WRITE_OR_FALLBACK');
+   }finally{await reviewClient.query('ROLLBACK');reviewClient.release()}
+   assert.deepEqual(await snapshot(),original);
+   console.log('PASS_BAYU_PROJECTION_FINANCE_REVIEW_CANDIDATE_REALPG_ROLLBACK');
    return;
   }
   const initial=await snapshot();
@@ -102,13 +164,7 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
   assert.deepEqual(await snapshot(),mismapped);
   // The plan derives both independent offsets from exact historical rows.
   // It is deliberately non-executable; no projector mechanism is installed.
-  const evidence={
-   entries:(await q(`SELECT id,company_id,source_id,source::text,status::text,date::text,entry_number,is_reversed,is_voided,voided_at,void_entry_id FROM public.accounting_entries WHERE id IN(33443,33462)`)).rows,
-   publicLines:(await q(`SELECT id,entry_id,company_id,account_id,debit::text,credit::text FROM public.accounting_entry_lines WHERE entry_id IN(33443,33462)`)).rows,
-   fleetLines:(await q(`SELECT id,company_id,account_id,debit::text,credit::text,source_type,source_id,source_ref,ledger_date::text,period,is_voided FROM public.fleet_ledger_entries WHERE company_id=1 AND source_ref IN('QA46','QA51')`)).rows,
-   existingPublicOffsets:(await q(`SELECT count(*)::int n FROM public.accounting_entries WHERE previous_entry_id=33462 OR (source='historical_duplicate_reversal' AND source_id=33462)`)).rows[0].n,
-   existingFleetOffsets:(await q(`SELECT count(*)::int n FROM public.fleet_ledger_entries WHERE company_id=1 AND source_type='historical_duplicate_reversal' AND source_id=33462`)).rows[0].n,
-  };
+  const evidence=await readHistoricalEvidence(q);
   const plan=buildBayuHistoricalFleetReversalDraft(evidence);
   assert.equal(plan.status,'DISTINCT_HISTORICAL_PROJECTION_DRAFT_FINANCE_REVIEW_REQUIRED');
   assert.equal(plan.readOnly,true);assert.equal(plan.executable,false);assert.equal(plan.postingDateApprovedForExecution,false);
