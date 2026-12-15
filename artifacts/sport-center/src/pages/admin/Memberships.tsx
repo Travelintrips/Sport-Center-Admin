@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useListMemberships, useUpdateMembership, useDeleteMembership, getListMembershipsQueryKey } from "@workspace/api-client-react";
+import { useListMemberships, useUpdateMembership, useDeleteMembership, getListMembershipsQueryKey, type MembershipPayment } from "@workspace/api-client-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -46,20 +46,30 @@ interface Checkin {
   memberPhone: string | null;
 }
 
-interface MembershipPayment {
-  id: number;
-  membershipId: number;
-  periodStart: string;
-  periodEnd: string;
-  months: number;
-  amount: number;
-  status: "pending_payment" | "waiting_confirmation" | "confirmed" | "cancelled";
-  paymentMethod: string | null;
-  paymentProofUrl: string | null;
-  submittedAt: string | null;
-  confirmedAt: string | null;
-  mutationKey: string | null;
-  accountingRef: string | null;
+// The history API includes exact booking links; older servers may omit these
+// optional fields. Keep payment proof and status behavior backwards compatible.
+function historyDateTime(value: string | null | undefined) {
+  if (!value) return "Belum tercatat";
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "Tanggal tidak valid";
+  return date.toLocaleString("id-ID", { timeZone: "Asia/Jakarta", dateStyle: "medium", timeStyle: "medium" }) + " WIB";
+}
+
+function historyStatus(value: string | null | undefined) {
+  const labels: Record<string, string> = {
+    confirmed: "Terkonfirmasi", completed: "Selesai", cancelled: "Dibatalkan",
+    rejected: "Ditolak", refunded: "Dikembalikan", expired: "Kadaluarsa",
+    pending: "Menunggu", pending_payment: "Menunggu bayar", waiting_confirmation: "Menunggu konfirmasi",
+    paid: "Lunas", settled: "Settled", unsettled: "Belum settled",
+  };
+  return value ? labels[value] ?? value : "Belum tercatat";
+}
+
+function HistoryDetail({ label, value }: { label: string; value: React.ReactNode }) {
+  return <div className="min-w-0">
+    <dt className="text-[11px] leading-4 text-muted-foreground">{label}</dt>
+    <dd className="text-xs font-medium break-words">{value ?? "Belum tercatat"}</dd>
+  </div>;
 }
 
 function PaymentStatusBadge({ status }: { status: MembershipPayment["status"] }) {
@@ -345,7 +355,7 @@ export default function AdminMemberships() {
   });
   const checkins: Checkin[] = Array.isArray(rawCheckins) ? rawCheckins : [];
 
-  const { data: rawPaymentHistory, isLoading: isPaymentHistoryLoading } = useQuery<MembershipPayment[]>({
+  const { data: rawPaymentHistory, isLoading: isPaymentHistoryLoading, isError: isPaymentHistoryError, refetch: refetchPaymentHistory } = useQuery<MembershipPayment[]>({
     queryKey: ["membership-payments", viewMember?.id],
     enabled: Boolean(viewMember?.id),
     queryFn: async () => {
@@ -978,6 +988,11 @@ export default function AdminMemberships() {
                     <Skeleton className="h-16 w-full rounded-lg" />
                     <Skeleton className="h-16 w-full rounded-lg" />
                   </div>
+                ) : isPaymentHistoryError ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p role="alert" className="text-xs text-destructive">Histori pembayaran gagal dimuat.</p>
+                    <Button type="button" size="sm" variant="outline" onClick={() => void refetchPaymentHistory()}>Coba lagi</Button>
+                  </div>
                 ) : paymentHistory.length === 0 ? (
                   <p className="text-xs text-muted-foreground">
                     Belum ada histori pembayaran per periode. Data lama akan mulai tercatat saat pembayaran berikutnya.
@@ -986,26 +1001,42 @@ export default function AdminMemberships() {
                   <div className="space-y-2">
                     {paymentHistory.map((payment) => (
                       <div key={payment.id} className="rounded-lg bg-muted/40 border border-border/70 p-3 space-y-2">
-                        <div className="flex items-start justify-between gap-3">
-                          <div>
-                            <p className="text-sm font-semibold">
-                              {payment.periodStart} s/d {payment.periodEnd}
-                            </p>
-                            <p className="text-xs text-muted-foreground">
-                              {payment.months} bulan · #{payment.id}
-                            </p>
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-[11px] text-muted-foreground">Order / kode booking</p>
+                            <p className="text-base font-bold break-words">{payment.orderNumber ?? (
+                              payment.bookingLinkStatus === "ambiguous" ? "Perlu verifikasi booking" :
+                              payment.bookingLinkStatus === "missing" ? "Booking belum terhubung" : "Detail booking belum tersedia"
+                            )}</p>
+                            <p className="mt-1 text-sm font-semibold">{payment.periodStart} s/d {payment.periodEnd}</p>
+                            <p className="text-xs text-muted-foreground">{payment.months} bulan · Payment #{payment.id}</p>
                           </div>
                           <PaymentStatusBadge status={payment.status} />
                         </div>
+                        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 rounded-md border border-border/60 bg-background/60 p-2.5">
+                          <HistoryDetail label="Nama member" value={payment.memberName ?? viewMember.name} />
+                          <HistoryDetail label="Nama pada booking" value={payment.bookingCustomerName ?? "Belum tersedia"} />
+                          <HistoryDetail label="ID booking" value={payment.bookingId != null ? `#${payment.bookingId}` : "Belum terhubung"} />
+                          <HistoryDetail label="Fasilitas" value={payment.facilityName} />
+                          <HistoryDetail label="Tanggal booking" value={payment.bookingDate} />
+                          <HistoryDetail label="Status booking" value={historyStatus(payment.bookingStatus)} />
+                          <HistoryDetail label="Tanggal bayar (membership)" value={payment.paymentDate} />
+                          <HistoryDetail label="Waktu bayar (tercatat di sistem)" value={historyDateTime(payment.canonicalPaidAt)} />
+                          <HistoryDetail label="Dikonfirmasi" value={historyDateTime(payment.confirmedAt)} />
+                          <HistoryDetail label="ID pembayaran booking" value={payment.canonicalPaymentId != null ? `#${payment.canonicalPaymentId}` : payment.canonicalLinkStatus === "ambiguous" ? "Perlu verifikasi" : "Belum terhubung"} />
+                          <HistoryDetail label="Status pembayaran booking" value={historyStatus(payment.canonicalPaymentStatus)} />
+                          <HistoryDetail label="Settlement (status sistem)" value={historyStatus(payment.settlementStatus)} />
+                        </dl>
+                        {payment.bookingLinkStatus === "ambiguous" || payment.canonicalLinkStatus === "ambiguous" ? (
+                          <p className="text-xs text-amber-700 dark:text-amber-300">Terdapat lebih dari satu tautan transaksi. Periksa sebelum melakukan koreksi.</p>
+                        ) : null}
                         <div className="flex items-end justify-between gap-3">
                           <div>
                             <p className="text-sm font-bold text-primary">{formatCurrency(payment.amount)}</p>
                             <p className="text-xs text-muted-foreground">
-                              {payment.paymentMethod === "qris"
-                                ? "QRIS"
-                                : payment.paymentMethod
-                                  ? "Transfer Bank"
-                                  : "Metode belum dipilih"}
+                              {payment.paymentMethod?.toLowerCase() === "qris" ? "QRIS" :
+                                payment.paymentMethod?.toLowerCase() === "transfer" ? "Transfer Bank" :
+                                payment.paymentMethod || "Metode belum dipilih"}
                             </p>
                           </div>
                           {payment.paymentProofUrl && (
@@ -1022,11 +1053,7 @@ export default function AdminMemberships() {
                             </Button>
                           )}
                         </div>
-                        {payment.confirmedAt && (
-                          <p className="text-[11px] text-muted-foreground">
-                            Dikonfirmasi {new Date(payment.confirmedAt).toLocaleString("id-ID")}
-                          </p>
-                        )}
+                        {payment.accountingRef && <p className="text-[11px] text-muted-foreground break-words">Ref. accounting: {payment.accountingRef}</p>}
                       </div>
                     ))}
                   </div>

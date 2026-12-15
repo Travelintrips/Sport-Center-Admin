@@ -124,6 +124,8 @@ export * from './membershipLookupInput';
 export * from './membershipLookupResult';
 export * from './membershipLookupResultStatus';
 export * from './membershipPayment';
+export * from './membershipPaymentBookingLinkStatus';
+export * from './membershipPaymentCanonicalLinkStatus';
 export * from './membershipPaymentProofInput';
 export * from './membershipPaymentProofInputPaymentMethod';
 export * from './membershipPaymentStatus';

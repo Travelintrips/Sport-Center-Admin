@@ -47,7 +47,7 @@ const transaction=jest.fn(async (fn:(tx:{execute:(query:unknown)=>Promise<{rows:
  }});
 });
 jest.unstable_mockModule("@workspace/db",()=>Object.fromEntries([
- "db","usersTable","gymMembershipsTable","membershipPaymentsTable","publicMembershipsTable",
+ "db","usersTable","gymMembershipsTable","membershipPaymentsTable","paymentsTable","publicMembershipsTable",
  "gymCheckinsTable","bookingsTable","bookingHistoryTable","facilitiesTable"
 ].map(n=>[n,n==="db"?{transaction,insert:()=>{writes++;throw Error("UNEXPECTED_WRITE")},update:()=>{writes++;throw Error("UNEXPECTED_WRITE")},delete:()=>{writes++;throw Error("UNEXPECTED_WRITE")}}:{}])));
 jest.unstable_mockModule("../../lib/auth",()=>({

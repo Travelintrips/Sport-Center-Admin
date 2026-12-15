@@ -35,7 +35,7 @@ const txMock=jest.fn(async (fn:(tx:any)=>Promise<unknown>)=>{
  finally{client.release()}
 });
 jest.unstable_mockModule("@workspace/db",()=>Object.fromEntries([
- "db","usersTable","gymMembershipsTable","membershipPaymentsTable","publicMembershipsTable",
+ "db","usersTable","gymMembershipsTable","membershipPaymentsTable","paymentsTable","publicMembershipsTable",
  "gymCheckinsTable","bookingsTable","bookingHistoryTable","facilitiesTable"
 ].map(name=>[name,name==="db"?{transaction:txMock}:{}])));
 jest.unstable_mockModule("../../lib/auth",()=>({
