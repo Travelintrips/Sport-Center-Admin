@@ -13,6 +13,7 @@ const pool=new Pool({connectionString:uri.toString(),max:3});
 const dialect=new PgDialect();
 let queried=0;
 let writeAttempted=false;
+let reviewRequestEnabled=false;
 let lastTransactionWasReadOnly=false;
 const txMock=jest.fn(async (fn:(tx:any)=>Promise<unknown>)=>{
  const client=await pool.connect();
@@ -39,8 +40,9 @@ jest.unstable_mockModule("@workspace/db",()=>Object.fromEntries([
  "gymCheckinsTable","bookingsTable","bookingHistoryTable","facilitiesTable"
 ].map(name=>[name,name==="db"?{transaction:txMock}:{}])));
 jest.unstable_mockModule("../../lib/auth",()=>({
- adminMiddleware:(req:any,_res:any,next:any)=>{req.user={role:String(req.headers["x-test-role"]||"anonymous")};next();}
+ adminMiddleware:(req:any,_res:any,next:any)=>{req.user={role:String(req.headers["x-test-role"]||"anonymous"),userId:Number(req.headers["x-test-user"]||9001)};next();}
 }));
+jest.unstable_mockModule("../../lib/bayuFinanceReviewRequestEnvironment",()=>({bayuFinanceReviewRequestEnabled:()=>reviewRequestEnabled}));
 jest.unstable_mockModule("../../lib/bizportalSync",()=>({syncMembershipToBizportal:jest.fn(),syncBookingToBizportal:jest.fn(),pushMembershipPaymentAsBankMutation:jest.fn()}));
 jest.unstable_mockModule("../../lib/rekapPemakaian",()=>({sendRekapPemakaianToAdmin:jest.fn()}));
 jest.unstable_mockModule("../../lib/notifications",()=>({notifyMembershipPaymentProofUploaded:jest.fn()}));
@@ -64,13 +66,20 @@ beforeAll(async()=>{
     "to_regclass('public.accounting_payments') IS NULL AND " +
     "to_regclass('public.accounting_entries') IS NULL AND " +
     "to_regclass('public.accounting_entry_lines') IS NULL AND "+
-    "to_regclass('public.financial_periods') IS NULL AND to_regclass('public.accounting_period_locks') IS NULL AND to_regclass('public.financial_closings') IS NULL AND to_regclass('public.gl_tax_lines') IS NULL AS empty"
+    "to_regclass('public.financial_periods') IS NULL AND to_regclass('public.accounting_period_locks') IS NULL AND to_regclass('public.financial_closings') IS NULL AND to_regclass('public.gl_tax_lines') IS NULL AND to_regclass('public.users') IS NULL AND to_regclass('public.approval_requests') IS NULL AS empty"
   );
   if(!empty.rows[0]?.empty)throw Error("BAYU_REALPG_FIXTURE_NOT_EMPTY");
   await setupClient.query("BEGIN");
   transactionStarted=true;
   await setupClient.query(`
  CREATE SCHEMA sport_center;
+ CREATE TABLE sport_center.users(id integer PRIMARY KEY,email text,role text,account_status text);
+ CREATE TABLE public.users(id integer PRIMARY KEY,email text,role text,system_role text,is_active boolean,status text,company_id integer);
+ CREATE TABLE public.approval_requests(id bigserial PRIMARY KEY,company_id integer,module text,doc_type text,doc_id integer,doc_number text,
+  requested_by text,status text,approver_role text,approval_type text,metadata jsonb,approved_by text,approved_at timestamptz,decided_by text,decided_at timestamptz);
+ INSERT INTO sport_center.users VALUES(9001,'qa-owner@example.invalid','owner','active');
+ INSERT INTO public.users VALUES(9002,'qa-owner@example.invalid','super_admin','super_admin',true,'active',NULL);
+
  CREATE TABLE public.sport_payments(id integer PRIMARY KEY,payment_number text,posting_status text,
    accounting_payment_id integer,amount numeric);
  CREATE TABLE public.accounting_payments(id integer PRIMARY KEY,entry_id integer,journal_id integer,
@@ -161,6 +170,7 @@ beforeAll(async()=>{
  }finally{setupClient.release();}
  const {default:route}=await import("../memberships.js");
  app=express();
+ app.use(express.json());
  app.use((req:any,_res,next)=>{req.log={error:()=>{}};next()});
  app.use(route);
 },20000);
@@ -170,11 +180,11 @@ afterAll(async()=>{
   // In particular, a rejected nonempty database must survive unchanged.
   if(fixtureOwned){
     await pool.query("DROP SCHEMA sport_center CASCADE");
-    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings,public.gl_tax_lines");
+    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings,public.gl_tax_lines,public.users,public.approval_requests");
   }
  }finally{await pool.end()}
 },10000);
-beforeEach(()=>{queried=0;writeAttempted=false;lastTransactionWasReadOnly=false;txMock.mockClear()});
+beforeEach(()=>{reviewRequestEnabled=false;queried=0;writeAttempted=false;lastTransactionWasReadOnly=false;txMock.mockClear()});
 test("actual HTTP Owner preflight uses read-only repeatable-read PostgreSQL and never writes",async()=>{
  const before=await pool.query("SELECT period_start,period_end,status FROM sport_center.sport_membership_payments WHERE id=75");
  const result=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
@@ -314,3 +324,56 @@ test("reported public tax and changed original internal line refuse draft and in
   expect(writeAttempted).toBe(false);
  }finally{await pool.query("UPDATE sport_center.accounting_journal_lines SET amount=29729.73 WHERE id=3393")}
 },15000);
+
+test("DEV review request records a pending case only, with live-linked synthetic Owner and current digest",async()=>{
+ const path="/memberships/80/historical-correction-review-request";
+ const get=()=>request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+ const post=(digest:string,role="owner",user=9001)=>request(app).post(path).set("x-test-role",role).set("x-test-user",String(user)).send({snapshotDigest:digest});
+ const snap=await get();
+ expect(snap.status).toBe(200);
+ expect(snap.body.financeReviewHandoff.status).toBe("DRAFT_READY_FOR_FINANCE_REVIEW");
+ const digest=snap.body.reviewFingerprint;
+ expect((await post(digest)).status).toBe(404);
+ reviewRequestEnabled=true;
+ expect((await post(digest,"finance")).status).toBe(403);
+ expect((await post(digest,"super_admin")).status).toBe(403);
+ expect((await post(digest,"owner",9999)).status).toBe(403);
+ expect((await post("a".repeat(64))).status).toBe(409);
+ expect((await request(app).post(path).set("x-test-role","owner").send({snapshotDigest:digest,approved:true})).status).toBe(400);
+ expect((await pool.query("SELECT count(*)::int n FROM public.approval_requests")).rows[0].n).toBe(0);
+ const snapshot=async()=>(await pool.query(`SELECT
+  (SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM sport_center.sport_memberships m) member,
+  (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM sport_center.sport_membership_payments p) history,
+  (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM sport_center.sport_payments p) payments,
+  (SELECT jsonb_agg(to_jsonb(b) ORDER BY id) FROM sport_center.sport_bookings b) bookings,
+  (SELECT jsonb_agg(to_jsonb(j) ORDER BY id) FROM sport_center.accounting_journals j) journals,
+  (SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM public.accounting_entries e) entries,
+  (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM sport_center.tax_transactions t) sc_tax,
+  (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM public.gl_tax_lines t) public_tax,
+  (SELECT jsonb_agg(to_jsonb(b) ORDER BY id) FROM sport_center.bank_mutations b) bank`)).rows[0];
+ const before=await snapshot();
+ try {
+  const results=await Promise.all([post(digest),post(digest)]);
+  expect(results.filter(r=>r.status===201)).toHaveLength(1);
+  expect(results.every(r=>[200,201,409].includes(r.status))).toBe(true);
+  const persisted=await pool.query("SELECT * FROM public.approval_requests");
+  expect(persisted.rows).toHaveLength(1);
+  expect(persisted.rows[0]).toMatchObject({company_id:1,doc_id:80,status:"pending",doc_type:"bayu_historical_duplicate_review",
+    requested_by:"qa-owner@example.invalid",approved_by:null,approved_at:null,decided_by:null,decided_at:null,
+    metadata:{requestOnly:true,executionAllowed:false,snapshotDigest:digest,duplicateMembershipPaymentId:51,preserveMembershipPaymentIds:[36,46,138],novemberReceiptCreationAllowed:false}});
+  const repeat=await post(digest);
+  expect(repeat.status).toBe(200);
+  expect(repeat.body).toMatchObject({status:"pending",reused:true,executionAllowed:false,ownerOtpVerified:false,reviewDecisionStatus:"NOT_VERIFIED"});
+  expect(await snapshot()).toEqual(before);
+  await pool.query("UPDATE sport_center.sport_membership_payments SET period_end='2027-01-12' WHERE id=138");
+  try {expect((await post(digest)).status).toBe(409);}
+  finally {await pool.query("UPDATE sport_center.sport_membership_payments SET period_end='2027-01-11' WHERE id=138");}
+  // A generic workflow status change cannot be treated as a verified decision.
+  await pool.query("UPDATE public.approval_requests SET approved_at=now()");
+  expect((await post(digest)).status).toBe(409);
+  await pool.query("UPDATE public.approval_requests SET approved_at=NULL,status='approved'");
+  expect((await post(digest)).status).toBe(409);
+  expect((await get()).body.financeReviewHandoff.reviewDecisionStatus).toBe("NOT_VERIFIED");
+ }finally{await pool.query("DELETE FROM public.approval_requests");}
+ expect(await snapshot()).toEqual(before);
+},20000);

@@ -30,6 +30,7 @@ import { downloadFromStorageUrl } from "../lib/supabaseStorage";
 import { uploadFile, BUCKETS } from "../lib/storage";
 import { isWithinGymGracePeriod, resolveGymRenewalStart } from "../services/gymMembershipEntitlement";
 import { x904PaymentConfirmedEventKey } from "../services/x904AutomationDecision";
+import { bayuFinanceReviewRequestEnabled } from "../lib/bayuFinanceReviewRequestEnvironment";
 import { buildBayuAccountingDraft } from "../../scripts/bayu-accounting-draft.mjs";
 import { buildBayuPeriodImpact } from "../../scripts/bayu-period-evidence.mjs";
 import { bayuEvidenceFingerprint } from "../../scripts/bayu-review-snapshot.mjs";
@@ -930,27 +931,12 @@ router.get("/memberships/export", adminMiddleware, async (req, res) => {
   }
 });
 
-// Owner/Finance read-only readiness check for historical gym corrections.
-// No proof image is returned, no invoice is created, and no entitlement/ledger is changed.
-router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, async (req,res) => {
-  res.setHeader("Cache-Control","no-store");
-  if (!["owner","super_admin","finance"].includes(String((req as any).user?.role ?? ""))) {
-    res.status(403).json({code:"FINANCE_ROLE_REQUIRED"}); return;
-  }
-  const membershipId=Number(req.params.id);
-  if (!Number.isSafeInteger(membershipId) || membershipId<=0) {
-    res.status(400).json({code:"INVALID_MEMBERSHIP_ID"}); return;
-  }
-  // The initial remediation case is explicitly scoped to Bayu #80.
-  // Other memberships require independent evidence and a distinct correction case.
-  if (membershipId!==80) {
-    res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"}); return;
-  }
-  try {
-    // All evidence fields must come from ONE consistent MVCC snapshot.
-    // A reviewed digest made from independently timed reads is unsafe.
-    const snapshot=await db.transaction(async(tx)=>{
-      await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+type BayuReviewTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+// Both the read-only preflight and the request-only submission use the same
+// server-derived evidence. No caller-supplied amounts, dates, or source IDs.
+async function readBayuHistoricalSnapshot(tx: BayuReviewTransaction) {
+    const membershipId=80;
       const rows=await tx.execute(sql`
       SELECT p.id,p.period_start,p.period_end,p.status,p.payment_proof_url,p.payment_date,
              sp.status::text AS canonical_status,sp.paid_at::text AS paid_at,
@@ -1317,11 +1303,138 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       },
       historicalBookingEnabled:false, bankReceiptCreationAllowed:false,
       };
+}
+
+// Owner/Finance read-only readiness check for historical gym corrections.
+// No proof image is returned, no invoice is created, and no entitlement/ledger is changed.
+router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, async (req,res) => {
+  res.setHeader("Cache-Control","no-store");
+  if (!["owner","super_admin","finance"].includes(String((req as any).user?.role ?? ""))) {
+    res.status(403).json({code:"FINANCE_ROLE_REQUIRED"}); return;
+  }
+  const membershipId=Number(req.params.id);
+  if (!Number.isSafeInteger(membershipId) || membershipId<=0) {
+    res.status(400).json({code:"INVALID_MEMBERSHIP_ID"}); return;
+  }
+  // The initial remediation case is explicitly scoped to Bayu #80.
+  // Other memberships require independent evidence and a distinct correction case.
+  if (membershipId!==80) {
+    res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"}); return;
+  }
+  try {
+    // All evidence fields must come from ONE consistent MVCC snapshot.
+    // A reviewed digest made from independently timed reads is unsafe.
+    const snapshot=await db.transaction(async(tx)=>{
+      await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+      return readBayuHistoricalSnapshot(tx);
     });
     res.json(snapshot);
   } catch(err) {
     req.log.error({err},"Historical gym correction preflight unavailable");
     res.status(503).json({code:"HISTORICAL_CORRECTION_PREFLIGHT_UNAVAILABLE"});
+  }
+});
+
+// A pending request is NOT a Finance decision, an OTP, or a posting receipt.
+// DEV-only and disabled by default; no changes to booking staging allowlists.
+router.post("/memberships/:id/historical-correction-review-request", adminMiddleware, async (req,res) => {
+  res.setHeader("Cache-Control","no-store");
+  if (!bayuFinanceReviewRequestEnabled()) {
+    res.status(404).json({code:"BAYU_REVIEW_REQUEST_DISABLED"}); return;
+  }
+  const session=(req as any).user;
+  if (session?.role!=="owner" || !Number.isSafeInteger(session.userId) || session.userId<=0) {
+    res.status(403).json({code:"BAYU_REVIEW_OWNER_REQUIRED"}); return;
+  }
+  if (req.params.id!=="80") {
+    res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"}); return;
+  }
+  const input=req.body;
+  if (!input || typeof input!=="object" || Array.isArray(input) ||
+      Object.keys(input).length!==1 || typeof input.snapshotDigest!=="string" ||
+      !/^[a-f0-9]{64}$/.test(input.snapshotDigest)) {
+    res.status(400).json({code:"BAYU_REVIEW_REQUEST_INVALID"}); return;
+  }
+  try {
+    const saved=await db.transaction(async(tx)=>{
+      await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE`);
+      // Recheck the existing linked Owner identity in the same transaction.
+      // A role in the request or a generic admin session is never sufficient.
+      const identities=await tx.execute(sql`
+        SELECT s.id,s.email FROM sport_center.users s
+        JOIN public.users p ON lower(btrim(p.email))=lower(btrim(s.email))
+        WHERE s.id=${session.userId} AND s.role::text='owner'
+          AND lower(coalesce(s.account_status,''))='active'
+          AND p.role='super_admin' AND p.system_role='super_admin'
+          AND p.is_active IS TRUE AND lower(coalesce(p.status,''))='active'
+          AND p.company_id IS NULL
+        LIMIT 2
+      `);
+      const actor=identities.rows[0] as any;
+      if (identities.rows.length!==1 || typeof actor?.email!=="string" || !actor.email.trim()) {
+        return {status:403,body:{code:"BAYU_REVIEW_LINKED_OWNER_REQUIRED"}};
+      }
+      const snapshot=await readBayuHistoricalSnapshot(tx);
+      const handoff=snapshot.financeReviewHandoff;
+      if (handoff.status!=="DRAFT_READY_FOR_FINANCE_REVIEW") {
+        return {status:409,body:{code:"BAYU_REVIEW_SOURCE_OR_PERIOD_HOLD"}};
+      }
+      if (snapshot.reviewFingerprint!==input.snapshotDigest) {
+        return {status:409,body:{code:"BAYU_REVIEW_SNAPSHOT_CHANGED"}};
+      }
+      // One outstanding case request. Never overwrite a previous decision or
+      // silently treat a status changed by another module as verified approval.
+      const prior=await tx.execute(sql`
+        SELECT id,status,requested_by,metadata,approved_by,approved_at,decided_by,decided_at FROM public.approval_requests
+        WHERE company_id=1 AND module='sport_center'
+          AND doc_type='bayu_historical_duplicate_review' AND doc_id=80
+        ORDER BY id LIMIT 2
+      `);
+      const response=(id:string,reused:boolean)=>({
+        requestId:id,status:"pending",reused,reviewDecisionStatus:"NOT_VERIFIED",
+        executionAllowed:false,financePostingAllowed:false,ownerOtpVerified:false,
+        snapshotDigest:snapshot.reviewFingerprint,
+      });
+      if (prior.rows.length) {
+        const p=prior.rows[0] as any;
+        if (prior.rows.length===1 && p.status==="pending" && p.requested_by===actor.email &&
+            p.metadata?.snapshotDigest===snapshot.reviewFingerprint &&
+            p.metadata?.purpose===handoff.purpose && p.metadata?.requestOnly===true &&
+            p.metadata?.executionAllowed===false && p.approved_by===null && p.approved_at===null &&
+            p.decided_by===null && p.decided_at===null) {
+          return {status:200,body:response(String(p.id),true)};
+        }
+        return {status:409,body:{code:"BAYU_REVIEW_REQUEST_ALREADY_EXISTS_REVIEW_REQUIRED"}};
+      }
+      const metadata={
+        purpose:handoff.purpose,requestOnly:true,executionAllowed:false,
+        snapshotDigest:snapshot.reviewFingerprint,snapshotVersion:snapshot.reviewFingerprintVersion,
+        membershipId:80,duplicateMembershipPaymentId:51,octoberMembershipPaymentId:75,
+        preserveMembershipPaymentIds:[36,46,138],duplicatePublicEntryId:33462,
+        preservePublicEntryId:33443,originalSportCenterJournalId:1128,
+        requestedPostingDate:handoff.requestedPostingDate,draftPostingDate:handoff.draftPostingDate,
+        requiredDecisions:handoff.requiredDecisions,
+        cashOutflowAllowed:false,novemberReceiptCreationAllowed:false,
+      };
+      const created=await tx.execute(sql`
+        INSERT INTO public.approval_requests
+          (company_id,module,doc_type,doc_id,doc_number,requested_by,status,approver_role,approval_type,metadata)
+        VALUES(1,'sport_center','bayu_historical_duplicate_review',80,'SC-BAYU-80-20261214',
+          ${actor.email},'pending','finance_approver','historical_duplicate_review_request',${JSON.stringify(metadata)}::jsonb)
+        RETURNING id
+      `);
+      const id=String(created.rows[0]?.id??"");
+      if (created.rows.length!==1 || !/^\d+$/.test(id)) throw new Error("BAYU_REVIEW_REQUEST_PERSIST_FAILED");
+      return {status:201,body:response(id,false)};
+    });
+    res.status(saved.status).json(saved.body);
+  } catch(err) {
+    const code=(err as any)?.code ?? (err as any)?.cause?.code;
+    if (code==="40001" || code==="40P01") {
+      res.status(409).json({code:"BAYU_REVIEW_CONCURRENT_REQUEST_RETRY"});return;
+    }
+    req.log.error({err},"Bayu non-posting review request unavailable");
+    res.status(503).json({code:"BAYU_REVIEW_REQUEST_UNAVAILABLE"});
   }
 });
 

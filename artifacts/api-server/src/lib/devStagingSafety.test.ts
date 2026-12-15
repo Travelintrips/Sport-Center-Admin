@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@jest/globals";
+import { bayuFinanceReviewRequestEnabled } from "./bayuFinanceReviewRequestEnvironment";
 import {
   assertDevStagingEnvironment,
   DEV_DISABLED_FLAGS,
@@ -143,5 +144,19 @@ describe("DEV request boundary", () => {
     ["GET", "//iclock/getrequest"],
   ])("blocks %s %s before business or device handlers", (method, path) => {
     expect(isAllowedDevStagingRequest(method, path)).toBe(false);
+  });
+});
+
+describe("Bayu review submission only", () => {
+  it("is disabled by default and does not relax the existing booking staging boundary", () => {
+    expect(bayuFinanceReviewRequestEnabled(environment())).toBe(false);
+    const enabled={...environment(),BAYU_FINANCE_REVIEW_REQUEST_DEV_ENABLED:"true"};
+    expect(bayuFinanceReviewRequestEnabled(enabled)).toBe(true);
+    expect(isAllowedDevStagingRequest("POST","/api/memberships/80/historical-correction-review-request")).toBe(false);
+    expect(bayuFinanceReviewRequestEnabled({...enabled,NODE_ENV:"production"})).toBe(false);
+    expect(bayuFinanceReviewRequestEnabled({...enabled,APP_ENV:"production"})).toBe(false);
+    expect(bayuFinanceReviewRequestEnabled({...enabled,SUPABASE_DATABASE_URL:"postgresql://prod.invalid/postgres"})).toBe(false);
+    expect(bayuFinanceReviewRequestEnabled({...enabled,SUPABASE_DATABASE_URL_DEV:"postgresql://qa:qa@wrong.invalid/postgres"})).toBe(false);
+    expect(bayuFinanceReviewRequestEnabled({...enabled,ALLOW_DEV_ON_PROD_DB:"true"})).toBe(false);
   });
 });
