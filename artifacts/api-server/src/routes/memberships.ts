@@ -35,6 +35,7 @@ import { isWithinGymGracePeriod, resolveGymRenewalStart } from "../services/gymM
 import { x904PaymentConfirmedEventKey } from "../services/x904AutomationDecision";
 import { bayuFinanceReviewRequestEnabled, bayuProjectionReviewPreviewEnabled } from "../lib/bayuFinanceReviewRequestEnvironment";
 import { readBayuProjectionReviewPreview } from "../lib/bayuProjectionReviewPreview";
+import { recordBayuProjectionReview, validBayuProjectionRecordInput } from "../lib/bayuProjectionReviewRecords";
 import { verifyBayuDelegationProof } from "../lib/bayuFinanceDelegationProof";
 import { normalizeBayuReviewDevDsn } from "../lib/bayuDelegationDevDsn";
 import { buildBayuAccountingDraft } from "../../scripts/bayu-accounting-draft.mjs";
@@ -1421,6 +1422,34 @@ router.get("/memberships/:id/historical-correction-projection-review-preview", a
     res.status(503).json({code:"BAYU_PROJECTION_PREVIEW_UNAVAILABLE"});
   }
 });
+
+// Separate versioned review records; default OFF and not admitted by the
+// staging ingress. No legacy receipt/delegation, no release authority.
+for (const kind of ["request","assessment"] as const) {
+  router.post(`/memberships/:id/historical-correction-projection-review-${kind}`,adminMiddleware,async(req,res)=>{
+    res.setHeader("Cache-Control","no-store");
+    if(!bayuProjectionReviewPreviewEnabled()||process.env.BAYU_PROJECTION_REVIEW_RECORD_DEV_ENABLED!=="true") {
+      res.status(404).json({code:"BAYU_PROJECTION_RECORD_DISABLED"});return;
+    }
+    const session=(req as any).user;
+    if(!Number.isSafeInteger(session?.userId)||session.userId<=0||
+       (kind==="request"?!["owner","admin"].includes(session.role):session.role!=="finance")) {
+      res.status(403).json({code:"BAYU_PROJECTION_RECORD_ROLE_REQUIRED"});return;
+    }
+    if(req.params.id!=="80") {res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"});return;}
+    if(!validBayuProjectionRecordInput(req.body,kind)) {res.status(400).json({code:"BAYU_PROJECTION_RECORD_INVALID"});return;}
+    try {
+      const saved=await bayuReviewTransaction(tx=>recordBayuProjectionReview(tx,session,kind,req.body,async()=>
+        readBayuProjectionReviewPreview(tx,await readBayuHistoricalSnapshot(tx))),true);
+      res.status(saved.status).json(saved.body);
+    } catch(err) {
+      const code=(err as any)?.code??(err as any)?.cause?.code;
+      if(code==="40001"||code==="40P01") {res.status(409).json({code:"BAYU_PROJECTION_RECORD_CONCURRENT_RETRY"});return;}
+      req.log.error({code:"BAYU_PROJECTION_RECORD_UNAVAILABLE"},"Projection review record unavailable");
+      res.status(503).json({code:"BAYU_PROJECTION_RECORD_UNAVAILABLE"});
+    }
+  });
+}
 
 // A pending request is NOT a Finance decision, an OTP, or a posting receipt.
 // DEV-only and disabled by default; no changes to booking staging allowlists.
