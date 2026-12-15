@@ -1741,6 +1741,11 @@ function BookingDetailDrawer({
   const [visPhysicalReturned, setVisPhysicalReturned] = useState(false);
   const [visPhysicalHandedOver, setVisPhysicalHandedOver] = useState(false);
   const [visIdentityChecked, setVisIdentityChecked] = useState(false);
+  useEffect(() => {
+    setVisIdentityChecked(false);
+    setVisPhysicalHandedOver(false);
+    setVisPhysicalReturned(false);
+  }, [booking.id, adminGymAccess?.identityLabel]);
   const paymentToast = useToast();
   const paymentQueryClient = useQueryClient();
   const confirmedGymPayment = operationalPayments.find((payment: any) => payment?.status === "confirmed") ?? null;
@@ -1914,7 +1919,10 @@ function BookingDetailDrawer({
     onSuccess: async () => {
       setVisPhysicalHandedOver(false);
       setVisIdentityChecked(false);
-      await paymentQueryClient.invalidateQueries({ queryKey: ["admin-gym-guest-detail", booking.orderNumber] });
+      await Promise.all([
+        paymentQueryClient.invalidateQueries({ queryKey: ["admin-gym-guest-detail", booking.orderNumber] }),
+        paymentQueryClient.invalidateQueries({ queryKey: ["admin-gym-paid-access", Number(booking.id)] }),
+      ]);
       paymentToast.toast({ title: "Serah-terima VIS Admin Lapangan dicatat",
         description: "Menunggu aktivasi worker dan bukti ACK/read-back X904; belum berarti pintu terbuka." });
     },
@@ -6736,7 +6744,7 @@ export default function AdminBookings() {
                                  setSelectedBooking(b);
                                }
                              }}
-                             className="flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors opacity-0 group-hover:opacity-100"
+                             className={`flex items-center gap-1 h-7 px-2.5 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors ${Number(b.facilityId) === 6 && b.source === "admin" ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"}`}
                           >
                             <Eye size={12} />
                              {isMultiSessionGroup ? "Detail Grup" : "Detail"}
