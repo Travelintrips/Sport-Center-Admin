@@ -662,5 +662,13 @@ jobs:
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Pin the disposable PostgreSQL service used by this job
+        env:
+          PG_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          cluster_id="$(docker exec "$PG_SERVICE" psql -X -U postgres -d release_approval_ci -Atq -v ON_ERROR_STOP=1 -c 'select system_identifier::text from pg_catalog.pg_control_system()')"
+          [[ "$cluster_id" =~ ^[0-9]{1,20}$ ]]
+          echo "SC939_CI_CLUSTER=$cluster_id" >> "$GITHUB_ENV"
       - name: Exercise real Owner OTP HTTP routes and PostgreSQL transactions
         run: pnpm --filter @workspace/api-server exec jest --runInBand src/routes/__tests__/sportCenterReleaseOwnerApproval.realPg.test.ts

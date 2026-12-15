@@ -88,6 +88,14 @@ let ownsApprovalTable = false;
 
 beforeAll(async () => {
   pool = new Pool({ ...fixtureConfig, max: 2 });
+  // Docker publishes a loopback port on the runner, but PostgreSQL sees its bridge address.
+  // Verify the actual job service before creating anything in the disposable database.
+  if (process.env.GITHUB_ACTIONS === "true") {
+    const expected = process.env.SC939_CI_CLUSTER ?? "";
+    if (!/^[0-9]{1,20}$/.test(expected)) throw new Error("SC939_CI_CLUSTER_REQUIRED");
+    const actual = await pool.query("SELECT system_identifier::text AS id FROM pg_catalog.pg_control_system()");
+    if (actual.rows[0]?.id !== expected) throw new Error("SC939_CI_CLUSTER_MISMATCH");
+  }
   const existing = await pool.query(
     "SELECT to_regnamespace('sport_center') IS NOT NULL AS sport_center_schema,to_regclass('public.users') IS NOT NULL AS global_users_table,to_regclass('public.bizportal_email_otp_codes') IS NOT NULL AS otp_table,to_regclass('public.approval_requests') IS NOT NULL AS approval_table",
   );
@@ -241,6 +249,9 @@ test("SC939 rehearses five policy changes with a non-owner role, then rolls back
   };
   try {
     await db.query("BEGIN");
+    if (process.env.GITHUB_ACTIONS === "true") {
+      await db.query("SELECT set_config('sc939.ci_cluster', $1, true)", [process.env.SC939_CI_CLUSTER]);
+    }
     await db.query(fixture);
     const issue = "INSERT INTO public.bizportal_email_otp_codes(email,purpose,attempts,expires_at) VALUES($1,$2,0,now()+interval '5 minutes') RETURNING id";
     const historical = await db.query(issue,[actor,previous]);

@@ -1,7 +1,10 @@
--- Disposable PostgreSQL 17. Local-only, rollback-only RLS fixture for the HTTP test.
+-- Disposable PostgreSQL only. Require loopback or the exact CI service for this run.
 DO $fixture$
 BEGIN
-  IF current_database() <> 'release_approval_ci' OR inet_server_addr() IS DISTINCT FROM '127.0.0.1'::inet
+  IF current_database() <> 'release_approval_ci'
+     OR (inet_server_addr() IS DISTINCT FROM '127.0.0.1'::inet
+         AND current_setting('sc939.ci_cluster', true) IS DISTINCT FROM
+             (SELECT system_identifier::text FROM pg_catalog.pg_control_system()))
      OR to_regrole('sc_release_approval_dev') IS NOT NULL THEN
     RAISE EXCEPTION 'SC939_DISPOSABLE_DATABASE_REQUIRED';
   END IF;

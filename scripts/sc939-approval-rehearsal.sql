@@ -4,7 +4,9 @@ SET LOCAL search_path = pg_catalog, public;
 DO $guard$
 BEGIN
   IF current_database() <> 'release_approval_ci'
-     OR inet_server_addr() IS DISTINCT FROM '127.0.0.1'::inet
+     OR (inet_server_addr() IS DISTINCT FROM '127.0.0.1'::inet
+         AND current_setting('sc939.ci_cluster', true) IS DISTINCT FROM
+             (SELECT system_identifier::text FROM pg_catalog.pg_control_system()))
      OR current_setting('sc939.fixture', true) IS DISTINCT FROM 'isolated' THEN
     RAISE EXCEPTION 'SC939_LOCAL_TEST_ONLY';
   END IF;
