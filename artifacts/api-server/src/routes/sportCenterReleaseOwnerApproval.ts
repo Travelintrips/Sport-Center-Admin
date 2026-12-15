@@ -10,10 +10,10 @@ const router = Router();
 
 const TARGET = Object.freeze({
   repository: "Travelintrips/Sport-Center-Admin",
-  pullRequest: 915,
-  headSha: "a1ff588f06c78cd87ed3f0d045f9b4533c695809",
+  pullRequest: 939,
+  headSha: "02e233285c0727c0793ef6c7d2164a9ee37d7da4",
   environment: "production",
-  purpose: "sport-center-release:Travelintrips/Sport-Center-Admin:915:a1ff588f06c78cd87ed3f0d045f9b4533c695809",
+  purpose: "sport-center-release:Travelintrips/Sport-Center-Admin:939:02e233285c0727c0793ef6c7d2164a9ee37d7da4",
 });
 let devPool: PgPool | null = null;
 
@@ -432,7 +432,7 @@ router.post("/admin/release-approval/otp/request", async (req,res) => {
     try {
       const sent=await transporter.sendMail({
         from:mail.from,to:email,
-        subject:"OTP Owner - Persetujuan Release Sport Center PR #915",
+        subject:"OTP Owner - Persetujuan Release Sport Center PR #"+TARGET.pullRequest,
         text:[
           "Kode OTP: " + code,
           "Persetujuan release Sport Center.",
