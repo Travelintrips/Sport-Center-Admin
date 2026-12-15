@@ -1,6 +1,11 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {bayuEvidenceFingerprint as fingerprint} from './bayu-review-snapshot.mjs';
-const fixture=()=>({membershipId:80,
+const periodFixture=()=>({
+ months:['2026-09','2026-10','2026-11','2026-12'].map(period=>({period,financial_period_closed:0,public_locked:0,financial_closing_closed:0,sc_locked:0,bank_closing_candidates:0})),
+ sourceEntries:[33443,33462].map(id=>({id,date:'2026-09-08',company_id:1,branch_id:null,division_id:null,source_module:null})),
+ scSource:{id:1128,date:'2026-09-08',company_id:1,status:'posted'},
+});
+const fixture=()=>({membershipId:80,periodEvidence:periodFixture(),
  reportEvidence:{lines:[{line_id:1,entry_id:33443,account_id:49109,debit:"0",credit:"29730",status:"posted",is_reversed:false,voided:false}],definitions:[{viewname:"accounting_trial_balance_v",definition_hash:"qa-hash"}]},
  currentMembership:{id:80,start:'2026-12-11',end:'2027-01-11',status:'active'},
  historyRows:[{id:138,period_start:'2026-12-11',period_end:'2027-01-11',status:'confirmed',payment_date:'2026-12-15',canonical_payment_id:926,canonical_booking_id:1890},
@@ -46,30 +51,30 @@ test('posted BizPortal entry-level tax drift invalidates fingerprint',()=>{const
 test('posted valid #46 shared journal change invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.validEntryCount=0;assert.notEqual(fingerprint(a),fingerprint(b))});
 test('posted duplicate entry count change invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.duplicateEntryCount=0;assert.notEqual(fingerprint(a),fingerprint(b))});
 
-test('two distinct invalid posted public amounts have distinct v6 fingerprints',()=>{
+test('two distinct invalid posted public amounts have distinct v7 fingerprints',()=>{
  const a=fixture(),b=fixture();
  a.publicPosting.publicPaymentCount=0;b.publicPosting.publicPaymentCount=0;
  a.publicPosting.publicPaymentActual.amount='300001';
  b.publicPosting.publicPaymentActual.amount='300002';
  assert.notEqual(fingerprint(a),fingerprint(b));
 });
-test('different invalid public status strings change v6 fingerprint despite same failed count',()=>{
+test('different invalid public status strings change v7 fingerprint despite same failed count',()=>{
  const a=fixture(),b=fixture();
  a.publicPosting.duplicateEntryCount=0;b.publicPosting.duplicateEntryCount=0;
  a.publicPosting.duplicateEntryActual.status='voided';
  b.publicPosting.duplicateEntryActual.status='pending';
  assert.notEqual(fingerprint(a),fingerprint(b));
 });
-test('valid companion entry actual reversal flag changes v6 review hash',()=>{
+test('valid companion entry actual reversal flag changes v7 review hash',()=>{
  const a=fixture(),b=fixture();b.publicPosting.validEntryActual.isReversed=true;
  assert.notEqual(fingerprint(a),fingerprint(b));
 });
 
-test('latest valid renewal and current member period are bound to v6',()=>{
+test('latest valid renewal and current member period are bound to v7',()=>{
  const a=fixture(),b=fixture();b.historyRows[0].period_end='2027-01-12';assert.notEqual(fingerprint(a),fingerprint(b));
  const c=fixture();c.currentMembership.status='expired';assert.notEqual(fingerprint(a),fingerprint(c));
 });
-test('legacy NULL date and actual October booking date are bound to v6',()=>{
+test('legacy NULL date and actual October booking date are bound to v7',()=>{
  const a=fixture(),b=fixture();b.historyRows[1].payment_date='2026-10-05';assert.notEqual(fingerprint(a),fingerprint(b));
  const c=fixture();c.historyRows[1].booking_date='2026-10-09';assert.notEqual(fingerprint(a),fingerprint(c));
 });
@@ -78,3 +83,10 @@ test('actual report definition and valid-payment line are bound to the review di
  const a=fixture(),b=fixture();b.reportEvidence.definitions[0].definition_hash='changed';assert.notEqual(fingerprint(a),fingerprint(b));
  const c=fixture();c.reportEvidence.lines[0].credit='29729';assert.notEqual(fingerprint(a),fingerprint(c));
 });
+
+test('period closure and actual original journal date changes invalidate review digest',()=>{
+ const a=fixture(),b=fixture();b.periodEvidence.months[0].financial_closing_closed=1;assert.notEqual(fingerprint(a),fingerprint(b));
+ const c=fixture();c.periodEvidence.sourceEntries[1].date='2026-10-08';assert.notEqual(fingerprint(a),fingerprint(c));
+});
+
+test('missing nullable grouping field is distinct from genuine SQL NULL',()=>{const a=fixture(),b=fixture();delete b.periodEvidence.sourceEntries[1].source_module;assert.notEqual(fingerprint(a),fingerprint(b));});

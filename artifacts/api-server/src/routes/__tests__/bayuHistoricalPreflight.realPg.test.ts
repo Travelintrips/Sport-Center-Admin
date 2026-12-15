@@ -63,7 +63,8 @@ beforeAll(async()=>{
     "to_regclass('public.sport_payments') IS NULL AND " +
     "to_regclass('public.accounting_payments') IS NULL AND " +
     "to_regclass('public.accounting_entries') IS NULL AND " +
-    "to_regclass('public.accounting_entry_lines') IS NULL AS empty"
+    "to_regclass('public.accounting_entry_lines') IS NULL AND "+
+    "to_regclass('public.financial_periods') IS NULL AND to_regclass('public.accounting_period_locks') IS NULL AND to_regclass('public.financial_closings') IS NULL AS empty"
   );
   if(!empty.rows[0]?.empty)throw Error("BAYU_REALPG_FIXTURE_NOT_EMPTY");
   await setupClient.query("BEGIN");
@@ -121,7 +122,16 @@ beforeAll(async()=>{
  (4,33443,49109,0,29730),
  (5,33443,72354,0,270270),
  (6,33443,75590,300000,0);
- ALTER TABLE public.accounting_entries ADD COLUMN voided_at timestamptz;
+ ALTER TABLE public.accounting_entries ADD COLUMN voided_at timestamptz,
+   ADD COLUMN date date DEFAULT '2026-09-08', ADD COLUMN company_id integer DEFAULT 1,
+   ADD COLUMN branch_id integer, ADD COLUMN division_id integer, ADD COLUMN source_module text;
+ ALTER TABLE sport_center.accounting_journals ADD COLUMN journal_date date DEFAULT '2026-09-08',
+   ADD COLUMN company_id integer DEFAULT 1;
+ CREATE TABLE public.financial_periods(company_id integer,year integer,month integer,is_closed boolean);
+ CREATE TABLE public.accounting_period_locks(company_id integer,year integer,month integer,status text);
+ CREATE TABLE public.financial_closings(company_id integer,period text,status text);
+ CREATE TABLE sport_center.accounting_period_locks(period_start date,period_end date,is_locked boolean);
+ CREATE TABLE sport_center.bank_reconciliation_closing(company_id integer,period_year integer,period_month integer,status text);
  `);
   await setupClient.query("COMMIT");
   transactionStarted=false;
@@ -141,7 +151,7 @@ afterAll(async()=>{
   // In particular, a rejected nonempty database must survive unchanged.
   if(fixtureOwned){
     await pool.query("DROP SCHEMA sport_center CASCADE");
-    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments");
+    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings");
   }
  }finally{await pool.end()}
 },10000);
@@ -152,8 +162,9 @@ test("actual HTTP Owner preflight uses read-only repeatable-read PostgreSQL and 
  expect(result.status).toBe(200);
  expect(result.body.decision).toBe("NO_GO");
  expect(result.body.correctionPreview.executable).toBe(false);
- expect(result.body.reviewFingerprintVersion).toBe("v6");
+ expect(result.body.reviewFingerprintVersion).toBe("v7");
  expect(result.body.reportingImpact.status).toBe("REPORT_DEFINITION_REVIEW_REQUIRED");
+ expect(result.body.postingPeriodImpact.status).toBe("NO_CLOSINGS_OBSERVED_FINANCE_REVIEW_REQUIRED");
  expect(result.body.reportingImpact.accounts).toContainEqual(expect.objectContaining({accountId:75590,intendedNet:300000,currentFilterAfterReversalNet:null}));
  expect(result.body.currentMembership).toEqual({id:80,start:"2026-12-11",end:"2027-01-11",status:"active"});
  expect(result.body.merchantSource).toBe("DEV_SANDBOX");
@@ -220,7 +231,7 @@ test("actual PG protects valid #46 entry in shared journal 8194",async()=>{
  }
 },15000);
 
-test("current active renewal drift invalidates preview and v6 digest without writes",async()=>{
+test("current active renewal drift invalidates preview and v7 digest without writes",async()=>{
  const before=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  await pool.query("UPDATE sport_center.sport_memberships SET status='expired' WHERE id=80");
  try{
@@ -230,3 +241,25 @@ test("current active renewal drift invalidates preview and v6 digest without wri
   expect(changed.body.blockers).toContain("CURRENT_MEMBERSHIP_DRIFT_REVIEW_REQUIRED");
  }finally{await pool.query("UPDATE sport_center.sport_memberships SET status='active' WHERE id=80")}
 });
+
+test("actual PostgreSQL five period checks invalidate reviewed snapshot, including global lock",async()=>{
+ const before=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+ expect(before.status).toBe(200);
+ const cases=[
+  ["public.financial_periods","INSERT INTO public.financial_periods VALUES (1,2026,9,true)"],
+  ["public.accounting_period_locks","INSERT INTO public.accounting_period_locks VALUES (0,2026,9,'locked')"],
+  ["public.financial_closings","INSERT INTO public.financial_closings VALUES (1,'2026-09','CLOSED')"],
+  ["sport_center.accounting_period_locks","INSERT INTO sport_center.accounting_period_locks VALUES ('2026-09-08','2026-09-08',true)"],
+  ["sport_center.bank_reconciliation_closing","INSERT INTO sport_center.bank_reconciliation_closing VALUES (NULL,2026,9,'closed')"],
+ ];
+ for(const [table,insert] of cases){
+  await pool.query(insert);
+  try {
+   const changed=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+   expect(changed.status).toBe(200);expect(changed.body.postingPeriodImpact.status).toBe("PERIOD_CLOSURE_REVIEW_REQUIRED");
+   expect(changed.body.postingPeriodImpact.closedOrBankReviewPeriods).toEqual(["2026-09"]);
+   expect(changed.body.reviewFingerprint).not.toBe(before.body.reviewFingerprint);expect(changed.body.blockers).toContain("PERIOD_CLOSURE_REVIEW_REQUIRED");
+   expect(changed.body.postingPeriodImpact.dateSelected).toBe(false);expect(writeAttempted).toBe(false);
+  }finally{await pool.query("DELETE FROM "+table)}
+ }
+},15000);

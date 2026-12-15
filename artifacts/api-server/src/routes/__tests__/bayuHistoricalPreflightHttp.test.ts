@@ -19,6 +19,9 @@ const payments:MockRow[]=[
  {id:138,period_start:"2026-12-11",period_end:"2027-01-11",status:"confirmed",canonical_status:"confirmed",payment_date:"2026-12-15",canonical_payment_id:926,canonical_booking_id:1890,source_booking_id:1890,settlement_status:"unsettled"},
 ];
 const checks={
+ period_closure_evidence:['2026-09','2026-10','2026-11','2026-12'].map(period=>({period,financial_period_closed:0,public_locked:0,financial_closing_closed:0,sc_locked:0,bank_closing_candidates:0})),
+ report_period_entries:[33443,33462].map(id=>({id,date:'2026-09-08',company_id:1,branch_id:null,division_id:null,source_module:null})),
+ sc_journal_period:{id:1128,date:'2026-09-08',company_id:1,status:'posted'},
  public_report_lines:[33443,33462].flatMap(entry_id=>[
   {account_id:49109,debit:"0",credit:"29730"},{account_id:72354,debit:"0",credit:"270270"},{account_id:75590,debit:"300000",credit:"0"}
  ].map((line,index)=>({...line,line_id:entry_id*10+index,entry_id,status:"posted",is_reversed:false,voided:false}))),
@@ -93,8 +96,11 @@ test("Owner receives a read-only NO_GO with exact source and fingerprint",async(
  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  expect(r.status).toBe(200);expect(r.body.readOnly).toBe(true);
  expect(r.body.decision).toBe("NO_GO");expect(r.body.reviewFingerprint).toMatch(/^[a-f0-9]{64}$/);
- expect(r.body.reviewFingerprintVersion).toBe("v6");
+ expect(r.body.reviewFingerprintVersion).toBe("v7");
  expect(r.body.reportingImpact.status).toBe("DOUBLE_OFFSET_RISK");
+ expect(r.body.postingPeriodImpact.status).toBe("NO_CLOSINGS_OBSERVED_FINANCE_REVIEW_REQUIRED");
+ expect(r.body.postingPeriodImpact.dateSelected).toBe(false);
+ expect(r.body.blockers).toContain("POSTING_PERIOD_FINANCE_REVIEW_REQUIRED");
  expect(r.body.reportingImpact.accounts).toContainEqual(expect.objectContaining({accountId:75590,intendedNet:300000,currentFilterAfterReversalNet:0}));
  expect(r.body.blockers).toContain("PUBLIC_ACCOUNTING_REPORT_DOUBLE_OFFSET_RISK");
  expect(r.body.currentMembership).toEqual(checks.current_membership);

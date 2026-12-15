@@ -30,6 +30,7 @@ import { downloadFromStorageUrl } from "../lib/supabaseStorage";
 import { uploadFile, BUCKETS } from "../lib/storage";
 import { isWithinGymGracePeriod, resolveGymRenewalStart } from "../services/gymMembershipEntitlement";
 import { x904PaymentConfirmedEventKey } from "../services/x904AutomationDecision";
+import { buildBayuPeriodImpact } from "../../scripts/bayu-period-evidence.mjs";
 import { bayuEvidenceFingerprint } from "../../scripts/bayu-review-snapshot.mjs";
 import { buildBayuReportImpact } from "../../scripts/bayu-report-impact.mjs";
 import { buildBayuCorrectionPreview } from "../../scripts/bayu-correction-preview.mjs";
@@ -1074,7 +1075,27 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
         (SELECT COALESCE(jsonb_agg(jsonb_build_object('viewname',viewname,'definition_hash',md5(definition))
           ORDER BY viewname),'[]'::jsonb) FROM pg_views WHERE schemaname='public' AND viewname IN
           ('accounting_balance_sheet_v','accounting_profit_loss_v','accounting_trial_balance_v',
-           'accounting_general_ledger_v','v_ledger_balance_view','v_ledger_journal_view')) AS public_report_definitions
+           'accounting_general_ledger_v','v_ledger_balance_view','v_ledger_journal_view')) AS public_report_definitions,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('id',e.id,'date',e.date::text,
+          'company_id',e.company_id,'branch_id',e.branch_id,'division_id',e.division_id,'source_module',e.source_module)
+          ORDER BY e.id),'[]'::jsonb) FROM public.accounting_entries e WHERE e.id IN(33443,33462)) AS report_period_entries,
+        (SELECT jsonb_build_object('id',id,'date',journal_date::text,'company_id',company_id,'status',status::text)
+          FROM sport_center.accounting_journals WHERE id=1128) AS sc_journal_period,
+        (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.period) FROM (
+          SELECT to_char(m.month,'YYYY-MM') AS period,
+            (SELECT count(*) FROM public.financial_periods f WHERE f.company_id=1
+              AND f.year=extract(year from m.month) AND f.month=extract(month from m.month) AND f.is_closed) AS financial_period_closed,
+            (SELECT count(*) FROM public.accounting_period_locks l WHERE l.company_id IN(0,1)
+              AND l.year=extract(year from m.month) AND l.month=extract(month from m.month) AND lower(l.status)='locked') AS public_locked,
+            (SELECT count(*) FROM public.financial_closings c WHERE c.company_id=1
+              AND c.period=to_char(m.month,'YYYY-MM') AND upper(c.status)='CLOSED') AS financial_closing_closed,
+            (SELECT count(*) FROM sport_center.accounting_period_locks l WHERE l.is_locked
+              AND l.period_start < m.month+interval '1 month' AND l.period_end>=m.month) AS sc_locked,
+            (SELECT count(*) FROM sport_center.bank_reconciliation_closing c WHERE (c.company_id IS NULL OR c.company_id=1)
+              AND c.period_year=extract(year from m.month) AND c.period_month=extract(month from m.month)
+              AND lower(c.status)='closed') AS bank_closing_candidates
+          FROM generate_series(date '2026-09-01',date '2026-12-01',interval '1 month') m(month)
+        ) p) AS period_closure_evidence
     `);
     if (checks.rows.length!==1) throw new Error("GYM_CORRECTION_SOURCE_INCOMPLETE");
     const check=checks.rows[0] as any;
@@ -1128,7 +1149,15 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       definitions:Array.isArray(check.public_report_definitions)?check.public_report_definitions:[],
     };
     const reportingImpact=buildBayuReportImpact(reportEvidence);
+    const periodEvidence={
+      months:Array.isArray(check.period_closure_evidence)?check.period_closure_evidence:[],
+      sourceEntries:Array.isArray(check.report_period_entries)?check.report_period_entries:[],
+      scSource:check.sc_journal_period??null,
+    };
+    const postingPeriodImpact=buildBayuPeriodImpact(periodEvidence);
     const blockers:string[]=[];
+    blockers.push(postingPeriodImpact.status==='NO_CLOSINGS_OBSERVED_FINANCE_REVIEW_REQUIRED'
+      ?'POSTING_PERIOD_FINANCE_REVIEW_REQUIRED':postingPeriodImpact.status);
     blockers.push(reportingImpact.status==="DOUBLE_OFFSET_RISK"
       ?"PUBLIC_ACCOUNTING_REPORT_DOUBLE_OFFSET_RISK":"PUBLIC_ACCOUNTING_REPORT_EFFECT_UNVERIFIED");
     if (!sourceReady) blockers.push("SOURCE_STATE_DRIFT");
@@ -1166,7 +1195,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
         })
       : null;
     const reviewFingerprint=bayuEvidenceFingerprint({
-      membershipId,currentMembership,historyRows:rows.rows as Array<Record<string,unknown>>,reportEvidence,
+      membershipId,currentMembership,historyRows:rows.rows as Array<Record<string,unknown>>,reportEvidence,periodEvidence,
       payment46:{id:46,status:String(p46?.status??"missing"),start:String(p46?.period_start??""),
         end:String(p46?.period_end??""),settlement:String(p46?.settlement_status??"missing"),
         canonicalPaymentId:Number(p46?.canonical_payment_id??0),canonicalBookingId:Number(p46?.canonical_booking_id??0),
@@ -1211,7 +1240,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     });
       return {
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
-      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v6", reportingImpact,
+      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v7", reportingImpact, postingPeriodImpact,
       correctionPreview, correctionPreviewIsExecutable:false,
       sourceState:sourceReady&&currentMembershipExact?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
       currentMembership, currentMembershipMustBePreserved:true,
