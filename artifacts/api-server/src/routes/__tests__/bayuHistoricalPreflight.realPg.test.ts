@@ -493,3 +493,77 @@ test("DEV Finance assessment is a separate non-posting decision with existing CS
  }
  expect(await financialState()).toEqual(before);
 },25000);
+
+test("DEV case delegation proposal preserves existing Admin role and grants no authority before Owner OTP",async()=>{
+ const root="/memberships/80/historical-correction-";
+ const get=()=>request(app).get(root+"preflight").set("x-test-role","owner");
+ const owner=(digest:string)=>request(app).post(root+"review-request").set("x-test-role","admin").set("x-test-user","9001").send({snapshotDigest:digest});
+ const snap=await get();
+ const digest=snap.body.reviewFingerprint;
+ const keys=["BAYU_FINANCE_DELEGATION_DEV_ENABLED","BAYU_FINANCE_DELEGATE_EMAIL_DEV","SC_DEV_REVISION","BAYU_FINANCE_ASSESSMENT_DEV_ENABLED"];
+ const saved=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
+ const body={requestId:"1",snapshotDigest:digest};
+ const propose=(payload:any=body,role="admin",user=9001)=>request(app).post(root+"delegation-proposal")
+    .set("x-test-role",role).set("x-test-user",String(user)).send(payload);
+ const identities=async()=>(await pool.query(`SELECT
+   (SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM sport_center.users s) sc,
+   (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM public.users p) global,
+   (SELECT jsonb_agg(to_jsonb(c) ORDER BY user_id,company_id) FROM public.user_allowed_companies c) companies,
+   (SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM sport_center.sport_membership_payments m) payments,
+   (SELECT jsonb_agg(to_jsonb(j) ORDER BY id) FROM sport_center.accounting_journals j) journals,
+   (SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM public.accounting_entries e) entries`)).rows[0];
+ try{
+  await pool.query(`INSERT INTO sport_center.users VALUES(9020,'qa-delegate@example.invalid','admin','active');
+    INSERT INTO public.users VALUES(9020,'qa-delegate@example.invalid','admin',NULL,true,'active',NULL);
+    UPDATE sport_center.users SET role='admin' WHERE id=9001`);
+  const before=await identities();
+  reviewRequestEnabled=true;
+  // The SC-local admin who is the linked global Owner is admitted only on
+  // these DEV case routes. The ordinary admin is still denied.
+  expect((await request(app).get(root+"preflight").set("x-test-role","admin").set("x-test-user","9001")).status).toBe(200);
+  expect((await request(app).get(root+"preflight").set("x-test-role","admin").set("x-test-user","9020")).status).toBe(403);
+  expect((await request(app).post(root+"review-request").set("x-test-role","admin").set("x-test-user","9020").send({snapshotDigest:digest})).status).toBe(403);
+  delete process.env.BAYU_FINANCE_DELEGATION_DEV_ENABLED;
+  expect((await propose()).status).toBe(404);
+  process.env.BAYU_FINANCE_DELEGATION_DEV_ENABLED="true";
+  process.env.SC_DEV_REVISION="c".repeat(40);
+  delete process.env.BAYU_FINANCE_DELEGATE_EMAIL_DEV;
+  expect((await propose()).status).toBe(503);
+  process.env.BAYU_FINANCE_DELEGATE_EMAIL_DEV="qa-delegate@example.invalid";
+  expect((await propose(body,"admin",9020)).status).toBe(403);
+  expect((await propose(body,"owner",9999)).status).toBe(403);
+  expect((await propose({...body,email:"another@example.invalid"})).status).toBe(400);
+  expect((await propose()).status).toBe(409);
+  const opened=await owner(digest);
+  expect(opened.status).toBe(201);
+  body.requestId=opened.body.requestId;
+  expect((await propose({...body,snapshotDigest:"a".repeat(64)})).status).toBe(409);
+  process.env.BAYU_FINANCE_DELEGATE_EMAIL_DEV="qa-owner@example.invalid";
+  expect((await propose()).status).toBe(403);
+  process.env.BAYU_FINANCE_DELEGATE_EMAIL_DEV="qa-delegate@example.invalid";
+  await pool.query("UPDATE public.users SET company_id=4 WHERE id=9020");
+  try{expect((await propose()).status).toBe(409)}
+  finally{await pool.query("UPDATE public.users SET company_id=NULL WHERE id=9020")}
+  const concurrent=await Promise.all([propose(),propose()]);
+  expect(concurrent.filter(r=>r.status===201)).toHaveLength(1);
+  expect(concurrent.every(r=>[200,201,409].includes(r.status))).toBe(true);
+  const proposal=concurrent.find(r=>r.status===201)!.body;
+  expect(proposal).toMatchObject({status:"pending",grantActive:false,ownerOtpVerified:false,otpIssuanceAllowed:false,executionAllowed:false,financePostingAllowed:false,scope:"DEV_CASE_80_ONLY"});
+  const row=(await pool.query("SELECT * FROM public.approval_requests WHERE doc_type='bayu_historical_finance_delegation_proposal'")).rows;
+  expect(row).toHaveLength(1);
+  expect(row[0]).toMatchObject({status:"pending",approved_by:null,approved_at:null,decided_by:null,decided_at:null,
+    metadata:{proposalOnly:true,grantActive:false,delegateSportCenterId:"9020",delegateGlobalId:"9020",
+      requestId:body.requestId,snapshotDigest:digest,contextDigest:proposal.contextDigest,maxGrantSeconds:1800,ownerOtpVerified:false}});
+  expect(row[0].metadata.ownerOtpPurpose).toBe("sc-bayu-80-finance-delegation-v1:"+proposal.contextDigest);
+  expect((await propose()).body).toMatchObject({reused:true,grantActive:false});
+  process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED="true";
+  const denied=await request(app).post(root+"finance-assessment").set("x-test-role","admin").set("x-test-user","9020")
+    .send({requestId:body.requestId,snapshotDigest:digest,decision:"ACCEPT_ACCOUNTING_DRAFT",postingDate:"2026-09-08",reason:"QA no grant issued."});
+  expect(denied.status).toBe(403);
+  expect(await identities()).toEqual(before);
+  expect((await pool.query("SELECT count(*)::int n FROM public.approval_requests WHERE status='approved'")).rows[0].n).toBe(0);
+ }finally{
+  for(const k of keys){if(saved[k]===undefined)delete process.env[k];else process.env[k]=saved[k];}
+  await pool.query("DELETE FROM public.approval_requests; UPDATE sport_center.users SET role='owner' WHERE id=9001; DELETE FROM sport_center.users WHERE id=9020; DELETE FROM public.users WHERE id=9020");
+ }
+},25000);
