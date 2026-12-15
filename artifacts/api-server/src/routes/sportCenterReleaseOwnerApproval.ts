@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs";
 import { Router, type Request, type Response, type NextFunction } from "express";
-import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import * as nodemailer from "nodemailer";
 import { Pool, type Pool as PgPool, type PoolClient } from "pg";
 import { getPasswordResetEmailConfig } from "../lib/passwordResetEmail.js";
 import { parseReleaseApprovalTestDsn } from "../lib/releaseApprovalTestDsn.js";
+import { bayuDelegationProof } from "../lib/bayuFinanceDelegationProof.js";
 
 const router = Router();
 
@@ -581,4 +582,162 @@ router.post("/admin/release-approval/otp/verify", async (req,res) => {
     fail(req,res,err);
   } finally { client?.release(discardClient); }
 });
+// Separate case-only DEV delegation workflow; the existing release target
+// and its OTP purpose are unchanged. No financial posting endpoint is added.
+function delegationEnabled(): boolean {
+  return process.env.APP_ENV==="development" && process.env.RELEASE_APPROVAL_DEPLOYMENT_TIER==="dev" &&
+    process.env.BAYU_FINANCE_DELEGATION_OTP_DEV_ENABLED==="true" &&
+    (process.env.NODE_ENV!=="test" || Boolean(process.env.RELEASE_APPROVAL_TEST_DATABASE_URL));
+}
+const delegationRoot="/admin/bayu-finance-delegation";
+router.use(delegationRoot,(req,res,next)=>{
+  if(!delegationEnabled() || !isApprovedDevHost(req)){res.status(404).json({code:"BAYU_DELEGATION_OTP_DISABLED"});return}
+  next();
+},ownerOnly,async(req,res,next)=>{
+  try {await assertReleaseApprovalSchema();next()}
+  catch(err){req.log?.error?.({code:"BAYU_DELEGATION_SCHEMA_UNAVAILABLE"},"Delegation schema preflight failed");
+    res.status(503).json({code:"BAYU_DELEGATION_SCHEMA_UNAVAILABLE"})}
+});
+function delegationHash(email:string,purpose:string,code:string):string {
+  const secret=process.env.SESSION_SECRET;
+  if(!secret || secret.length<32)throw new Error("RELEASE_APPROVAL_OTP_KEY_UNAVAILABLE");
+  return createHmac("sha256",secret).update([email,purpose,code].join("\0")).digest("hex");
+}
+async function readDelegationTarget(client:PoolClient,req:Request,proposalId:string) {
+  const owner=await lockCurrentOwner(client,req);
+  const revision=process.env.SC_DEV_REVISION??"";
+  const email=(process.env.BAYU_FINANCE_DELEGATE_EMAIL_DEV??"").trim().toLowerCase();
+  if(!/^[a-f0-9]{40}$/.test(revision)||! /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email===owner.email)
+    throw new Error("RELEASE_APPROVAL_DELEGATION_TARGET_REQUIRED");
+  await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",["bayu-finance-delegation:"+proposalId]);
+  const rows=await client.query(
+    "SELECT id::text,requested_by,status,approver_role,approval_type,metadata,approved_by,approved_at,decided_by,decided_at FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='bayu_historical_finance_delegation_proposal' AND doc_id=80 AND id::text=$1 LIMIT 2",[proposalId]);
+  const proposal=rows.rows[0];const m=proposal?.metadata;
+  if(rows.rows.length!==1||proposal.requested_by.trim().toLowerCase()!==owner.email||proposal.status!=="pending"||
+    proposal.approver_role!=="owner"||proposal.approval_type!=="historical_finance_delegation_proposal"||
+    proposal.approved_by!==null||proposal.approved_at!==null||proposal.decided_by!==null||proposal.decided_at!==null||
+    m?.purpose!=="sc-bayu-80-finance-delegation-v1"||m?.proposalOnly!==true||m?.grantActive!==false||
+    m?.revision!==revision||m?.scope!=="DEV_CASE_80_ONLY"||m?.permission!=="ACCOUNTING_DRAFT_ASSESSMENT_ONLY"||
+    m?.maxGrantSeconds!==1800||m?.ownerOtpVerified!==false||m?.financePostingAllowed!==false||m?.executionAllowed!==false||
+    typeof m?.requestId!=="string"||! /^[1-9][0-9]{0,18}$/.test(m.requestId)||
+    typeof m?.snapshotDigest!=="string"||! /^[a-f0-9]{64}$/.test(m.snapshotDigest))
+      throw new Error("RELEASE_APPROVAL_DELEGATION_PROPOSAL_REQUIRED");
+  const requests=await client.query(
+    "SELECT requested_by,status,approver_role,approval_type,metadata,approved_by,approved_at,decided_by,decided_at FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='bayu_historical_duplicate_review' AND doc_id=80 AND id::text=$1 LIMIT 2",[m.requestId]);
+  const r=requests.rows[0];const rm=r?.metadata;
+  if(requests.rows.length!==1||r.requested_by.trim().toLowerCase()!==owner.email||r.status!=="pending"||
+    r.approver_role!=="finance_approver"||r.approval_type!=="historical_duplicate_review_request"||
+    r.approved_by!==null||r.approved_at!==null||r.decided_by!==null||r.decided_at!==null||
+    rm?.purpose!=="sc-bayu-80-historical-duplicate-finance-review-v1"||rm?.requestOnly!==true||
+    rm?.executionAllowed!==false||rm?.snapshotDigest!==m.snapshotDigest||rm?.snapshotVersion!=="v9"||
+    rm?.membershipId!==80||rm?.duplicateMembershipPaymentId!==51||rm?.octoberMembershipPaymentId!==75||
+    rm?.originalSportCenterJournalId!==1128||rm?.duplicatePublicEntryId!==33462||rm?.preservePublicEntryId!==33443||
+    rm?.draftPostingDate!=="2026-09-08"||rm?.cashOutflowAllowed!==false||rm?.novemberReceiptCreationAllowed!==false)
+    throw new Error("RELEASE_APPROVAL_DELEGATION_REVIEW_REQUIRED");
+  const delegates=await client.query(
+    "SELECT s.id::text AS sc_id,p.id::text AS global_id FROM sport_center.users s JOIN public.users p ON lower(btrim(s.email))=lower(btrim(p.email)) WHERE lower(btrim(s.email))=$1 AND s.role::text='admin' AND lower(coalesce(s.account_status,''))='active' AND p.role='admin' AND p.is_active IS TRUE AND lower(coalesce(p.status,''))='active' AND p.company_id IS NULL AND p.system_role IS NULL LIMIT 2",
+    [email]);
+  const d=delegates.rows[0];
+  if(delegates.rows.length!==1||d.sc_id!==m.delegateSportCenterId||d.global_id!==m.delegateGlobalId)
+    throw new Error("RELEASE_APPROVAL_DELEGATION_TARGET_REQUIRED");
+  const digest=createHash("sha256").update(JSON.stringify([
+    "sc-bayu-80-finance-delegation-v1",revision,m.requestId,m.snapshotDigest,owner.email,d.sc_id,d.global_id,email,
+    "ACCOUNTING_DRAFT_ASSESSMENT_ONLY",1800,
+  ])).digest("hex");
+  const purpose="sc-bayu-80-finance-delegation-v1:"+digest;
+  if(m.contextDigest!==digest||m.ownerOtpPurpose!==purpose)throw new Error("RELEASE_APPROVAL_DELEGATION_CONTEXT_REQUIRED");
+  const grants=await client.query(
+    "SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type='bayu_historical_finance_delegation_grant' AND doc_id=80 AND metadata->>'proposalId'=$1 LIMIT 1",[proposalId]);
+  if(grants.rows.length)throw new Error("RELEASE_APPROVAL_DELEGATION_ALREADY_EXISTS");
+  return {email:owner.email,delegateEmail:email,proposalId,purpose,contextDigest:digest,revision,requestId:m.requestId as string,
+    snapshotDigest:m.snapshotDigest as string,delegateSportCenterId:d.sc_id as string,delegateGlobalId:d.global_id as string};
+}
+async function delegationTx<T>(fn:(client:PoolClient)=>Promise<T>):Promise<T> {
+  const client=await connectReleasePool();let committed=false;let discard=false;
+  try {await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");const ret=await fn(client);
+    await client.query("COMMIT");committed=true;return ret}
+  catch(err){if(!committed)discard=await rollbackAndDiscard(client);throw err}
+  finally{client.release(discard)}
+}
+const validProposalId=(v:unknown):v is string=>typeof v==="string"&&/^[1-9][0-9]{0,18}$/.test(v);
+router.post(delegationRoot+"/otp/request",async(req,res)=>{
+  const proposalId=req.body?.proposalId;
+  if(!validProposalId(proposalId)||Object.keys(req.body??{}).length!==1){res.status(400).json({code:"BAYU_DELEGATION_OTP_INVALID"});return}
+  if(!smtpReady()){res.status(503).json({code:"BAYU_DELEGATION_EMAIL_NOT_CONFIGURED"});return}
+  try {
+    const code=String(randomInt(0,1_000_000)).padStart(6,"0");
+    const reservation=await delegationTx(async client=>{
+      const target=await readDelegationTarget(client,req,proposalId);
+      const rate=await client.query("SELECT count(*)::int AS n FROM public.bizportal_email_otp_codes WHERE email=$1 AND purpose=$2 AND created_at>clock_timestamp()-interval '10 minutes'",[target.email,target.purpose]);
+      if(Number(rate.rows[0]?.n??0)>=3)throw new Error("RELEASE_APPROVAL_OTP_RATE_LIMIT");
+      await client.query("UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp() WHERE email=$1 AND purpose=$2 AND verified_at IS NULL",[target.email,target.purpose]);
+      const inserted=await client.query("INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at,created_at) VALUES($1,$2,$3,NULL,0,clock_timestamp()+interval '5 minutes',clock_timestamp()) RETURNING id::text AS id",[target.email,String(req.ip??"unknown").slice(0,255),target.purpose]);
+      const id=String(inserted.rows[0]?.id??"");
+      if(!validProposalId(id))throw new Error("RELEASE_APPROVAL_OTP_PERSIST_FAILED");
+      return {target,id};
+    });
+    try {
+      const mail=getPasswordResetEmailConfig();
+      const transporter=nodemailer.createTransport(mail.options);
+      try{
+        const sent=await transporter.sendMail({from:mail.from,to:reservation.target.email,
+          subject:"OTP Owner - Delegasi Finance Sport Center DEV",
+          text:["Kode OTP: "+code,"Delegasi review draft akuntansi khusus kasus Bayu di DEV.",
+            "Akun reviewer: "+reservation.target.delegateEmail,"Maksimal 30 menit; tidak memberi izin posting, refund, atau perubahan role.",
+            "OTP berlaku 5 menit, maksimal 5 percobaan. Jangan bagikan kode ini."].join("\n")});
+        if(!Array.isArray(sent.accepted)||!sent.accepted.some((v:any)=>String(typeof v==="string"?v:v?.address??"").trim().toLowerCase()===reservation.target.email))
+          throw new Error("RELEASE_APPROVAL_EMAIL_DELIVERY_FAILED");
+      }finally{transporter.close()}
+    }catch(err){
+      // Reservation deliberately has no usable code hash if delivery fails.
+      await delegationTx(async client=>{await client.query("UPDATE public.bizportal_email_otp_codes SET code_hash=NULL,expires_at=clock_timestamp() WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL",
+        [reservation.id,reservation.target.email,reservation.target.purpose])});
+      throw new Error("RELEASE_APPROVAL_EMAIL_DELIVERY_FAILED");
+    }
+    await delegationTx(async client=>{
+      const target=await readDelegationTarget(client,req,proposalId);
+      if(target.contextDigest!==reservation.target.contextDigest)throw new Error("RELEASE_APPROVAL_DELEGATION_CONTEXT_REQUIRED");
+      const activated=await client.query("UPDATE public.bizportal_email_otp_codes SET code_hash=$1,expires_at=clock_timestamp()+interval '5 minutes' WHERE id=$2 AND email=$3 AND purpose=$4 AND code_hash IS NULL AND verified_at IS NULL AND expires_at>clock_timestamp() RETURNING id",
+        [delegationHash(target.email,target.purpose,code),reservation.id,target.email,target.purpose]);
+      if(activated.rowCount!==1)throw new Error("RELEASE_APPROVAL_OTP_SUPERSEDED");
+    });
+    res.status(202).json({status:"otp_sent",proposalId,expiresInSeconds:300,executionAllowed:false});
+  }catch(err){fail(req,res,err)}
+});
+
+router.post(delegationRoot+"/otp/verify",async(req,res)=>{
+  const proposalId=req.body?.proposalId;const code=req.body?.code;
+  if(!validProposalId(proposalId)||typeof code!=="string"||! /^\d{6}$/.test(code)||Object.keys(req.body??{}).length!==2){
+    res.status(400).json({code:"BAYU_DELEGATION_OTP_INVALID"});return}
+  try {
+    const receipt=await delegationTx(async client=>{
+      const t=await readDelegationTarget(client,req,proposalId);
+      const found=await client.query("SELECT id::text,code_hash FROM public.bizportal_email_otp_codes WHERE email=$1 AND purpose=$2 AND verified_at IS NULL AND attempts<5 AND expires_at>clock_timestamp() ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",[t.email,t.purpose]);
+      const otp=found.rows[0];const expected=delegationHash(t.email,t.purpose,code);
+      if(!otp||!matches(String(otp.code_hash??""),expected)){
+        if(otp)await client.query("UPDATE public.bizportal_email_otp_codes SET attempts=LEAST(attempts+1,5),code_hash=CASE WHEN attempts+1>=5 THEN NULL ELSE code_hash END WHERE id=$1 AND verified_at IS NULL AND attempts<5 AND expires_at>clock_timestamp() AND code_hash IS NOT NULL",[otp.id]);
+        return null;
+      }
+      const consumed=await client.query("WITH decision AS MATERIALIZED (SELECT clock_timestamp() AS at) UPDATE public.bizportal_email_otp_codes SET verified_at=decision.at,code_hash=NULL FROM decision WHERE id=$1 AND email=$2 AND purpose=$3 AND verified_at IS NULL AND code_hash=$4 AND attempts<5 AND expires_at>decision.at RETURNING to_char(verified_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS verified_at,to_char((verified_at+interval '30 minutes') AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS expires_at",
+        [otp.id,t.email,t.purpose,expected]);
+      if(consumed.rowCount!==1)return null;
+      const at=consumed.rows[0].verified_at;const expiresAt=consumed.rows[0].expires_at;
+      if(!at||!expiresAt||Number((req as any).user?.exp)<=Date.parse(at))throw new Error("RELEASE_APPROVAL_SESSION_INVALID");
+      const metadata={purpose:"sc-bayu-80-finance-delegation-grant-v1",proposalId,requestId:t.requestId,
+        contextDigest:t.contextDigest,snapshotDigest:t.snapshotDigest,revision:t.revision,
+        delegateSportCenterId:t.delegateSportCenterId,delegateGlobalId:t.delegateGlobalId,
+        scope:"DEV_CASE_80_ONLY",permission:"ACCOUNTING_DRAFT_ASSESSMENT_ONLY",otpEvidenceId:String(otp.id),
+        otpPurpose:t.purpose,verifiedAt:at,expiresAt,grantActive:true,ownerOtpVerified:true,
+        financePostingAllowed:false,executionAllowed:false};
+      const inserted=await client.query("INSERT INTO public.approval_requests(company_id,module,doc_type,doc_id,doc_number,requested_by,status,approved_by,approved_at,approver_role,approval_type,metadata,decided_by,decided_at) VALUES(1,'sport_center','bayu_historical_finance_delegation_grant',80,'SC-BAYU-80-20261214',$1,'approved',$1,$2::timestamptz,'owner','signed_email_otp',$3::jsonb,$1,$2::timestamptz) RETURNING id::text AS id",[t.email,at,JSON.stringify({...metadata,proofSignature:bayuDelegationProof(metadata,t.email)})]);
+      const grantId=String(inserted.rows[0]?.id??"");
+      if(!validProposalId(grantId))throw new Error("RELEASE_APPROVAL_RECEIPT_PERSIST_FAILED");
+      return {grantId,expiresAt};
+    });
+    if(!receipt){res.status(401).json({code:"BAYU_DELEGATION_OTP_INVALID"});return}
+    res.json({status:"delegation_receipt_recorded",proposalId,...receipt,expiresInSeconds:1800,
+      permission:"ACCOUNTING_DRAFT_ASSESSMENT_ONLY",assessmentAccessEnabled:false,executionAllowed:false,financePostingAllowed:false});
+  } catch(err){fail(req,res,err)}
+});
+
 export default router;

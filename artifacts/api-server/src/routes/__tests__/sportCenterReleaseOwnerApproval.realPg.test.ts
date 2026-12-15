@@ -1,5 +1,5 @@
 import { jest, beforeAll, beforeEach, afterAll, test, expect } from "@jest/globals";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { Pool } from "pg";
 import { parseReleaseApprovalTestDsn } from "../../lib/releaseApprovalTestDsn.js";
@@ -667,3 +667,57 @@ test("schema preflight fails closed on missing columns and non-null OTP hash sch
     await pool.query("ALTER TABLE public.bizportal_email_otp_codes ALTER COLUMN code_hash DROP NOT NULL");
   }
 });
+test("Bayu delegation uses separate Owner OTP and atomic scoped receipt, never changes roles or posts",async()=>{
+ const root="/admin/bayu-finance-delegation/otp/";
+ const keys=["BAYU_FINANCE_DELEGATION_OTP_DEV_ENABLED","BAYU_FINANCE_DELEGATE_EMAIL_DEV","SC_DEV_REVISION"];
+ const previous=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
+ const revision="c".repeat(40),digest="b".repeat(64),delegate="delegate-test@example.invalid",ownerEmail="owner-test@example.invalid";
+ const send=(proposalId:string,token=owner)=>request.post(root+"request").set("Authorization","Bearer "+token).send({proposalId});
+ const verify=(proposalId:string,code:string,token=owner)=>request.post(root+"verify").set("Authorization","Bearer "+token).send({proposalId,code});
+ try {
+  delete process.env.BAYU_FINANCE_DELEGATION_OTP_DEV_ENABLED;
+  expect((await send("1")).status).toBe(404);
+  process.env.BAYU_FINANCE_DELEGATION_OTP_DEV_ENABLED="true";
+  process.env.BAYU_FINANCE_DELEGATE_EMAIL_DEV=delegate;
+  process.env.SC_DEV_REVISION=revision;
+  await pool.query("ALTER TABLE public.users ALTER COLUMN system_role DROP NOT NULL; ALTER TABLE public.approval_requests ALTER COLUMN approved_by DROP NOT NULL, ALTER COLUMN approved_at DROP NOT NULL, ALTER COLUMN decided_by DROP NOT NULL, ALTER COLUMN decided_at DROP NOT NULL");
+  await pool.query("INSERT INTO sport_center.users VALUES(4,$1,'admin','active')",[delegate]);
+  await pool.query("INSERT INTO public.users VALUES(4,$1,'admin',NULL,true,'active',NULL)",[delegate]);
+  const before=(await pool.query("SELECT (SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM sport_center.users s) sc,(SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM public.users p) global")).rows[0];
+  const requestMeta={purpose:"sc-bayu-80-historical-duplicate-finance-review-v1",requestOnly:true,executionAllowed:false,snapshotDigest:digest,snapshotVersion:"v9",
+    membershipId:80,duplicateMembershipPaymentId:51,octoberMembershipPaymentId:75,originalSportCenterJournalId:1128,duplicatePublicEntryId:33462,preservePublicEntryId:33443,draftPostingDate:"2026-09-08",cashOutflowAllowed:false,novemberReceiptCreationAllowed:false};
+  const requestId=String((await pool.query("INSERT INTO public.approval_requests(company_id,module,doc_type,doc_id,doc_number,requested_by,status,approver_role,approval_type,metadata) VALUES(1,'sport_center','bayu_historical_duplicate_review',80,'QA',$1,'pending','finance_approver','historical_duplicate_review_request',$2::jsonb) RETURNING id",[ownerEmail,JSON.stringify(requestMeta)])).rows[0].id);
+  const contextDigest=createHash("sha256").update(JSON.stringify(["sc-bayu-80-finance-delegation-v1",revision,requestId,digest,ownerEmail,"4","4",delegate,"ACCOUNTING_DRAFT_ASSESSMENT_ONLY",1800])).digest("hex");
+  const proposalMeta={purpose:"sc-bayu-80-finance-delegation-v1",proposalOnly:true,grantActive:false,contextDigest,requestId,snapshotDigest:digest,revision,delegateSportCenterId:"4",delegateGlobalId:"4",scope:"DEV_CASE_80_ONLY",permission:"ACCOUNTING_DRAFT_ASSESSMENT_ONLY",maxGrantSeconds:1800,ownerOtpPurpose:"sc-bayu-80-finance-delegation-v1:"+contextDigest,ownerOtpVerified:false,financePostingAllowed:false,executionAllowed:false};
+  const proposalId=String((await pool.query("INSERT INTO public.approval_requests(company_id,module,doc_type,doc_id,doc_number,requested_by,status,approver_role,approval_type,metadata) VALUES(1,'sport_center','bayu_historical_finance_delegation_proposal',80,'QA',$1,'pending','owner','historical_finance_delegation_proposal',$2::jsonb) RETURNING id",[ownerEmail,JSON.stringify(proposalMeta)])).rows[0].id);
+  expect((await send(proposalId,admin)).status).toBe(403);
+  expect((await send(proposalId,owner2)).status).toBe(403);
+  expect((await request.post(root+"request").set("Host","sc.travelintrips.co.id").set("Authorization","Bearer "+owner).send({proposalId})).status).toBe(404);
+  expect((await send("9999")).status).toBe(403);
+  const issued=await send(proposalId);
+  expect(issued.status).toBe(202);
+  const code=otpFromMail(ownerEmail);
+  expect(mailByRecipient.has(delegate)).toBe(false);
+  expect((await verify(proposalId,code==="000000"?"000001":"000000")).status).toBe(401);
+  const results=await Promise.all([verify(proposalId,code),verify(proposalId,code)]);
+  expect(results.filter(r=>r.status===200)).toHaveLength(1);
+  expect(results.every(r=>[200,409,503].includes(r.status))).toBe(true);
+  const approved=results.find(r=>r.status===200)!.body;
+  expect(approved).toMatchObject({status:"delegation_receipt_recorded",proposalId,permission:"ACCOUNTING_DRAFT_ASSESSMENT_ONLY",assessmentAccessEnabled:false,executionAllowed:false,financePostingAllowed:false});
+  const grant=(await pool.query("SELECT * FROM public.approval_requests WHERE doc_type='bayu_historical_finance_delegation_grant'")).rows;
+  expect(grant).toHaveLength(1);
+  expect(grant[0]).toMatchObject({status:"approved",approved_by:ownerEmail,decided_by:ownerEmail,approval_type:"signed_email_otp",
+    metadata:{requestId,proposalId,contextDigest,snapshotDigest:digest,grantActive:true,ownerOtpVerified:true,financePostingAllowed:false,executionAllowed:false}});
+  expect(grant[0].metadata.proofSignature).toMatch(/^[a-f0-9]{64}$/);
+  expect(Date.parse(grant[0].metadata.expiresAt)-Date.parse(grant[0].metadata.verifiedAt)).toBe(1800000);
+  const consumed=(await pool.query("SELECT code_hash,verified_at,purpose FROM public.bizportal_email_otp_codes")).rows;
+  expect(consumed).toHaveLength(1);expect(consumed[0].code_hash).toBeNull();expect(consumed[0].verified_at).not.toBeNull();
+  expect(consumed[0].purpose).toBe(proposalMeta.ownerOtpPurpose);
+  expect((await verify(proposalId,code)).status).toBe(409);
+  expect((await pool.query("SELECT count(*)::int n FROM public.approval_requests WHERE status='pending'")).rows[0].n).toBe(2);
+  expect((await pool.query("SELECT (SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM sport_center.users s) sc,(SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM public.users p) global")).rows[0]).toEqual(before);
+ }finally {
+  for(const k of keys){if(previous[k]===undefined)delete process.env[k];else process.env[k]=previous[k]}
+  await pool.query("TRUNCATE public.approval_requests,public.bizportal_email_otp_codes; DELETE FROM sport_center.users WHERE id=4; DELETE FROM public.users WHERE id=4; ALTER TABLE public.users ALTER COLUMN system_role SET NOT NULL; ALTER TABLE public.approval_requests ALTER COLUMN approved_by SET NOT NULL,ALTER COLUMN approved_at SET NOT NULL,ALTER COLUMN decided_by SET NOT NULL,ALTER COLUMN decided_at SET NOT NULL");
+ }
+},25000);

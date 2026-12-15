@@ -31,6 +31,7 @@ import { uploadFile, BUCKETS } from "../lib/storage";
 import { isWithinGymGracePeriod, resolveGymRenewalStart } from "../services/gymMembershipEntitlement";
 import { x904PaymentConfirmedEventKey } from "../services/x904AutomationDecision";
 import { bayuFinanceReviewRequestEnabled } from "../lib/bayuFinanceReviewRequestEnvironment";
+import { verifyBayuDelegationProof } from "../lib/bayuFinanceDelegationProof";
 import { buildBayuAccountingDraft } from "../../scripts/bayu-accounting-draft.mjs";
 import { buildBayuPeriodImpact } from "../../scripts/bayu-period-evidence.mjs";
 import { bayuEvidenceFingerprint } from "../../scripts/bayu-review-snapshot.mjs";
@@ -1578,6 +1579,71 @@ router.post("/memberships/:id/historical-correction-delegation-proposal", adminM
   }
 });
 
+// Only a current, signed, purpose-bound delegation receipt can admit the
+// designated existing Admin to this one non-posting Finance assessment.
+async function currentBayuDelegatedActor(tx:BayuReviewTransaction,userId:number,requestId:string,snapshotDigest:string) {
+  if(process.env.BAYU_FINANCE_DELEGATION_DEV_ENABLED!=="true")return null;
+  const email=(process.env.BAYU_FINANCE_DELEGATE_EMAIL_DEV??"").trim().toLowerCase();
+  const revision=process.env.SC_DEV_REVISION??"";
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||! /^[a-f0-9]{40}$/.test(revision))return null;
+  const delegates=await tx.execute(sql`
+    SELECT s.email,s.id::text AS sc_id,p.id::text AS global_id FROM sport_center.users s
+    JOIN public.users p ON lower(btrim(s.email))=lower(btrim(p.email))
+    WHERE s.id=${userId} AND lower(btrim(s.email))=${email}
+      AND s.role::text='admin' AND lower(coalesce(s.account_status,''))='active'
+      AND p.role='admin' AND p.system_role IS NULL AND p.company_id IS NULL
+      AND p.is_active IS TRUE AND lower(coalesce(p.status,''))='active' LIMIT 2
+  `);
+  const actor=delegates.rows[0] as any;
+  if(delegates.rows.length!==1||!actor?.sc_id||!actor?.global_id)return null;
+  const rows=await tx.execute(sql`
+    SELECT a.id::text AS grant_id,a.requested_by,a.approved_by,a.decided_by,a.status,a.approver_role,a.approval_type,a.metadata,
+      to_char(o.verified_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS verified_at,
+      to_char((o.verified_at+interval '30 minutes') AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS expires_at
+    FROM public.approval_requests a JOIN public.bizportal_email_otp_codes o ON o.id::text=a.metadata->>'otpEvidenceId'
+    WHERE a.company_id=1 AND a.module='sport_center' AND a.doc_id=80
+      AND a.doc_type='bayu_historical_finance_delegation_grant'
+      AND a.metadata->>'requestId'=${requestId} AND a.metadata->>'snapshotDigest'=${snapshotDigest}
+      AND a.approved_at=a.decided_at AND a.approved_at=o.verified_at AND o.code_hash IS NULL
+      AND lower(btrim(o.email))=lower(btrim(a.approved_by)) AND o.purpose=a.metadata->>'otpPurpose'
+      AND o.verified_at<=clock_timestamp() AND clock_timestamp()<o.verified_at+interval '30 minutes' LIMIT 2
+  `);
+  const grant=rows.rows[0] as any;const m=grant?.metadata;
+  if(rows.rows.length!==1||grant.status!=="approved"||grant.approver_role!=="owner"||grant.approval_type!=="signed_email_otp"||
+    typeof grant.approved_by!=="string"||grant.approved_by!==grant.decided_by||grant.approved_by!==grant.requested_by||
+    grant.approved_by.trim().toLowerCase()===email||m?.purpose!=="sc-bayu-80-finance-delegation-grant-v1"||
+    m?.revision!==revision||m?.requestId!==requestId||m?.snapshotDigest!==snapshotDigest||
+    m?.delegateSportCenterId!==actor.sc_id||m?.delegateGlobalId!==actor.global_id||
+    m?.scope!=="DEV_CASE_80_ONLY"||m?.permission!=="ACCOUNTING_DRAFT_ASSESSMENT_ONLY"||
+    m?.grantActive!==true||m?.ownerOtpVerified!==true||m?.financePostingAllowed!==false||m?.executionAllowed!==false||
+    m?.verifiedAt!==grant.verified_at||m?.expiresAt!==grant.expires_at||
+    typeof m?.contextDigest!=="string"||! /^[a-f0-9]{64}$/.test(m.contextDigest)||
+    m?.otpPurpose!=="sc-bayu-80-finance-delegation-v1:"+m.contextDigest||
+    !verifyBayuDelegationProof(m,grant.approved_by))return null;
+  const currentOwner=await tx.execute(sql`
+    SELECT s.id FROM sport_center.users s JOIN public.users p ON lower(btrim(s.email))=lower(btrim(p.email))
+    WHERE lower(btrim(s.email))=lower(btrim(${grant.approved_by})) AND s.role::text IN ('owner','admin')
+      AND lower(coalesce(s.account_status,''))='active' AND p.role='super_admin' AND p.system_role='super_admin'
+      AND p.is_active IS TRUE AND lower(coalesce(p.status,''))='active' AND p.company_id IS NULL LIMIT 2
+  `);
+  if(currentOwner.rows.length!==1)return null;
+  const proposals=await tx.execute(sql`
+    SELECT status,requested_by,metadata,approved_by,approved_at,decided_by,decided_at FROM public.approval_requests
+    WHERE company_id=1 AND module='sport_center' AND doc_id=80
+      AND doc_type='bayu_historical_finance_delegation_proposal' AND id::text=${m.proposalId} LIMIT 2
+  `);
+  const proposal=proposals.rows[0] as any;const p=proposal?.metadata;
+  if(proposals.rows.length!==1||proposal.status!=="pending"||
+    proposal.requested_by.trim().toLowerCase()!==grant.approved_by.trim().toLowerCase()||
+    proposal.approved_by!==null||proposal.approved_at!==null||proposal.decided_by!==null||proposal.decided_at!==null||
+    p?.proposalOnly!==true||p?.grantActive!==false||p?.purpose!=="sc-bayu-80-finance-delegation-v1"||
+    p?.contextDigest!==m.contextDigest||p?.requestId!==requestId||p?.snapshotDigest!==snapshotDigest||
+    p?.revision!==revision||p?.delegateSportCenterId!==actor.sc_id||p?.delegateGlobalId!==actor.global_id||
+    p?.scope!=="DEV_CASE_80_ONLY"||p?.permission!=="ACCOUNTING_DRAFT_ASSESSMENT_ONLY"||
+    p?.maxGrantSeconds!==1800||p?.ownerOtpPurpose!==m.otpPurpose||p?.executionAllowed!==false||p?.financePostingAllowed!==false)return null;
+  return {...actor,delegationGrantId:grant.grant_id,delegationContextDigest:m.contextDigest};
+}
+
 // Record a separate, non-posting Finance assessment. This is not a release
 // approval: mirror finalization, report reconciliation and Owner OTP are still required.
 router.post("/memberships/:id/historical-correction-finance-assessment", adminMiddleware, async (req,res) => {
@@ -1586,7 +1652,7 @@ router.post("/memberships/:id/historical-correction-finance-assessment", adminMi
     res.status(404).json({code:"BAYU_FINANCE_ASSESSMENT_DISABLED"}); return;
   }
   const session=(req as any).user;
-  if (session?.role!=="finance" || !Number.isSafeInteger(session.userId) || session.userId<=0) {
+  if (!["finance","admin"].includes(session?.role) || !Number.isSafeInteger(session.userId) || session.userId<=0) {
     res.status(403).json({code:"BAYU_ASSESSMENT_FINANCE_REQUIRED"}); return;
   }
   if (req.params.id!=="80") {
@@ -1607,7 +1673,8 @@ router.post("/memberships/:id/historical-correction-finance-assessment", adminMi
       await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE`);
       // The existing Finance user must already have CST scope in both systems.
       // This route neither provisions an account nor changes role/company grants.
-      const identities=await tx.execute(sql`
+      const delegated=session.role==="admin"?await currentBayuDelegatedActor(tx,session.userId,input.requestId,input.snapshotDigest):null;
+      const identities=session.role==="finance"?await tx.execute(sql`
         SELECT s.id,s.email FROM sport_center.users s
         JOIN public.users p ON lower(btrim(p.email))=lower(btrim(s.email))
         WHERE s.id=${session.userId} AND s.role::text='finance'
@@ -1618,7 +1685,7 @@ router.post("/memberships/:id/historical-correction-finance-assessment", adminMi
             WHERE c.user_id::text=p.id::text AND c.company_id=1
           )))
         LIMIT 2
-      `);
+      `):{rows:delegated?[delegated]:[]};
       const actor=identities.rows[0] as any;
       if (identities.rows.length!==1 || typeof actor?.email!=="string" || !actor.email.trim()) {
         return {status:403,body:{code:"BAYU_ASSESSMENT_CST_FINANCE_REQUIRED"}};
@@ -1668,6 +1735,7 @@ router.post("/memberships/:id/historical-correction-finance-assessment", adminMi
         stillRequired:["AUTHORIZED_MIRROR_REVIEW_FINALIZATION","REPORT_PAIR_RECONCILIATION","OWNER_OTP"],
         cashOutflowAllowed:false,novemberReceiptCreationAllowed:false,
         postingAllowed:false,executionAllowed:false,ownerOtpVerified:false,
+        ...(delegated?{delegationGrantId:delegated.delegationGrantId,delegationContextDigest:delegated.delegationContextDigest}:{}),
       };
       const created=await tx.execute(sql`
         INSERT INTO public.approval_requests
@@ -1790,7 +1858,14 @@ router.get("/memberships/:id/historical-correction-authorization-readiness", adm
             WHERE c.user_id::text=p.id::text AND c.company_id=1
           ))) LIMIT 2
       `);
-      if (finance.rows.length!==1) return {status:200,body:response("FINANCE_AUTHORITY_CHANGED")};
+      if (finance.rows.length!==1) {
+        const candidates=await tx.execute(sql`SELECT id FROM sport_center.users WHERE lower(btrim(email))=lower(btrim(${f.decided_by})) AND role::text='admin' AND lower(coalesce(account_status,''))='active' LIMIT 2`);
+        const id=Number(candidates.rows[0]?.id);
+        const delegated=candidates.rows.length===1&&Number.isSafeInteger(id)&&id>0?
+          await currentBayuDelegatedActor(tx,id,String(p.id),digest):null;
+        if(!delegated||a?.delegationGrantId!==delegated.delegationGrantId||a?.delegationContextDigest!==delegated.delegationContextDigest||
+          !same(delegated.email,f.decided_by))return {status:200,body:response("FINANCE_AUTHORITY_CHANGED")};
+      }
       const decidedAt=f.decided_at instanceof Date?f.decided_at:new Date(f.decided_at??"");
       const revision=process.env.SC_DEV_REVISION??"";
       if (!/^[a-f0-9]{40}$/.test(revision) || !Number.isFinite(decidedAt.getTime()) ||

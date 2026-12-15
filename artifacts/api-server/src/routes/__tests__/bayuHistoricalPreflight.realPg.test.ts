@@ -3,6 +3,7 @@ import express from "express";
 import request from "supertest";
 import { Pool } from "pg";
 import { PgDialect } from "drizzle-orm/pg-core";
+import { bayuDelegationProof } from "../../lib/bayuFinanceDelegationProof";
 
 const uri=new URL(process.env.BAYU_PREFLIGHT_REALPG_TEST_URL??"postgresql://invalid:invalid@invalid.invalid/invalid");
 if(process.env.NODE_ENV!=="test" || uri.hostname!=="127.0.0.1" || uri.port!=="55486"
@@ -66,7 +67,7 @@ beforeAll(async()=>{
     "to_regclass('public.accounting_payments') IS NULL AND " +
     "to_regclass('public.accounting_entries') IS NULL AND " +
     "to_regclass('public.accounting_entry_lines') IS NULL AND "+
-    "to_regclass('public.financial_periods') IS NULL AND to_regclass('public.accounting_period_locks') IS NULL AND to_regclass('public.financial_closings') IS NULL AND to_regclass('public.gl_tax_lines') IS NULL AND to_regclass('public.users') IS NULL AND to_regclass('public.approval_requests') IS NULL AND to_regclass('public.user_allowed_companies') IS NULL AS empty"
+    "to_regclass('public.financial_periods') IS NULL AND to_regclass('public.accounting_period_locks') IS NULL AND to_regclass('public.financial_closings') IS NULL AND to_regclass('public.gl_tax_lines') IS NULL AND to_regclass('public.users') IS NULL AND to_regclass('public.approval_requests') IS NULL AND to_regclass('public.user_allowed_companies') IS NULL AND to_regclass('public.bizportal_email_otp_codes') IS NULL AS empty"
   );
   if(!empty.rows[0]?.empty)throw Error("BAYU_REALPG_FIXTURE_NOT_EMPTY");
   await setupClient.query("BEGIN");
@@ -76,6 +77,7 @@ beforeAll(async()=>{
  CREATE TABLE sport_center.users(id integer PRIMARY KEY,email text,role text,account_status text);
  CREATE TABLE public.users(id integer PRIMARY KEY,email text,role text,system_role text,is_active boolean,status text,company_id integer);
  CREATE TABLE public.user_allowed_companies(user_id text,company_id integer);
+ CREATE TABLE public.bizportal_email_otp_codes(id bigserial PRIMARY KEY,email text,purpose text,code_hash text,verified_at timestamptz);
  CREATE TABLE public.approval_requests(id bigserial PRIMARY KEY,company_id integer,module text,doc_type text,doc_id integer,doc_number text,
   requested_by text,status text,approver_role text,approval_type text,metadata jsonb,approved_by text,approved_at timestamptz,decided_by text,decided_at timestamptz);
  INSERT INTO sport_center.users VALUES(9001,'qa-owner@example.invalid','owner','active');
@@ -181,7 +183,7 @@ afterAll(async()=>{
   // In particular, a rejected nonempty database must survive unchanged.
   if(fixtureOwned){
     await pool.query("DROP SCHEMA sport_center CASCADE");
-    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings,public.gl_tax_lines,public.users,public.approval_requests,public.user_allowed_companies");
+    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings,public.gl_tax_lines,public.users,public.approval_requests,public.user_allowed_companies,public.bizportal_email_otp_codes");
   }
  }finally{await pool.end()}
 },10000);
@@ -500,7 +502,7 @@ test("DEV case delegation proposal preserves existing Admin role and grants no a
  const owner=(digest:string)=>request(app).post(root+"review-request").set("x-test-role","admin").set("x-test-user","9001").send({snapshotDigest:digest});
  const snap=await get();
  const digest=snap.body.reviewFingerprint;
- const keys=["BAYU_FINANCE_DELEGATION_DEV_ENABLED","BAYU_FINANCE_DELEGATE_EMAIL_DEV","SC_DEV_REVISION","BAYU_FINANCE_ASSESSMENT_DEV_ENABLED"];
+ const keys=["BAYU_FINANCE_DELEGATION_DEV_ENABLED","BAYU_FINANCE_DELEGATE_EMAIL_DEV","SC_DEV_REVISION","BAYU_FINANCE_ASSESSMENT_DEV_ENABLED","SESSION_SECRET"];
  const saved=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
  const body={requestId:"1",snapshotDigest:digest};
  const propose=(payload:any=body,role="admin",user=9001)=>request(app).post(root+"delegation-proposal")
@@ -562,8 +564,53 @@ test("DEV case delegation proposal preserves existing Admin role and grants no a
   expect(denied.status).toBe(403);
   expect(await identities()).toEqual(before);
   expect((await pool.query("SELECT count(*)::int n FROM public.approval_requests WHERE status='approved'")).rows[0].n).toBe(0);
+  // Synthetic signed receipt models the separately exercised Owner OTP route.
+  // This fixture is isolated PostgreSQL only; no real grant is written here.
+  process.env.SESSION_SECRET="bayu-isolated-qa-session-secret-long-enough-000000";
+  const otp=(await pool.query(`INSERT INTO public.bizportal_email_otp_codes(email,purpose,code_hash,verified_at)
+    VALUES('qa-owner@example.invalid',$1,NULL,clock_timestamp()) RETURNING id::text,
+    to_char(verified_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS verified_at,
+    to_char((verified_at+interval '30 minutes') AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS expires_at`,
+    [row[0].metadata.ownerOtpPurpose])).rows[0];
+  const grantMeta={purpose:"sc-bayu-80-finance-delegation-grant-v1",proposalId:proposal.proposalId,requestId:body.requestId,
+    contextDigest:proposal.contextDigest,snapshotDigest:digest,revision:process.env.SC_DEV_REVISION,
+    delegateSportCenterId:"9020",delegateGlobalId:"9020",scope:"DEV_CASE_80_ONLY",permission:"ACCOUNTING_DRAFT_ASSESSMENT_ONLY",
+    otpEvidenceId:otp.id,otpPurpose:row[0].metadata.ownerOtpPurpose,verifiedAt:otp.verified_at,expiresAt:otp.expires_at,
+    grantActive:true,ownerOtpVerified:true,financePostingAllowed:false,executionAllowed:false};
+  const signed={...grantMeta,proofSignature:bayuDelegationProof(grantMeta,"qa-owner@example.invalid")};
+  const grantId=String((await pool.query(`INSERT INTO public.approval_requests(company_id,module,doc_type,doc_id,doc_number,requested_by,status,
+    approved_by,approved_at,approver_role,approval_type,metadata,decided_by,decided_at)
+    VALUES(1,'sport_center','bayu_historical_finance_delegation_grant',80,'QA','qa-owner@example.invalid','approved','qa-owner@example.invalid',$1::timestamptz,
+    'owner','signed_email_otp',$2::jsonb,'qa-owner@example.invalid',$1::timestamptz) RETURNING id`,[otp.verified_at,JSON.stringify(signed)])).rows[0].id);
+  const assess=()=>request(app).post(root+"finance-assessment").set("x-test-role","admin").set("x-test-user","9020")
+    .send({requestId:body.requestId,snapshotDigest:digest,decision:"ACCEPT_ACCOUNTING_DRAFT",postingDate:"2026-09-08",reason:"QA signed case-specific review."});
+  await pool.query("UPDATE public.approval_requests SET metadata=jsonb_set(metadata,'{proofSignature}',to_jsonb($1::text)) WHERE id=$2",["a".repeat(64),grantId]);
+  try{expect((await assess()).status).toBe(403)}
+  finally{await pool.query("UPDATE public.approval_requests SET metadata=$1::jsonb WHERE id=$2",[JSON.stringify(signed),grantId])}
+  // Even a correctly signed grant may not confer new authority after 30 minutes.
+  const expired=(await pool.query(`UPDATE public.bizportal_email_otp_codes SET verified_at=clock_timestamp()-interval '31 minutes' WHERE id=$1 RETURNING
+    to_char(verified_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at,
+    to_char((verified_at+interval '30 minutes') AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS expires`,[otp.id])).rows[0];
+  const expiredMeta={...grantMeta,verifiedAt:expired.at,expiresAt:expired.expires};
+  await pool.query("UPDATE public.approval_requests SET approved_at=$1::timestamptz,decided_at=$1::timestamptz,metadata=$2::jsonb WHERE id=$3",
+    [expired.at,JSON.stringify({...expiredMeta,proofSignature:bayuDelegationProof(expiredMeta,"qa-owner@example.invalid")}),grantId]);
+  try{expect((await assess()).status).toBe(403)}
+  finally{
+    await pool.query("UPDATE public.bizportal_email_otp_codes SET verified_at=$1::timestamptz WHERE id=$2",[otp.verified_at,otp.id]);
+    await pool.query("UPDATE public.approval_requests SET approved_at=$1::timestamptz,decided_at=$1::timestamptz,metadata=$2::jsonb WHERE id=$3",[otp.verified_at,JSON.stringify(signed),grantId]);
+  }
+  const assessed=await assess();
+  expect(assessed.status).toBe(201);
+  expect(assessed.body).toMatchObject({status:"reviewed",executionAllowed:false,financePostingAllowed:false,ownerOtpVerified:false});
+  const readiness=()=>request(app).get(root+"authorization-readiness").set("x-test-role","admin").set("x-test-user","9001");
+  expect((await readiness()).body).toMatchObject({status:"ACCOUNTING_DRAFT_BOUND_NO_RELEASE",executionAllowed:false,otpIssuanceAllowed:false});
+  expect((await assess()).status).toBe(409);
+  await pool.query("UPDATE public.users SET is_active=false WHERE id=9020");
+  try{expect((await readiness()).body).toMatchObject({status:"FINANCE_AUTHORITY_CHANGED",executionAllowed:false})}
+  finally{await pool.query("UPDATE public.users SET is_active=true WHERE id=9020")}
+  expect(await identities()).toEqual(before);
  }finally{
   for(const k of keys){if(saved[k]===undefined)delete process.env[k];else process.env[k]=saved[k];}
-  await pool.query("DELETE FROM public.approval_requests; UPDATE sport_center.users SET role='owner' WHERE id=9001; DELETE FROM sport_center.users WHERE id=9020; DELETE FROM public.users WHERE id=9020");
+  await pool.query("DELETE FROM public.approval_requests; DELETE FROM public.bizportal_email_otp_codes; UPDATE sport_center.users SET role='owner' WHERE id=9001; DELETE FROM sport_center.users WHERE id=9020; DELETE FROM public.users WHERE id=9020");
  }
 },25000);
