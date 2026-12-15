@@ -5,6 +5,8 @@
  * Sport Center API specification
  * OpenAPI spec version: 0.1.0
  */
+import type { MembershipPaymentBookingLinkStatus } from './membershipPaymentBookingLinkStatus';
+import type { MembershipPaymentCanonicalLinkStatus } from './membershipPaymentCanonicalLinkStatus';
 import type { MembershipPaymentStatus } from './membershipPaymentStatus';
 
 export interface MembershipPayment {
@@ -23,6 +25,34 @@ export interface MembershipPayment {
   submittedAt?: string | null;
   /** @nullable */
   confirmedAt?: string | null;
+  /**
+     * Recorded membership payment date; not inferred from confirmation or period.
+     * @nullable
+     */
+  paymentDate?: string | null;
+  memberName?: string;
+  bookingLinkStatus?: MembershipPaymentBookingLinkStatus;
+  /** @nullable */
+  bookingId?: number | null;
+  /** @nullable */
+  orderNumber?: string | null;
+  /** @nullable */
+  bookingCustomerName?: string | null;
+  /** @nullable */
+  bookingDate?: string | null;
+  /** @nullable */
+  bookingStatus?: string | null;
+  /** @nullable */
+  facilityName?: string | null;
+  canonicalLinkStatus?: MembershipPaymentCanonicalLinkStatus;
+  /** @nullable */
+  canonicalPaymentId?: number | null;
+  /** @nullable */
+  canonicalPaymentStatus?: string | null;
+  /** @nullable */
+  canonicalPaidAt?: string | null;
+  /** @nullable */
+  settlementStatus?: string | null;
   /** @nullable */
   mutationKey?: string | null;
   /** @nullable */

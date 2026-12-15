@@ -7,6 +7,7 @@ import {
   usersTable,
   gymMembershipsTable,
   membershipPaymentsTable,
+  paymentsTable,
   publicMembershipsTable,
   gymCheckinsTable,
   bookingsTable,
@@ -932,13 +933,71 @@ router.get("/memberships/:id/payments", adminMiddleware, async (req, res) => {
       return;
     }
 
-    const payments = await db
-      .select()
+    // One read-only query joins the exact membership-payment identity. Never
+    // infer a booking from name, amount, date, or the current member period.
+    const rows = await db
+      .select({
+        payment: membershipPaymentsTable,
+        memberName: gymMembershipsTable.name,
+        bookingId: bookingsTable.id,
+        orderNumber: bookingsTable.orderNumber,
+        bookingCustomerName: bookingsTable.customerName,
+        bookingDate: bookingsTable.bookingDate,
+        bookingStatus: bookingsTable.status,
+        facilityName: facilitiesTable.name,
+        canonicalPaymentId: paymentsTable.id,
+        canonicalPaymentStatus: paymentsTable.status,
+        canonicalPaidAt: paymentsTable.paidAt,
+        settlementStatus: paymentsTable.settlementStatus,
+      })
       .from(membershipPaymentsTable)
+      .innerJoin(gymMembershipsTable, eq(gymMembershipsTable.id, membershipPaymentsTable.membershipId))
+      .leftJoin(bookingsTable, and(
+        eq(bookingsTable.membershipPaymentId, membershipPaymentsTable.id),
+        eq(bookingsTable.membershipId, membershipPaymentsTable.membershipId),
+      ))
+      .leftJoin(facilitiesTable, eq(facilitiesTable.id, bookingsTable.facilityId))
+      .leftJoin(paymentsTable, and(
+        eq(paymentsTable.sourceMembershipPaymentId, membershipPaymentsTable.id),
+        eq(paymentsTable.bookingId, bookingsTable.id),
+      ))
       .where(eq(membershipPaymentsTable.membershipId, id))
       .orderBy(desc(membershipPaymentsTable.id));
 
-    res.json(payments.map((payment) => ({ ...payment, amount: Number(payment.amount) })));
+    // Preserve every historical payment exactly once, including missing or
+    // ambiguous links. Do not silently choose one duplicate booking/payment.
+    const grouped = new Map<number, typeof rows>();
+    for (const row of rows) {
+      const group = grouped.get(row.payment.id);
+      if (group) group.push(row);
+      else grouped.set(row.payment.id, [row]);
+    }
+    res.json([...grouped.values()].map((group) => {
+      const first = group[0]!;
+      const bookingIds = new Set(group.flatMap(row => row.bookingId == null ? [] : [row.bookingId]));
+      const bookingLinkStatus = bookingIds.size === 1 ? "linked" : bookingIds.size === 0 ? "missing" : "ambiguous";
+      const booking = bookingLinkStatus === "linked" ? group.find(row => row.bookingId != null) : undefined;
+      const canonicalIds = new Set(group.flatMap(row => row.canonicalPaymentId == null ? [] : [row.canonicalPaymentId]));
+      const canonicalLinkStatus = !booking ? "unavailable" : canonicalIds.size === 1 ? "linked" : canonicalIds.size === 0 ? "missing" : "ambiguous";
+      const canonical = canonicalLinkStatus === "linked" ? group.find(row => row.canonicalPaymentId != null) : undefined;
+      return {
+        ...first.payment,
+        amount: Number(first.payment.amount),
+        memberName: first.memberName,
+        bookingLinkStatus,
+        bookingId: booking?.bookingId ?? null,
+        orderNumber: booking?.orderNumber ?? null,
+        bookingCustomerName: booking?.bookingCustomerName ?? null,
+        bookingDate: booking?.bookingDate ?? null,
+        bookingStatus: booking?.bookingStatus ?? null,
+        facilityName: booking?.facilityName ?? null,
+        canonicalLinkStatus,
+        canonicalPaymentId: canonical?.canonicalPaymentId ?? null,
+        canonicalPaymentStatus: canonical?.canonicalPaymentStatus ?? null,
+        canonicalPaidAt: canonical?.canonicalPaidAt ?? null,
+        settlementStatus: canonical?.settlementStatus ?? null,
+      };
+    }));
   } catch (err) {
     req.log.error({ err }, "List membership payments error");
     res.status(500).json({ error: "Internal server error" });

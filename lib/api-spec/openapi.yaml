@@ -4362,6 +4362,37 @@ components:
           type: ["string", "null"]
         confirmedAt:
           type: ["string", "null"]
+        paymentDate:
+          type: ["string", "null"]
+          description: Recorded membership payment date; not inferred from confirmation or period.
+        memberName:
+          type: string
+        bookingLinkStatus:
+          type: string
+          enum: [linked, missing, ambiguous]
+        bookingId:
+          type: ["integer", "null"]
+        orderNumber:
+          type: ["string", "null"]
+        bookingCustomerName:
+          type: ["string", "null"]
+        bookingDate:
+          type: ["string", "null"]
+        bookingStatus:
+          type: ["string", "null"]
+        facilityName:
+          type: ["string", "null"]
+        canonicalLinkStatus:
+          type: string
+          enum: [linked, missing, ambiguous, unavailable]
+        canonicalPaymentId:
+          type: ["integer", "null"]
+        canonicalPaymentStatus:
+          type: ["string", "null"]
+        canonicalPaidAt:
+          type: ["string", "null"]
+        settlementStatus:
+          type: ["string", "null"]
         mutationKey:
           type: ["string", "null"]
         accountingRef:
