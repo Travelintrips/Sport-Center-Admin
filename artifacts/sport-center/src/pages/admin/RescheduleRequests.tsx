@@ -33,19 +33,27 @@ export default function AdminRescheduleRequests() {
 
   const { data: requests = [], isLoading } = useQuery({
     queryKey: ["reschedule-requests"],
-    queryFn: () => fetch(`${API}/reschedule-requests`, { headers: authHeaders() }).then(r => r.json()),
+    queryFn: async () => {
+      const r = await fetch(`${API}/reschedule-requests`, { headers: authHeaders() });
+      if (!r.ok) throw new Error("Daftar reschedule tidak dapat dimuat");
+      return r.json();
+    },
   });
 
   const reviewMutation = useMutation({
-    mutationFn: ({ id, action }: { id: number; action: string }) =>
-      fetch(`${API}/reschedule-requests/${id}`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ action, reviewNote }) }).then(r => r.json()),
+    mutationFn: async ({ id, action }: { id: number; action: string }) => {
+      const r = await fetch(`${API}/reschedule-requests/${id}`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ action, reviewNote }) });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error ?? "Gagal memproses reschedule");
+      return data;
+    },
     onSuccess: (_, vars) => {
       qc.invalidateQueries({ queryKey: ["reschedule-requests"] });
       setSelected(null);
       setReviewNote("");
       toast({ title: vars.action === "approve" ? "Reschedule disetujui" : "Reschedule ditolak" });
     },
-    onError: () => toast({ title: "Error", description: "Gagal memproses", variant: "destructive" }),
+    onError: (error) => toast({ title: "Reschedule belum berhasil", description: error.message, variant: "destructive" }),
   });
 
   const facilityOptions = Array.from(

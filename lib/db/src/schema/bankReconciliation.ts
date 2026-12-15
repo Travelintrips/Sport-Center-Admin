@@ -18,7 +18,7 @@ export const reconMatchStatusEnum = scSchema.enum("recon_match_status", [
 ]);
 
 export const reconCandidateTypeEnum = scSchema.enum("recon_candidate_type", [
-  "payment", "order", "invoice", "expense",
+  "payment", "order", "invoice", "expense", "group_payment",
 ]);
 
 export const bankAccountBalancesTable = scSchema.table("bank_account_balances", {
