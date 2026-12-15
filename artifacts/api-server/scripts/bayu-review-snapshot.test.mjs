@@ -52,30 +52,30 @@ test('posted BizPortal entry-level tax drift invalidates fingerprint',()=>{const
 test('posted valid #46 shared journal change invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.validEntryCount=0;assert.notEqual(fingerprint(a),fingerprint(b))});
 test('posted duplicate entry count change invalidates fingerprint',()=>{const a=fixture(),b=fixture();b.publicPosting.duplicateEntryCount=0;assert.notEqual(fingerprint(a),fingerprint(b))});
 
-test('two distinct invalid posted public amounts have distinct v8 fingerprints',()=>{
+test('two distinct invalid posted public amounts have distinct v9 fingerprints',()=>{
  const a=fixture(),b=fixture();
  a.publicPosting.publicPaymentCount=0;b.publicPosting.publicPaymentCount=0;
  a.publicPosting.publicPaymentActual.amount='300001';
  b.publicPosting.publicPaymentActual.amount='300002';
  assert.notEqual(fingerprint(a),fingerprint(b));
 });
-test('different invalid public status strings change v8 fingerprint despite same failed count',()=>{
+test('different invalid public status strings change v9 fingerprint despite same failed count',()=>{
  const a=fixture(),b=fixture();
  a.publicPosting.duplicateEntryCount=0;b.publicPosting.duplicateEntryCount=0;
  a.publicPosting.duplicateEntryActual.status='voided';
  b.publicPosting.duplicateEntryActual.status='pending';
  assert.notEqual(fingerprint(a),fingerprint(b));
 });
-test('valid companion entry actual reversal flag changes v8 review hash',()=>{
+test('valid companion entry actual reversal flag changes v9 review hash',()=>{
  const a=fixture(),b=fixture();b.publicPosting.validEntryActual.isReversed=true;
  assert.notEqual(fingerprint(a),fingerprint(b));
 });
 
-test('latest valid renewal and current member period are bound to v8',()=>{
+test('latest valid renewal and current member period are bound to v9',()=>{
  const a=fixture(),b=fixture();b.historyRows[0].period_end='2027-01-12';assert.notEqual(fingerprint(a),fingerprint(b));
  const c=fixture();c.currentMembership.status='expired';assert.notEqual(fingerprint(a),fingerprint(c));
 });
-test('legacy NULL date and actual October booking date are bound to v8',()=>{
+test('legacy NULL date and actual October booking date are bound to v9',()=>{
  const a=fixture(),b=fixture();b.historyRows[1].payment_date='2026-10-05';assert.notEqual(fingerprint(a),fingerprint(b));
  const c=fixture();c.historyRows[1].booking_date='2026-10-09';assert.notEqual(fingerprint(a),fingerprint(c));
 });

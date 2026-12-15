@@ -1181,7 +1181,13 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       existingPublicOffsets:check.public_draft_offsets??null,
       existingPublicTaxOffsets:check.public_draft_tax_offsets??null,
     };
-    const accountingDraft=buildBayuAccountingDraft(accountingDraftEvidence);
+    const accountingDraftBase=buildBayuAccountingDraft(accountingDraftEvidence);
+    const accountingDraft={
+      ...accountingDraftBase,
+      requestedPostingDate:postingPeriodImpact.requestedPostingDate,
+      postingDate:accountingDraftBase.sourceExact?postingPeriodImpact.selectedDraftPostingDate:null,
+      postingDateApprovedForExecution:false,
+    };
     const blockers:string[]=[];
     blockers.push(accountingDraft.status==='EXACT_DRAFT_FINANCE_REVIEW_REQUIRED'
       ?'ACCOUNTING_DRAFT_FINANCE_TAX_REVIEW_REQUIRED':accountingDraft.status);
@@ -1269,7 +1275,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     });
       return {
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
-      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v8", reportingImpact, postingPeriodImpact, accountingDraft,
+      decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v9", reportingImpact, postingPeriodImpact, accountingDraft,
       correctionPreview, correctionPreviewIsExecutable:false,
       sourceState:sourceReady&&currentMembershipExact?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
       currentMembership, currentMembershipMustBePreserved:true,

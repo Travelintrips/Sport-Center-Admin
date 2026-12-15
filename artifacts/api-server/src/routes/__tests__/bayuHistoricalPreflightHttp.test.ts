@@ -99,10 +99,13 @@ test("Owner receives a read-only NO_GO with exact source and fingerprint",async(
  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  expect(r.status).toBe(200);expect(r.body.readOnly).toBe(true);
  expect(r.body.decision).toBe("NO_GO");expect(r.body.reviewFingerprint).toMatch(/^[a-f0-9]{64}$/);
- expect(r.body.reviewFingerprintVersion).toBe("v8");
+ expect(r.body.reviewFingerprintVersion).toBe("v9");
  expect(r.body.reportingImpact.status).toBe("DOUBLE_OFFSET_RISK");
  expect(r.body.postingPeriodImpact.status).toBe("NO_CLOSINGS_OBSERVED_FINANCE_REVIEW_REQUIRED");
- expect(r.body.postingPeriodImpact.dateSelected).toBe(false);
+ expect(r.body.postingPeriodImpact.dateSelected).toBe(true);
+ expect(r.body.postingPeriodImpact.selectedDraftPostingDate).toBe("2026-09-08");
+ expect(r.body.accountingDraft.postingDate).toBe("2026-09-08");
+ expect(r.body.accountingDraft.postingDateApprovedForExecution).toBe(false);
  expect(r.body.accountingDraft.status).toBe("EXACT_DRAFT_FINANCE_REVIEW_REQUIRED");
  expect(r.body.accountingDraft.draft.roundingDifference).toBe("0.27");
  expect(r.body.accountingDraft.executable).toBe(false);

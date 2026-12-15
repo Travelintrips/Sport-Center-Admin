@@ -23,7 +23,7 @@ export function bayuEvidenceFingerprint(rows) {
     return result;
   };
   const canonical={
-    case:'SC-BAYU-80-20261214-v8',
+    case:'SC-BAYU-80-20261214-v9',
     membershipId:integer(rows.membershipId,'membershipId'),
     currentMembership:actualRow(rows.currentMembership,['id','start','end','status']),
     // Include all current payment rows, not only the correction targets. A
