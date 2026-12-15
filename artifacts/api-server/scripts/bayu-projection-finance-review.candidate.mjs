@@ -1,4 +1,4 @@
-// Candidate review contract only. Not imported by active HTTP/OTP routes.
+// Candidate review contract only. No decision, OTP or posting authority.
 // Caller must obtain the parent snapshot and source rows server-side in a
 // single authorized read-only snapshot. A digest is not an approval receipt.
 import {createHash} from 'node:crypto';
@@ -42,8 +42,8 @@ export function buildBayuProjectionFinanceReviewCandidate({baseSnapshot,evidence
  if(!plan.draft)return hold(plan.status);
  // Bind the known catalog, not just amounts. New definitions need separate
  // review, and disabled or missing triggers must never qualify.
- const catalog=pick(projectionCatalog,['projectorHash','projectorEnabled','mirrorSyncHash','mirrorSyncEnabled']);
- if(!catalog||catalog.projectorHash!=='de12fb2b61680f63b35c96235b822d84'||catalog.projectorEnabled!=='O'||catalog.mirrorSyncHash!=='020899e0125cb64c75c82e2481894e7a'||catalog.mirrorSyncEnabled!=='O')return hold('PROJECTION_CATALOG_REVIEW_REQUIRED');
+ const catalog=pick(projectionCatalog,['projectorHash','projectorTriggerHash','projectorEnabled','mirrorSyncHash','mirrorSyncTriggerHash','mirrorSyncEnabled']);
+ if(!catalog||catalog.projectorHash!=='de12fb2b61680f63b35c96235b822d84'||catalog.projectorTriggerHash!=='53d44893599b0d88a8c1c02a8547f812'||catalog.projectorEnabled!=='O'||catalog.mirrorSyncHash!=='020899e0125cb64c75c82e2481894e7a'||catalog.mirrorSyncTriggerHash!=='bb493af8f882ecab790ef8e633cacb4f'||catalog.mirrorSyncEnabled!=='O')return hold('PROJECTION_CATALOG_REVIEW_REQUIRED');
  const payload={purpose,version,caseId:baseSnapshot.caseId,parentSnapshotVersion:'v9',parentSnapshotDigest:baseSnapshot.reviewFingerprint,companyId:1,postingDate:'2026-09-08',evidence:observed,catalog,draft:plan.draft};
  return {...hold('PROJECTION_DRAFT_READY_FOR_INDEPENDENT_REVIEW_ONLY'),parentSnapshotDigest:baseSnapshot.reviewFingerprint,candidateDigest:sha256(payload),draft:{...plan.draft,requestedPostingDate:'2026-09-08'},requiredDecisions:['DUPLICATE_NO_BANK_OUTFLOW','TAX_TREATMENT_AND_HISTORICAL_POSTING_PERIOD','AUTHORIZED_MIRROR_REVIEW_FINALIZATION','REPORT_PAIR_RECONCILIATION','DISTINCT_HISTORICAL_FLEET_PROJECTION_REVERSAL'],freshVersionedReviewRequired:true};
 }

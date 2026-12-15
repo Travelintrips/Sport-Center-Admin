@@ -33,7 +33,8 @@ import { downloadFromStorageUrl } from "../lib/supabaseStorage";
 import { uploadFile, BUCKETS } from "../lib/storage";
 import { isWithinGymGracePeriod, resolveGymRenewalStart } from "../services/gymMembershipEntitlement";
 import { x904PaymentConfirmedEventKey } from "../services/x904AutomationDecision";
-import { bayuFinanceReviewRequestEnabled } from "../lib/bayuFinanceReviewRequestEnvironment";
+import { bayuFinanceReviewRequestEnabled, bayuProjectionReviewPreviewEnabled } from "../lib/bayuFinanceReviewRequestEnvironment";
+import { readBayuProjectionReviewPreview } from "../lib/bayuProjectionReviewPreview";
 import { verifyBayuDelegationProof } from "../lib/bayuFinanceDelegationProof";
 import { normalizeBayuReviewDevDsn } from "../lib/bayuDelegationDevDsn";
 import { buildBayuAccountingDraft } from "../../scripts/bayu-accounting-draft.mjs";
@@ -1380,6 +1381,44 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
   } catch(err) {
     req.log.error({err},"Historical gym correction preflight unavailable");
     res.status(503).json({code:"HISTORICAL_CORRECTION_PREFLIGHT_UNAVAILABLE"});
+  }
+});
+
+// Dedicated, disabled-by-default DEV preview. The existing staging path
+// allowlist is unchanged. Only the linked case Owner can inspect this new
+// source evidence; the legacy review, assessment, delegation and OTP inputs
+// keep their existing versions and can never consume this candidate digest.
+router.get("/memberships/:id/historical-correction-projection-review-preview", adminMiddleware, async (req,res)=>{
+  res.setHeader("Cache-Control","no-store");
+  if (!bayuProjectionReviewPreviewEnabled()) {
+    res.status(404).json({code:"BAYU_PROJECTION_PREVIEW_DISABLED"});return;
+  }
+  const session=(req as any).user;
+  if (!["owner","admin"].includes(session?.role) || !Number.isSafeInteger(session.userId) || session.userId<=0) {
+    res.status(403).json({code:"BAYU_PROJECTION_PREVIEW_OWNER_REQUIRED"});return;
+  }
+  if (req.params.id!=="80") {
+    res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"});return;
+  }
+  try {
+    const result=await bayuReviewTransaction(async(tx)=>{
+      await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+      const owners=await tx.execute(sql`
+        SELECT s.id FROM sport_center.users s JOIN public.users p ON lower(btrim(s.email))=lower(btrim(p.email))
+        WHERE s.id=${session.userId} AND s.role::text=${session.role} AND s.role::text IN ('owner','admin')
+          AND lower(coalesce(s.account_status,''))='active'
+          AND p.role='super_admin' AND p.system_role='super_admin' AND p.is_active IS TRUE
+          AND lower(coalesce(p.status,''))='active' AND p.company_id IS NULL LIMIT 2
+      `);
+      if (owners.rows.length!==1) return null;
+      const snapshot=await readBayuHistoricalSnapshot(tx);
+      return readBayuProjectionReviewPreview(tx,snapshot);
+    },true);
+    if (result===null) {res.status(403).json({code:"BAYU_PROJECTION_PREVIEW_LINKED_OWNER_REQUIRED"});return;}
+    res.json(result);
+  } catch(err) {
+    req.log.error({code:"BAYU_PROJECTION_PREVIEW_UNAVAILABLE"},"Projection review preview unavailable");
+    res.status(503).json({code:"BAYU_PROJECTION_PREVIEW_UNAVAILABLE"});
   }
 });
 

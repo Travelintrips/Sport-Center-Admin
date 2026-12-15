@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@jest/globals";
-import { bayuFinanceReviewRequestEnabled } from "./bayuFinanceReviewRequestEnvironment";
+import { bayuFinanceReviewRequestEnabled, bayuProjectionReviewPreviewEnabled } from "./bayuFinanceReviewRequestEnvironment";
 import {
   assertDevStagingEnvironment,
   DEV_DISABLED_FLAGS,
@@ -161,5 +161,20 @@ describe("Bayu review submission only", () => {
     expect(bayuFinanceReviewRequestEnabled({...enabled,SUPABASE_DATABASE_URL:"postgresql://prod.invalid/postgres"})).toBe(false);
     expect(bayuFinanceReviewRequestEnabled({...enabled,SUPABASE_DATABASE_URL_DEV:"postgresql://qa:qa@wrong.invalid/postgres"})).toBe(false);
     expect(bayuFinanceReviewRequestEnabled({...enabled,ALLOW_DEV_ON_PROD_DB:"true"})).toBe(false);
+  });
+});
+
+
+describe("Bayu read-only projection review preview",()=>{
+  it("requires both explicit DEV options and still cannot cross the staging boundary",()=>{
+    const env=environment();
+    expect(bayuProjectionReviewPreviewEnabled(env)).toBe(false);
+    expect(bayuProjectionReviewPreviewEnabled({...env,BAYU_PROJECTION_REVIEW_PREVIEW_DEV_ENABLED:"true"})).toBe(false);
+    const enabled={...env,BAYU_PROJECTION_REVIEW_PREVIEW_DEV_ENABLED:"true",BAYU_FINANCE_REVIEW_REQUEST_DEV_ENABLED:"true"};
+    expect(bayuProjectionReviewPreviewEnabled(enabled)).toBe(true);
+    expect(bayuProjectionReviewPreviewEnabled({...enabled,NODE_ENV:"production"})).toBe(false);
+    expect(bayuProjectionReviewPreviewEnabled({...enabled,APP_ENV:"production"})).toBe(false);
+    expect(bayuProjectionReviewPreviewEnabled({...enabled,SUPABASE_DATABASE_URL:"postgresql://prod.invalid/postgres"})).toBe(false);
+    expect(isAllowedDevStagingRequest("GET","/api/memberships/80/historical-correction-projection-review-preview")).toBe(false);
   });
 });

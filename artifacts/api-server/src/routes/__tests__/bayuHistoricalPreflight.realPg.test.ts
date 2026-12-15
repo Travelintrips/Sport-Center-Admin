@@ -3,6 +3,7 @@ import express from "express";
 import request from "supertest";
 import { Pool } from "pg";
 import { PgDialect } from "drizzle-orm/pg-core";
+import { readFileSync } from "node:fs";
 import { bayuDelegationProof } from "../../lib/bayuFinanceDelegationProof";
 
 const uri=new URL(process.env.BAYU_PREFLIGHT_REALPG_TEST_URL??"postgresql://invalid:invalid@invalid.invalid/invalid");
@@ -64,14 +65,18 @@ const bayuSourceReadScopes: ReadonlyArray<readonly [string,string,string]> = [
   ],
   [
     "public.accounting_entries",
-    "id,journal_id,source_id,status,total_debit,total_credit,is_voided,is_reversed,voided_at,date,company_id,branch_id,division_id,source_module,source,previous_entry_id",
-    "id IN (33443,33462) OR (source::text='historical_duplicate_reversal' AND source_id IN (33443,33462)) OR previous_entry_id IN (33443,33462)"
+    "id,journal_id,source_id,status,total_debit,total_credit,is_voided,is_reversed,voided_at,date,company_id,branch_id,division_id,source_module,source,previous_entry_id,entry_number,void_entry_id",
+    "company_id=1 AND (id IN (33443,33462) OR (source::text='historical_duplicate_reversal' AND source_id IN (33443,33462)) OR previous_entry_id IN (33443,33462))"
   ],
   [
     "public.accounting_entry_lines",
-    "id,entry_id,account_id,debit,credit",
-    "entry_id IN (33443,33462)"
+    "id,entry_id,account_id,debit,credit,company_id",
+    "company_id=1 AND entry_id IN (33443,33462)"
   ],
+  ["sport_center.users","id,email,role,account_status","id=9001"],
+  ["public.users","id,email,role,system_role,is_active,status,company_id","id=9002"],
+  ["public.fleet_ledger_entries","id,company_id,account_id,debit,credit,source_type,source_id,source_ref,ledger_date,period,is_voided",
+    "company_id=1 AND ((source_type='sport_center_payment' AND source_id IN(530,540)) OR (source_type='historical_duplicate_reversal' AND source_id IN(33443,33462)) OR EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.id IN(33443,33462) AND e.company_id=1 AND e.entry_number=fleet_ledger_entries.source_ref))"],
   [
     "public.financial_periods",
     "company_id,year,month,is_closed",
@@ -117,6 +122,7 @@ let scopedSourceRead=false;
 let queried=0;
 let writeAttempted=false;
 let reviewRequestEnabled=false;
+let projectionPreviewEnabled=false;
 let lastTransactionWasReadOnly=false;
 const txMock=jest.fn(async (fn:(tx:any)=>Promise<unknown>)=>{
  const client=await pool.connect();
@@ -146,7 +152,7 @@ jest.unstable_mockModule("@workspace/db",()=>Object.fromEntries([
 jest.unstable_mockModule("../../lib/auth",()=>({
  adminMiddleware:(req:any,_res:any,next:any)=>{req.user={role:String(req.headers["x-test-role"]||"anonymous"),userId:Number(req.headers["x-test-user"]||9001)};next();}
 }));
-jest.unstable_mockModule("../../lib/bayuFinanceReviewRequestEnvironment",()=>({bayuFinanceReviewRequestEnabled:()=>reviewRequestEnabled}));
+jest.unstable_mockModule("../../lib/bayuFinanceReviewRequestEnvironment",()=>({bayuFinanceReviewRequestEnabled:()=>reviewRequestEnabled,bayuProjectionReviewPreviewEnabled:()=>reviewRequestEnabled&&projectionPreviewEnabled}));
 jest.unstable_mockModule("../../lib/bizportalSync",()=>({syncMembershipToBizportal:jest.fn(),syncBookingToBizportal:jest.fn(),pushMembershipPaymentAsBankMutation:jest.fn()}));
 jest.unstable_mockModule("../../lib/rekapPemakaian",()=>({sendRekapPemakaianToAdmin:jest.fn()}));
 jest.unstable_mockModule("../../lib/notifications",()=>({notifyMembershipPaymentProofUploaded:jest.fn()}));
@@ -241,6 +247,21 @@ beforeAll(async()=>{
    ADD COLUMN date date DEFAULT '2026-09-08', ADD COLUMN company_id integer DEFAULT 1,
    ADD COLUMN branch_id integer, ADD COLUMN division_id integer, ADD COLUMN source_module text,
    ADD COLUMN source text DEFAULT 'sport_center_payment', ADD COLUMN previous_entry_id integer;
+ ALTER TABLE public.accounting_entries ADD COLUMN entry_number text, ADD COLUMN void_entry_id integer;
+ UPDATE public.accounting_entries SET entry_number='QA'||id::text;
+ ALTER TABLE public.accounting_entry_lines ADD COLUMN company_id integer DEFAULT 1;
+ CREATE TABLE public.fleet_ledger_entries(id bigint PRIMARY KEY,company_id integer,account_id integer,debit numeric,credit numeric,
+   source_type text,source_id integer,source_ref text,ledger_date date,period text,is_voided boolean);
+ INSERT INTO public.fleet_ledger_entries VALUES
+   (200,1,49098,300000,0,'sport_center_payment',530,'QA33443','2026-09-08','2026-09',false),
+   (201,1,72354,0,270270,'sport_center_payment',530,'QA33443','2026-09-08','2026-09',false),
+   (202,1,49109,0,29730,'sport_center_payment',530,'QA33443','2026-09-08','2026-09',false),
+   (203,1,49098,300000,0,'sport_center_payment',540,'QA33462','2026-09-08','2026-09',false),
+   (204,1,72354,0,270270,'sport_center_payment',540,'QA33462','2026-09-08','2026-09',false),
+   (205,1,49109,0,29730,'sport_center_payment',540,'QA33462','2026-09-08','2026-09',false),
+   (206,2,49098,300000,0,'sport_center_payment',530,'QA33443','2026-09-08','2026-09',false),
+   (207,1,49098,300000,0,'sport_center_payment',999,'QA-OTHER','2026-09-08','2026-09',false);
+
  CREATE TABLE sport_center.accounting_journal_lines(id integer PRIMARY KEY,journal_id integer,line_type text,
    account_code text,account_name text,amount numeric);
  INSERT INTO sport_center.accounting_journal_lines VALUES
@@ -294,12 +315,12 @@ afterAll(async()=>{
   // In particular, a rejected nonempty database must survive unchanged.
   if(fixtureOwned){
     await pool.query("DROP SCHEMA sport_center CASCADE");
-    await pool.query("DROP TABLE public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings,public.gl_tax_lines,public.users,public.approval_requests,public.user_allowed_companies,public.bizportal_email_otp_codes");
+    await pool.query("DROP TABLE public.fleet_ledger_entries,public.accounting_entry_lines,public.accounting_entries,public.accounting_payments,public.sport_payments,public.financial_periods,public.accounting_period_locks,public.financial_closings,public.gl_tax_lines,public.users,public.approval_requests,public.user_allowed_companies,public.bizportal_email_otp_codes");
     await pool.query("REVOKE USAGE ON SCHEMA public FROM bayu_source_read_qa; DROP ROLE bayu_source_read_qa");
   }
  }finally{await pool.end()}
 },10000);
-beforeEach(()=>{scopedSourceRead=false;reviewRequestEnabled=false;queried=0;writeAttempted=false;lastTransactionWasReadOnly=false;txMock.mockClear()});
+beforeEach(()=>{scopedSourceRead=false;reviewRequestEnabled=false;projectionPreviewEnabled=false;queried=0;writeAttempted=false;lastTransactionWasReadOnly=false;txMock.mockClear()});
 test("case-scoped PostgreSQL source access preserves all snapshot checks and excludes unrelated records",async()=>{
  const url="/memberships/80/historical-correction-preflight";
  const preflight=()=>request(app).get(url).set("x-test-role","owner");
@@ -802,3 +823,73 @@ test("DEV case delegation proposal preserves existing Admin role and grants no a
   await pool.query("DELETE FROM public.approval_requests; DELETE FROM public.bizportal_email_otp_codes; UPDATE sport_center.users SET role='owner' WHERE id=9001; DELETE FROM sport_center.users WHERE id=9020; DELETE FROM public.users WHERE id=9020");
  }
 },25000);
+
+
+test("DEV projection preview uses scoped source and actual trigger definitions; no v9 receipt or writes",async()=>{
+ const path="/memberships/80/historical-correction-projection-review-preview";
+ const get=(role="owner",user=9001,url=path)=>request(app).get(url).set("x-test-role",role).set("x-test-user",String(user));
+ expect((await get()).status).toBe(404);expect(queried).toBe(0);
+ reviewRequestEnabled=true;
+ expect((await get()).status).toBe(404);expect(queried).toBe(0);
+ projectionPreviewEnabled=true;
+ expect((await get("finance")).status).toBe(403);expect(queried).toBe(0);
+ expect((await get("owner",9001,path.replace("/80/","/81/"))).status).toBe(404);expect(queried).toBe(0);
+ scopedSourceRead=true;
+ expect((await get("owner",9999)).status).toBe(403);
+ const sourceFunction=(file:URL,name:string)=>{
+  const text=readFileSync(file,"utf8");const start=text.indexOf("CREATE OR REPLACE FUNCTION public."+name+"()");
+  if(start<0)throw Error("QA_FUNCTION_NOT_FOUND");
+  const open=text.indexOf("$function$",start),end=text.indexOf("$function$",open+10);
+  if(open<0||end<0)throw Error("QA_FUNCTION_BODY_NOT_FOUND");return text.slice(start,end+10)+";";
+ };
+ const fixture=async()=>(await pool.query(`SELECT
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM public.fleet_ledger_entries x) fleet,
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM public.accounting_entries x) headers,
+   (SELECT jsonb_agg(to_jsonb(x) ORDER BY id) FROM public.accounting_entry_lines x) lines,
+   (SELECT count(*)::int FROM public.approval_requests) approvals,
+   (SELECT count(*)::int FROM public.bizportal_email_otp_codes) otps`)).rows[0];
+ const before=await fixture();
+ try{
+  const missing=await get();expect(missing.status).toBe(200);expect(missing.body.status).toBe("PROJECTION_CATALOG_REVIEW_REQUIRED");
+  expect(missing.body.candidateDigest).toBeNull();
+  // Catalog-only copies in the disposable fixture. These triggers are not
+  // fired by the read-only route or by the Fleet witness edits below.
+  await pool.query(sourceFunction(new URL("./fixtures/refundAccounting.fixture.sql",import.meta.url),"fn_sync_entry_line_to_ledger"));
+  await pool.query(sourceFunction(new URL("../../../scripts/bayu-mirror-sync-captured.qa.sql",import.meta.url),"sync_sport_payment_to_accounting"));
+  await pool.query(`CREATE TRIGGER trg_sync_entry_line_to_ledger AFTER INSERT ON public.accounting_entry_lines FOR EACH ROW EXECUTE FUNCTION public.fn_sync_entry_line_to_ledger();
+    CREATE TRIGGER trg_sync_sport_payment_to_accounting AFTER INSERT OR UPDATE ON public.sport_payments FOR EACH ROW EXECUTE FUNCTION public.sync_sport_payment_to_accounting()`);
+  const exact=await get();expect(exact.status).toBe(200);
+  expect(exact.body).toMatchObject({status:"PROJECTION_DRAFT_READY_FOR_INDEPENDENT_REVIEW_ONLY",version:"v10-candidate",decision:"NO_GO",readOnly:true,executionAllowed:false,ownerOtpIssuanceEnabled:false,financeDecisionVerified:false,postingDateApprovedForExecution:false});
+  expect(exact.body.candidateDigest).toMatch(/^[a-f0-9]{64}$/);
+  expect(exact.body.candidateDigest).not.toBe(exact.body.parentSnapshotDigest);
+  expect(lastTransactionWasReadOnly).toBe(true);
+  expect(exact.body.draft.historicalFleetLines.find((l:any)=>l.credit==="300000.00").accountId).toBe(49098);
+  expect(exact.body.draft.publicLines.find((l:any)=>l.credit==="300000.00").accountId).toBe(75590);
+  expect(await fixture()).toEqual(before);
+  const legacy=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
+  expect(legacy.body.reviewFingerprint).toBe(exact.body.parentSnapshotDigest);
+  const stale=await request(app).post("/memberships/80/historical-correction-review-request").set("x-test-role","owner").send({snapshotDigest:exact.body.candidateDigest});
+  expect(stale.status).toBe(409);expect(stale.body.code).toBe("BAYU_REVIEW_SNAPSHOT_CHANGED");
+  expect(await fixture()).toEqual(before);
+  await pool.query("UPDATE public.fleet_ledger_entries SET id=99999 WHERE id=200");
+  try {const changed=await get();expect(changed.body.candidateDigest).not.toBe(exact.body.candidateDigest);expect(changed.body.parentSnapshotDigest).toBe(exact.body.parentSnapshotDigest)}
+  finally{await pool.query("UPDATE public.fleet_ledger_entries SET id=200 WHERE id=99999")}
+  await pool.query("UPDATE public.fleet_ledger_entries SET is_voided=true WHERE id=200");
+  try{const drift=await get();expect(drift.body.candidateDigest).toBeNull();expect(drift.body.status).toBe("HISTORICAL_FLEET_SOURCE_DRIFT")}
+  finally{await pool.query("UPDATE public.fleet_ledger_entries SET is_voided=false WHERE id=200")}
+  await pool.query("ALTER TABLE public.accounting_entry_lines DISABLE TRIGGER trg_sync_entry_line_to_ledger");
+  try{expect((await get()).body.status).toBe("PROJECTION_CATALOG_REVIEW_REQUIRED")}
+  finally{await pool.query("ALTER TABLE public.accounting_entry_lines ENABLE TRIGGER trg_sync_entry_line_to_ledger")}
+  const grantColumns="id,company_id,account_id,debit,credit,source_type,source_id,source_ref,ledger_date,period,is_voided";
+  await pool.query(`REVOKE SELECT (${grantColumns}) ON public.fleet_ledger_entries FROM bayu_source_read_qa`);
+  try{const denied=await get();expect(denied.status).toBe(503);expect(denied.body.code).toBe("BAYU_PROJECTION_PREVIEW_UNAVAILABLE");expect(denied.body.candidateDigest).toBeUndefined()}
+  finally{await pool.query(`GRANT SELECT (${grantColumns}) ON public.fleet_ledger_entries TO bayu_source_read_qa`)}
+  expect(writeAttempted).toBe(false);expect(await fixture()).toEqual(before);
+  console.log("PASS_BAYU_PROJECTION_PREVIEW_ACTUAL_HTTP_SCOPED_REVIEW_ONLY");
+ }finally{
+  scopedSourceRead=false;
+  await pool.query(`DROP TRIGGER IF EXISTS trg_sync_entry_line_to_ledger ON public.accounting_entry_lines;
+    DROP TRIGGER IF EXISTS trg_sync_sport_payment_to_accounting ON public.sport_payments;
+    DROP FUNCTION IF EXISTS public.fn_sync_entry_line_to_ledger(); DROP FUNCTION IF EXISTS public.sync_sport_payment_to_accounting()`);
+ }
+},20000);

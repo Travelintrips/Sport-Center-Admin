@@ -11,3 +11,9 @@ export function bayuFinanceReviewRequestEnabled(env: NodeJS.ProcessEnv = process
     return false;
   }
 }
+
+// Preview is separate from the v9 request/assessment workflow. Both opt-ins
+// and the existing DEV checks must hold; neither enables financial execution.
+export function bayuProjectionReviewPreviewEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.BAYU_PROJECTION_REVIEW_PREVIEW_DEV_ENABLED === "true" && bayuFinanceReviewRequestEnabled(env);
+}

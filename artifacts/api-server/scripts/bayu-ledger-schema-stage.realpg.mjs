@@ -108,12 +108,13 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
     const drift=await rq(`UPDATE public.fleet_ledger_entries SET account_id=49098,account_code='1-1020-CST',account_name='QA historical clearing' WHERE company_id=1 AND source_ref IN('QA46','QA51') AND account_id=75590`);
     assert.equal(drift.rowCount,2);
     const source=await readHistoricalEvidence(rq);
-    const cats=(await rq(`SELECT p.proname,md5(pg_get_functiondef(p.oid)) hash,t.tgenabled FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE (t.tgrelid='public.accounting_entry_lines'::regclass AND p.proname='fn_sync_entry_line_to_ledger') OR (t.tgrelid='public.sport_payments'::regclass AND p.proname='sync_sport_payment_to_accounting')`)).rows;
+    await rq('ALTER TRIGGER test_ae_lines_ledger ON public.accounting_entry_lines RENAME TO trg_sync_entry_line_to_ledger');
+    const cats=(await rq(`SELECT p.proname,md5(pg_get_functiondef(p.oid)) hash,md5(pg_get_triggerdef(t.oid)) trigger_hash,t.tgenabled FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE (t.tgrelid='public.accounting_entry_lines'::regclass AND p.proname='fn_sync_entry_line_to_ledger') OR (t.tgrelid='public.sport_payments'::regclass AND p.proname='sync_sport_payment_to_accounting')`)).rows;
     assert.equal(cats.length,2);
     const projector=cats.find(c=>c.proname==='fn_sync_entry_line_to_ledger');
     const mirror=cats.find(c=>c.proname==='sync_sport_payment_to_accounting');
-    const catalog={projectorHash:projector?.hash,projectorEnabled:projector?.tgenabled,mirrorSyncHash:mirror?.hash,mirrorSyncEnabled:mirror?.tgenabled};
-    assert.deepEqual(catalog,{projectorHash:'de12fb2b61680f63b35c96235b822d84',projectorEnabled:'O',mirrorSyncHash:'020899e0125cb64c75c82e2481894e7a',mirrorSyncEnabled:'O'});
+    const catalog={projectorHash:projector?.hash,projectorTriggerHash:projector?.trigger_hash,projectorEnabled:projector?.tgenabled,mirrorSyncHash:mirror?.hash,mirrorSyncTriggerHash:mirror?.trigger_hash,mirrorSyncEnabled:mirror?.tgenabled};
+    assert.deepEqual(catalog,{projectorHash:'de12fb2b61680f63b35c96235b822d84',projectorTriggerHash:'53d44893599b0d88a8c1c02a8547f812',projectorEnabled:'O',mirrorSyncHash:'020899e0125cb64c75c82e2481894e7a',mirrorSyncTriggerHash:'bb493af8f882ecab790ef8e633cacb4f',mirrorSyncEnabled:'O'});
     const digest='a'.repeat(64);
     const baseSnapshot={caseId:'SC-BAYU-80-20261214',membershipId:80,decision:'NO_GO',readOnly:true,reviewFingerprintVersion:'v9',reviewFingerprint:digest,financeReviewHandoff:{purpose:'sc-bayu-80-historical-duplicate-finance-review-v1',status:'DRAFT_READY_FOR_FINANCE_REVIEW',snapshotVersion:'v9',snapshotDigest:digest,companyId:1,membershipId:80,duplicateMembershipPaymentId:51,duplicatePublicEntryId:33462,preservePublicEntryId:33443,originalSportCenterJournalId:1128,publicAccountingPaymentId:11628,draftPostingDate:'2026-09-08',executionAllowed:false,cashOutflowAllowed:false,novemberReceiptCreationAllowed:false}};
     const handoff=buildBayuProjectionFinanceReviewCandidate({baseSnapshot,evidence:source,projectionCatalog:catalog});
