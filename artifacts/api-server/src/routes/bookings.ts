@@ -4281,12 +4281,18 @@ export async function handleBookingCancellation(
         })
         .where(eq(bookingsTable.id, row.id));
     }
-    // An unpaid Admin Gym checkout reserves its identity before any payment.
-    // Release only that untouched reservation with the booking cancellation.
+    // Admin bookings and matched public PINs can reserve an identity before payment.
+    // Only a standalone guest checkout whose receipts were all rejected qualifies.
     // Paid, activated, commanded, member-owned or physically held identities
     // remain unchanged; this path never creates a device command or a return.
+    const guest = activeRows.length === 1 ? activeRows[0] : undefined;
+    const rejectedGuestId = guest?.source === "gym_public_guest" &&
+      guest.status === "pending_payment" && guest.groupRef == null &&
+      paymentRows.length > 0 && paymentRows.every(p => p.bookingId === guest.id && p.status === "rejected")
+      ? guest.id : null;
     const unpaidGymBookingIds = activeRows
-      .filter(row => Number(row.facilityId) === 6 && row.source === "admin" &&
+      .filter(row => Number(row.facilityId) === 6 &&
+        (row.source === "admin" || row.id === rejectedGuestId) &&
         row.membershipId == null && row.membershipPaymentId == null)
       .map(row => row.id);
     if (unpaidGymBookingIds.length) {
@@ -4296,6 +4302,8 @@ export async function handleBookingCancellation(
           AND a.device_serial='TDBD234200545' AND a.access_state='pending'
           AND ((a.identity_type='pin' AND a.verification_state='verified')
             OR (a.identity_type='card' AND a.verification_state='pending'))
+          AND (a.booking_id IS DISTINCT FROM ${rejectedGuestId}::integer
+            OR (a.identity_type='pin' AND a.identity_label='PIN:'||a.user_pin))
           AND a.payment_id IS NULL AND a.confirmed_at IS NULL
           AND a.expires_at IS NULL AND a.activated_at IS NULL
           AND NOT EXISTS (SELECT 1 FROM sport_center.x904_user_commands c
