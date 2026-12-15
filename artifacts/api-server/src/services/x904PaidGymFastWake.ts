@@ -1,4 +1,5 @@
 import { processX904NonmemberDailyAccess } from "./x904NonmemberDailyAccessWorker";
+import { processPaidVisRecoveryCycle } from "./x904PaidVisRecoveryCycle";
 import { recoverUnallocatedPaidGymVis } from "./x904GymVisitorCardReservations";
 
 /**
@@ -32,12 +33,12 @@ export async function waitForX904FastWakeIdle(): Promise<void> {
 
 export function wakeX904PaidGymAfterConfirmation(
   eligibleCommittedPayment: boolean,
-  run: () => Promise<void> = async () => {
-    await recoverUnallocatedPaidGymVis().catch(error =>
-      console.warn("[gym-vis] fast recovery failed; worker fallback remains",
-        error instanceof Error ? error.message : String(error)));
-    await processX904NonmemberDailyAccess();
-  },
+  // Process committed grants before looking for unallocated cards. The
+  // shared helper runs a second guarded pass only if it recovers a card.
+  run: () => Promise<void> = () => processPaidVisRecoveryCycle(
+    () => processX904NonmemberDailyAccess(),
+    () => recoverUnallocatedPaidGymVis(),
+  ),
 ): boolean {
   // Enable the already-tested post-commit wake by default for eligible paid Gym
   // confirmations; explicit false remains an immediate operational kill switch.
@@ -53,23 +54,18 @@ export function wakeX904PaidGymAfterConfirmation(
   running = true;
   void trackX904FastWakeTask(Promise.resolve().then(async () => {
     try {
-      // A failed first cycle must not drop a second confirmed payment that
-      // arrived while it was running. Each cycle stays inside the existing
-      // guarded worker; no direct grant or X904 command writes occur here.
-      try {
-        await run();
-      } catch (error) {
-        console.error("[x904-paid-gym-fast-wake] worker wake failed; 60s scheduler remains fallback",
-          error instanceof Error ? error.message : String(error));
-      }
-      if (rerunRequested) {
-        rerunRequested = false;
+      // One outstanding pass per burst. A handover can also arrive while
+      // the follow-up is waiting for I/O, after it has selected its grants.
+      // Only another committed event can request a pass, never an error.
+      for (;;) {
         try {
           await run();
         } catch (error) {
-          console.error("[x904-paid-gym-fast-wake] coalesced wake failed; 60s scheduler remains fallback",
+          console.error("[x904-paid-gym-fast-wake] worker wake failed; scheduled worker remains fallback",
             error instanceof Error ? error.message : String(error));
         }
+        if (!rerunRequested || process.env.GYM_X904_PAID_GYM_FAST_WAKE_ENABLED === "false") break;
+        rerunRequested = false;
       }
     } finally {
       running = false;
