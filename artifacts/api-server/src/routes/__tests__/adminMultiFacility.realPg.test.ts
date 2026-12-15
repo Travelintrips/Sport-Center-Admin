@@ -119,6 +119,11 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       ...realtime,
       broadcastAvailabilityChange: jest.fn(async () => undefined),
     }));
+    // The resync endpoint must never invoke the unrelated payment mirror startup.
+    // Fail closed if any handler under this fixture attempts it; no mirror SQL runs.
+    jest.unstable_mockModule("../../lib/paymentMirrorMigration.js", () => ({
+      assertPaymentMirrorMigrationReady: () => { throw new Error("ISOLATED_RECONCILIATION_MIRROR_OPERATION_NOT_ALLOWED"); },
+    }));
     const { default: express } = await import("express");
     const { default: supertest } = await import("supertest");
     const { default: router } = await import("../bookings.js");
