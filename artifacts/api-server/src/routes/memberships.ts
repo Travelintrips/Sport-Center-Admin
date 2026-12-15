@@ -1425,15 +1425,16 @@ router.get("/memberships/:id/historical-correction-projection-review-preview", a
 
 // Separate versioned review records; default OFF and not admitted by the
 // staging ingress. No legacy receipt/delegation, no release authority.
-for (const kind of ["request","assessment"] as const) {
+for (const kind of ["request","assessment","delegation-proposal"] as const) {
   router.post(`/memberships/:id/historical-correction-projection-review-${kind}`,adminMiddleware,async(req,res)=>{
     res.setHeader("Cache-Control","no-store");
-    if(!bayuProjectionReviewPreviewEnabled()||process.env.BAYU_PROJECTION_REVIEW_RECORD_DEV_ENABLED!=="true") {
+    if(!bayuProjectionReviewPreviewEnabled()||process.env.BAYU_PROJECTION_REVIEW_RECORD_DEV_ENABLED!=="true"||
+       (kind==="delegation-proposal"&&process.env.BAYU_PROJECTION_DELEGATION_PROPOSAL_DEV_ENABLED!=="true")) {
       res.status(404).json({code:"BAYU_PROJECTION_RECORD_DISABLED"});return;
     }
     const session=(req as any).user;
     if(!Number.isSafeInteger(session?.userId)||session.userId<=0||
-       (kind==="request"?!["owner","admin"].includes(session.role):session.role!=="finance")) {
+       (kind!=="assessment"?!["owner","admin"].includes(session.role):session.role!=="finance")) {
       res.status(403).json({code:"BAYU_PROJECTION_RECORD_ROLE_REQUIRED"});return;
     }
     if(req.params.id!=="80") {res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"});return;}

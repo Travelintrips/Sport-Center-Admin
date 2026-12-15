@@ -182,12 +182,12 @@ describe("Bayu read-only projection review preview",()=>{
 
 describe("separate loopback ingress for the Bayu projection preview",()=>{
   const path="/api/memberships/80/historical-correction-projection-review-preview";
-  const ready=()=>({...environment(),BAYU_FINANCE_REVIEW_REQUEST_DEV_ENABLED:"true",BAYU_PROJECTION_REVIEW_PREVIEW_DEV_ENABLED:"true",BAYU_PROJECTION_REVIEW_PREVIEW_INGRESS_DEV_ENABLED:"true",BAYU_PROJECTION_REVIEW_RECORD_DEV_ENABLED:"true",BAYU_REVIEW_DATABASE_URL_DEV:"postgresql://sc_bayu_review_login_dev:fixture-only@db.xssrfshdrtdfupgqwfdw.supabase.co:5432/postgres"});
+  const ready=()=>({...environment(),BAYU_FINANCE_REVIEW_REQUEST_DEV_ENABLED:"true",BAYU_PROJECTION_REVIEW_PREVIEW_DEV_ENABLED:"true",BAYU_PROJECTION_REVIEW_PREVIEW_INGRESS_DEV_ENABLED:"true",BAYU_PROJECTION_REVIEW_RECORD_DEV_ENABLED:"true",BAYU_PROJECTION_DELEGATION_PROPOSAL_DEV_ENABLED:"true",BAYU_REVIEW_DATABASE_URL_DEV:"postgresql://sc_bayu_review_login_dev:fixture-only@db.xssrfshdrtdfupgqwfdw.supabase.co:5432/postgres"});
   it("admits only the exact GET for a valid explicit DEV environment",()=>{
     expect(isAllowedDevStagingRequest("GET",path)).toBe(false);
     expect(isAllowedDevStagingRequest("GET",path,ready())).toBe(true);
     for (const method of ["HEAD","POST","PUT","PATCH","DELETE","OPTIONS"]) expect(isAllowedDevStagingRequest(method,path,ready())).toBe(false);
-    for (const url of [path+"?anything=1",path+"/",path+"/extra",path.replace("/80/","/81/"),path.replace("/80/","/%38%30/"),"/api/memberships/80/historical-correction-review-request","/api/memberships/80/historical-correction-finance-assessment","/api/memberships/80/historical-correction-authorization-readiness","/api/memberships/80/historical-correction-delegation-proposal","/api/memberships/80/historical-correction-projection-review-request","/api/memberships/80/historical-correction-projection-review-assessment"]) {
+    for (const url of [path+"?anything=1",path+"/",path+"/extra",path.replace("/80/","/81/"),path.replace("/80/","/%38%30/"),"/api/memberships/80/historical-correction-review-request","/api/memberships/80/historical-correction-finance-assessment","/api/memberships/80/historical-correction-authorization-readiness","/api/memberships/80/historical-correction-delegation-proposal","/api/memberships/80/historical-correction-projection-review-request","/api/memberships/80/historical-correction-projection-review-assessment","/api/memberships/80/historical-correction-projection-review-delegation-proposal"]) {
       expect(isAllowedDevStagingRequest("GET",url,ready())).toBe(false);
       expect(isAllowedDevStagingRequest("POST",url,ready())).toBe(false);
     }

@@ -961,6 +961,10 @@ test("DEV projection preview uses scoped source and actual trigger definitions; 
   // v10 records are entirely separate from v9, and production/staging
   // ingress remains closed. Use only temporary disposable RLS permissions.
   const recordFlag=process.env.BAYU_PROJECTION_REVIEW_RECORD_DEV_ENABLED;
+  const proposalEnvKeys=["BAYU_PROJECTION_DELEGATION_PROPOSAL_DEV_ENABLED","BAYU_FINANCE_DELEGATE_EMAIL_DEV","SC_DEV_REVISION"];
+  const proposalEnv=Object.fromEntries(proposalEnvKeys.map(k=>[k,process.env[k]]));
+  const recordProposal="/memberships/80/historical-correction-projection-review-delegation-proposal";
+
   const legacyAssessmentFlag=process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED;
   const recordReq="/memberships/80/historical-correction-projection-review-request",recordAssessment="/memberships/80/historical-correction-projection-review-assessment";
   const postRecord=(url:string,body:any,role="owner",id=9001)=>request(app).post(url).set("x-test-role",role).set("x-test-user",String(id)).send(body);
@@ -972,16 +976,21 @@ test("DEV projection preview uses scoped source and actual trigger definitions; 
    expect((await postRecord(recordReq,recordBody)).status).toBe(503); // current scoped fixture has no record access
    expect(await fixture()).toEqual(before);
    // Explicit QA-only source policy and record grants; no shared DEV change.
-   await pool.query(`INSERT INTO sport_center.users VALUES(9030,'qa-projection-finance@example.invalid','finance','active'),(9032,'qa-projection-foreign@example.invalid','finance','active');
-     INSERT INTO public.users VALUES(9031,'qa-projection-finance@example.invalid','finance','finance',true,'active',1),(9033,'qa-projection-foreign@example.invalid','finance','finance',true,'active',2);
-     ALTER POLICY fixture_case_restrictive ON sport_center.users USING (id IN(9001,9030,9032));
-     ALTER POLICY fixture_case_restrictive ON public.users USING (id IN(9002,9031,9033));
+   await pool.query(`INSERT INTO sport_center.users VALUES(9030,'qa-projection-finance@example.invalid','finance','active'),(9032,'qa-projection-foreign@example.invalid','finance','active'),(9034,'qa-projection-delegate@example.invalid','admin','active');
+     INSERT INTO public.users VALUES(9031,'qa-projection-finance@example.invalid','finance','finance',true,'active',1),(9033,'qa-projection-foreign@example.invalid','finance','finance',true,'active',2),(9035,'qa-projection-delegate@example.invalid','admin',NULL,true,'active',NULL);
+     ALTER POLICY fixture_case_restrictive ON sport_center.users USING (id IN(9001,9030,9032,9034));
+     ALTER POLICY fixture_case_restrictive ON public.users USING (id IN(9002,9031,9033,9035));
+     CREATE SCHEMA bayu_case_private_dev;
+     CREATE TABLE bayu_case_private_dev.principals(kind text PRIMARY KEY,email text,sc_id text,global_id text);
+     INSERT INTO bayu_case_private_dev.principals VALUES('owner','qa-owner@example.invalid','9001','9002'),('reviewer','qa-projection-delegate@example.invalid','9034','9035');
+     GRANT USAGE ON SCHEMA bayu_case_private_dev TO bayu_source_read_qa;
+     GRANT SELECT(kind,email,sc_id,global_id) ON bayu_case_private_dev.principals TO bayu_source_read_qa;
      GRANT SELECT(user_id,company_id) ON public.user_allowed_companies TO bayu_source_read_qa;
      ALTER TABLE public.approval_requests ENABLE ROW LEVEL SECURITY;
      GRANT SELECT,INSERT ON public.approval_requests TO bayu_source_read_qa;
      GRANT USAGE ON SEQUENCE public.approval_requests_id_seq TO bayu_source_read_qa;
-     CREATE POLICY qa_v10_read ON public.approval_requests FOR SELECT TO bayu_source_read_qa USING (company_id=1 AND module='sport_center' AND doc_id=80 AND doc_type IN ('bayu_projection_review_request_v10','bayu_projection_finance_assessment_v10'));
-     CREATE POLICY qa_v10_insert ON public.approval_requests FOR INSERT TO bayu_source_read_qa WITH CHECK (company_id=1 AND module='sport_center' AND doc_id=80 AND doc_type=approval_type AND approver_role='finance_approver' AND approved_by IS NULL AND approved_at IS NULL AND metadata->>'version'='v10-candidate' AND metadata->>'executionAllowed'='false' AND metadata->>'ownerOtpVerified'='false' AND metadata->>'financePostingAllowed'='false' AND ((doc_type='bayu_projection_review_request_v10' AND status='pending' AND decided_by IS NULL AND decided_at IS NULL) OR (doc_type='bayu_projection_finance_assessment_v10' AND status='reviewed' AND decided_by IS NOT NULL AND decided_at IS NOT NULL)));`);
+     CREATE POLICY qa_v10_read ON public.approval_requests FOR SELECT TO bayu_source_read_qa USING (company_id=1 AND module='sport_center' AND doc_id=80 AND doc_type IN ('bayu_projection_review_request_v10','bayu_projection_finance_assessment_v10','bayu_projection_delegation_proposal_v10'));
+     CREATE POLICY qa_v10_insert ON public.approval_requests FOR INSERT TO bayu_source_read_qa WITH CHECK (company_id=1 AND module='sport_center' AND doc_id=80 AND doc_type=approval_type AND approved_by IS NULL AND approved_at IS NULL AND metadata->>'version'='v10-candidate' AND metadata->>'executionAllowed'='false' AND metadata->>'ownerOtpVerified'='false' AND metadata->>'financePostingAllowed'='false' AND ((doc_type='bayu_projection_review_request_v10' AND approver_role='finance_approver' AND status='pending' AND decided_by IS NULL AND decided_at IS NULL) OR (doc_type='bayu_projection_finance_assessment_v10' AND approver_role='finance_approver' AND status='reviewed' AND decided_by IS NOT NULL AND decided_at IS NOT NULL) OR (doc_type='bayu_projection_delegation_proposal_v10' AND approver_role='owner' AND status='pending' AND decided_by IS NULL AND decided_at IS NULL AND metadata->>'proposalOnly'='true' AND metadata->>'grantActive'='false' AND metadata->>'otpIssuanceAllowed'='false' AND metadata->>'ownerOtpIssuanceEnabled'='false' AND metadata->>'delegateSportCenterId'='9034' AND metadata->>'delegateGlobalId'='9035' AND metadata->>'purpose'='sc-bayu-80-projection-delegation-proposal-v10')));`);
    expect((await postRecord(recordReq,recordBody,"finance",9030)).status).toBe(403);
    expect((await postRecord(recordReq,recordBody,"owner",9999)).status).toBe(403);
    expect((await postRecord(recordReq,{candidateDigest:exact.body.parentSnapshotDigest})).status).toBe(409);
@@ -997,7 +1006,37 @@ test("DEV projection preview uses scoped source and actual trigger definitions; 
    const created=submitted.find(x=>x.status===201)!;
    expect(created.body).toMatchObject({status:"pending",version:"v10-candidate",reviewDecisionStatus:"NOT_VERIFIED",executionAllowed:false,financePostingAllowed:false,ownerOtpVerified:false});
    const reused=await postRecord(recordReq,recordBody);expect(reused.status).toBe(200);expect(reused.body.requestId).toBe(created.body.requestId);
+   const proposalBody={...recordBody,requestId:created.body.requestId};
+   process.env.BAYU_PROJECTION_DELEGATION_PROPOSAL_DEV_ENABLED="false";
+   expect((await postRecord(recordProposal,proposalBody)).status).toBe(404);
+   process.env.BAYU_PROJECTION_DELEGATION_PROPOSAL_DEV_ENABLED="true";
+   process.env.SC_DEV_REVISION="a".repeat(40);
+   process.env.BAYU_FINANCE_DELEGATE_EMAIL_DEV="qa-owner@example.invalid";
+   expect((await postRecord(recordProposal,proposalBody)).status).toBe(403);
+   process.env.BAYU_FINANCE_DELEGATE_EMAIL_DEV="qa-other@example.invalid";
+   expect((await postRecord(recordProposal,proposalBody)).status).toBe(409);
+   process.env.BAYU_FINANCE_DELEGATE_EMAIL_DEV="qa-projection-delegate@example.invalid";
+   expect((await postRecord(recordProposal,{...proposalBody,delegateEmail:"qa-other@example.invalid"})).status).toBe(400);
+   expect((await postRecord(recordProposal,{...proposalBody,candidateDigest:exact.body.parentSnapshotDigest})).status).toBe(409);
+   expect((await postRecord(recordProposal,{...proposalBody,requestId:"99999"})).status).toBe(409);
+   expect((await postRecord(recordProposal,proposalBody,"admin",9034)).status).toBe(403);
+   await pool.query("UPDATE public.users SET is_active=false WHERE id=9035");
+   try{expect((await postRecord(recordProposal,proposalBody)).status).toBe(409)}finally{await pool.query("UPDATE public.users SET is_active=true WHERE id=9035")}
+   await pool.query("UPDATE bayu_case_private_dev.principals SET global_id='9033' WHERE kind='reviewer'");
+   try{expect((await postRecord(recordProposal,proposalBody)).status).toBe(409)}finally{await pool.query("UPDATE bayu_case_private_dev.principals SET global_id='9035' WHERE kind='reviewer'")}
+   useActualAuth=true;
+   const proposals=await Promise.all([signedRecord(recordProposal,proposalBody,ownerToken),signedRecord(recordProposal,proposalBody,ownerToken)]);
+   useActualAuth=false;
+   expect(proposals.filter(x=>x.status===201)).toHaveLength(1);expect(proposals.every(x=>[200,201,409].includes(x.status))).toBe(true);
+   const proposed=proposals.find(x=>x.status===201)!;
+   expect(proposed.body).toMatchObject({status:"pending",version:"v10-candidate",permission:"PROJECTION_DRAFT_ASSESSMENT_ONLY",grantActive:false,otpIssuanceAllowed:false,ownerOtpVerified:false,executionAllowed:false,financePostingAllowed:false});
+   expect(proposed.body.contextDigest).toMatch(/^[a-f0-9]{64}$/);
+   const proposalReused=await postRecord(recordProposal,proposalBody);expect(proposalReused.status).toBe(200);expect(proposalReused.body.proposalId).toBe(proposed.body.proposalId);
+   process.env.SC_DEV_REVISION="b".repeat(40);
+   try{expect((await postRecord(recordProposal,proposalBody)).status).toBe(409)}finally{process.env.SC_DEV_REVISION="a".repeat(40)}
    const assessment={...recordBody,requestId:created.body.requestId,decision:"ACCEPT_PROJECTION_DRAFT_FOR_REVIEW",postingDate:"2026-09-08",reason:"Synthetic Finance draft review only"};
+   expect((await postRecord(recordAssessment,assessment,"admin",9034)).status).toBe(403); // a proposal never grants Finance authority
+
    expect((await postRecord(recordAssessment,assessment)).status).toBe(403);
    expect((await postRecord(recordAssessment,assessment,"finance",9032)).status).toBe(403);
    expect((await postRecord(recordAssessment,{...assessment,decision:[assessment.decision]},"finance",9030)).status).toBe(400);
@@ -1018,26 +1057,29 @@ test("DEV projection preview uses scoped source and actual trigger definitions; 
    expect(assessed.body).toMatchObject({status:"reviewed",reviewDecisionStatus:"PROJECTION_DRAFT_ASSESSED_ONLY",executionAllowed:false,financePostingAllowed:false,ownerOtpVerified:false,ownerOtpIssuanceEnabled:false});
    expect((await postRecord(recordAssessment,assessment,"finance",9030)).status).toBe(409);
    const records=(await pool.query("SELECT doc_type,status,approved_by,approved_at,decided_by,metadata FROM public.approval_requests ORDER BY id")).rows;
-   expect(records).toHaveLength(2);expect(records.map(x=>x.doc_type)).toEqual(["bayu_projection_review_request_v10","bayu_projection_finance_assessment_v10"]);
+   expect(records).toHaveLength(3);expect(records.map(x=>x.doc_type)).toEqual(["bayu_projection_review_request_v10","bayu_projection_delegation_proposal_v10","bayu_projection_finance_assessment_v10"]);
    expect(records.every(x=>x.approved_by===null&&x.approved_at===null&&x.metadata.executionAllowed===false&&x.metadata.ownerOtpVerified===false)).toBe(true);
-   expect(records[0].decided_by).toBeNull();expect(records[1].decided_by).toBe("qa-projection-finance@example.invalid");
+   expect(records[0].decided_by).toBeNull();expect(records[1].decided_by).toBeNull();expect(records[1].metadata.grantActive).toBe(false);expect(records[2].decided_by).toBe("qa-projection-finance@example.invalid");
    process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED="true";
    const legacyReadiness=await request(app).get("/memberships/80/historical-correction-authorization-readiness").set("x-test-role","owner");
    expect(legacyReadiness.status).toBe(200);
    expect(legacyReadiness.body).toMatchObject({status:"ASSESSMENT_MISSING_OR_AMBIGUOUS",decision:"NO_GO",contextDigest:null,executionAllowed:false,otpIssuanceAllowed:false});
    const now=await fixture();expect({...now,approvals:before.approvals}).toEqual(before);
    stagedEnv.BAYU_PROJECTION_REVIEW_RECORD_DEV_ENABLED="true";
-   for(const path of [recordReq,recordAssessment])expect((await request(staged).post("/api"+path).set("Authorization","Bearer "+ownerToken).send(recordBody)).status).toBe(403);
+   stagedEnv.BAYU_PROJECTION_DELEGATION_PROPOSAL_DEV_ENABLED="true";
+   for(const path of [recordReq,recordAssessment,recordProposal])expect((await request(staged).post("/api"+path).set("Authorization","Bearer "+ownerToken).send(recordBody)).status).toBe(403);
    console.log("PASS_BAYU_V10_PENDING_AND_DISTINCT_FINANCE_ASSESSMENT_FIXTURE_ONLY");
+   console.log("PASS_BAYU_V10_INERT_DELEGATION_PROPOSAL_FIXED_LINKED_PRINCIPALS_ONLY");
   } finally {
    useActualAuth=false;
    if(recordFlag===undefined)delete process.env.BAYU_PROJECTION_REVIEW_RECORD_DEV_ENABLED;else process.env.BAYU_PROJECTION_REVIEW_RECORD_DEV_ENABLED=recordFlag;
    if(legacyAssessmentFlag===undefined)delete process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED;else process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED=legacyAssessmentFlag;
+   for(const key of proposalEnvKeys){if(proposalEnv[key]===undefined)delete process.env[key];else process.env[key]=proposalEnv[key];}
    await pool.query(`DELETE FROM public.approval_requests; DROP POLICY IF EXISTS qa_v10_read ON public.approval_requests; DROP POLICY IF EXISTS qa_v10_insert ON public.approval_requests;
       REVOKE SELECT,INSERT ON public.approval_requests FROM bayu_source_read_qa; REVOKE USAGE ON SEQUENCE public.approval_requests_id_seq FROM bayu_source_read_qa;
       REVOKE SELECT(user_id,company_id) ON public.user_allowed_companies FROM bayu_source_read_qa; ALTER TABLE public.approval_requests DISABLE ROW LEVEL SECURITY;
       ALTER POLICY fixture_case_restrictive ON sport_center.users USING (id=9001); ALTER POLICY fixture_case_restrictive ON public.users USING (id=9002);
-      DELETE FROM sport_center.users WHERE id IN(9030,9032); DELETE FROM public.users WHERE id IN(9031,9033)`);
+      DELETE FROM sport_center.users WHERE id IN(9030,9032,9034); DELETE FROM public.users WHERE id IN(9031,9033,9035); DROP SCHEMA IF EXISTS bayu_case_private_dev CASCADE`);
    expect(await fixture()).toEqual(before);
   }
 
@@ -1048,4 +1090,4 @@ test("DEV projection preview uses scoped source and actual trigger definitions; 
     DROP TRIGGER IF EXISTS trg_sync_sport_payment_to_accounting ON public.sport_payments;
     DROP FUNCTION IF EXISTS public.fn_sync_entry_line_to_ledger(); DROP FUNCTION IF EXISTS public.sync_sport_payment_to_accounting()`);
  }
-},35000);
+},50000);
