@@ -303,7 +303,14 @@ test("ADMIN LAPANGAN HTTP: actual VIS handover rejects invalid requests and rele
     const replay=await request.post(url).set("Authorization",`Bearer ${token}`)
       .send({identityChecked:true,physicalCardHandedOver:true});
     expect(replay.status).toBe(409); // no second handover
-    expect(await commandFor("ACTIVATE_USER",accessId)).toBeUndefined(); // worker owns commands
+    // The route commits only the handover. The asynchronously woken worker
+    // must finish exactly once, without attributing a physical ACK to HTTP.
+    const { waitForX904FastWakeIdle } = await import("./x904PaidGymFastWake");
+    await waitForX904FastWakeIdle();
+    const invited = await run("SELECT command_type,state FROM sport_center.x904_user_commands WHERE payload->>'accessId'=$1",[String(accessId)]);
+    expect(invited.rows).toEqual(process.env.GYM_X904_PAID_GYM_FAST_WAKE_ENABLED === "false"
+      ? [] : [{command_type:"ACTIVATE_USER",state:"queued"}]);
+    expect((await run("SELECT activated_at FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].activated_at).toBeNull();
   } else {
     const closed=await request.post(url).set("Authorization",`Bearer ${token}`)
       .send({identityChecked:true,physicalCardHandedOver:true});
@@ -421,6 +428,10 @@ test("ADMIN LAPANGAN HTTP: physical VIS return requires matching X904 suspend AC
   expect(early.status).toBe(409);
   const noCard=await request.post(url).set("Authorization",`Bearer ${token}`).send({physicalCardReturned:false});
   expect(noCard.status).toBe(400);
+  // Finish the synthetic worker command from the HTTP test before testing
+  // return. An outstanding activation must keep blocking a real return.
+  const activation = await commandFor("ACTIVATE_USER",accessId);
+  if (activation) await ack(String(activation.command_id),new Date(Date.now()-5000),"78","VIS 001",338,1);
   await run("UPDATE sport_center.gym_vis_card_reservations SET collected_at=now()-interval '1 minute' WHERE booking_id=9811");
   await run(`UPDATE sport_center.x904_nonmember_daily_access
     SET activated_at=now()-interval '13 hours',
@@ -481,4 +492,85 @@ test("ADMIN LAPANGAN PAYMENT GATE: partial and duplicate confirmed receipts cann
       expect((await run("SELECT access_state FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[id])).rows[0].access_state).toBe("review_required");
     } finally { delete process.env.GYM_X904_NONMEMBER_ONLY_PIN; }
   }
+});
+
+test("ADMIN LAPANGAN: two paid cards, refresh during a slow cycle, no duplicate activation or early grant", async () => {
+  const start = new Date("2026-11-06T10:45:00Z");
+  const later = (seconds: number) => new Date(start.getTime() + seconds * 1000);
+  const ids = [9917, 9918];
+  const cards = [
+    {pin:"17", name:"VIS 004", group:2, role:0, enabled:true},
+    {pin:"11", name:"VIS 005", group:2, role:0, enabled:true},
+  ];
+  const snapshot = async (at: Date) => run(
+    "INSERT INTO sport_center.gym_x904_access_snapshots(device_serial,observed_at,user_count,users) VALUES('TDBD234200545',$1,2,$2::jsonb)",
+    [at, JSON.stringify(cards)]);
+  const commands = async () => (await run(
+    "SELECT c.user_pin FROM sport_center.x904_user_commands c WHERE c.user_pin IN ('17','11') AND c.command_type='ACTIVATE_USER' ORDER BY c.user_pin"
+  )).rows.map(r => r.user_pin);
+  await run(`INSERT INTO sport_center.x904_verified_nonmember_identities
+    (device_serial,user_pin,device_uid,display_name,verification_state,verified_by,verified_at)
+    SELECT 'TDBD234200545',n::text,n,'QA '||n,'verified','isolated-test',now() FROM generate_series(7001,7053) n`);
+  for (const [i,card] of cards.entries()) {
+    await run(`INSERT INTO sport_center.sport_bookings
+      (id,booking_date,start_time,source,status,order_number,customer_name,grand_total,total_price)
+      VALUES($1,'2026-11-06','06:00','admin','confirmed',$2,$3,30000,30000)`,
+      [ids[i], "QA-SLOW-" + i, card.name]);
+    await run(`INSERT INTO sport_center.x904_nonmember_daily_access
+      (device_serial,identity_type,identity_label,user_pin,device_uid,verified_name,booking_id,verification_state,access_state)
+      VALUES('TDBD234200545','card',$1,$2,$3,$4,$5,'pending','pending')`,
+      [card.name.replace(" ",""),card.pin,Number(card.pin),card.name,ids[i]]);
+    await run(`INSERT INTO sport_center.sport_payments(id,booking_id,status,amount,confirmed_at,proof_url)
+      VALUES($1,$1,'pending',30000,$2,'/fixture/paid.png')`,[ids[i],later(-100)]);
+    await run("UPDATE sport_center.sport_payments SET status='confirmed' WHERE id=$1",[ids[i]]);
+  }
+  const handover = (id:number) => run("UPDATE sport_center.x904_nonmember_daily_access SET verification_state='verified' WHERE booking_id=$1",[id]);
+  await handover(ids[0]);
+  await snapshot(later(80));
+  // A snapshot still in the future and a genuinely stale one must be rejected.
+  await processX904NonmemberDailyAccess(db as any, start);
+  await processX904NonmemberDailyAccess(db as any, later(381));
+  expect(await commands()).toEqual([]);
+
+  // A snapshot taken after the cycle began is current by the time we read it.
+  // No transaction per legacy identity when every observed card is in Group 2.
+  let transactions = 0;
+  let snapshotRead = false;
+  const observed = {
+    execute: db.execute.bind(db),
+    transaction: async (fn: (tx: any) => Promise<void>) => {
+      transactions++;
+      return db.transaction(tx => fn({
+        execute: async (query: Parameters<typeof tx.execute>[0]) => {
+          const result = await tx.execute(query);
+          if (result.rows[0]?.users) snapshotRead = true;
+          return result;
+        },
+      }));
+    },
+  };
+  await processX904NonmemberDailyAccess(observed as any, () => snapshotRead ? later(240) : start);
+  expect(await commands()).toEqual(["17"]);
+  expect(transactions).toBeLessThan(10);
+  await handover(ids[1]);
+  // Simulate crossing closing time between the live read and the enqueue.
+  const closing = new Date("2026-11-06T16:00:00Z");
+  const beforeClosing = new Date(closing.getTime()-1000);
+  await snapshot(beforeClosing);
+  snapshotRead = false;
+  let postReadCalls = 0;
+  process.env.GYM_X904_NONMEMBER_ONLY_PIN = "11";
+  try {
+    await processX904NonmemberDailyAccess(observed as any,
+      () => snapshotRead && ++postReadCalls > 1 ? closing : beforeClosing);
+    expect(await commands()).toEqual(["17"]);
+  } finally {
+    delete process.env.GYM_X904_NONMEMBER_ONLY_PIN;
+  }
+  await snapshot(later(240));
+  await Promise.all([1,2].map(() => processX904NonmemberDailyAccess(db as any,later(241))));
+  expect(await commands()).toEqual(["11","17"]);
+  const grants = (await run("SELECT activated_at,access_state FROM sport_center.x904_nonmember_daily_access WHERE booking_id=ANY($1::int[])",[ids])).rows;
+  expect(grants).toHaveLength(2);
+  expect(grants.every(g => g.activated_at === null && g.access_state === "pending")).toBe(true);
 });

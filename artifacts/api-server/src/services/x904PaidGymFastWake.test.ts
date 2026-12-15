@@ -1,7 +1,12 @@
 import { jest } from "@jest/globals";
 
+const scan = jest.fn<() => Promise<void>>();
+const recover = jest.fn<() => Promise<number>>();
 jest.unstable_mockModule("./x904NonmemberDailyAccessWorker", () => ({
-  processX904NonmemberDailyAccess: jest.fn(),
+  processX904NonmemberDailyAccess: scan,
+}));
+jest.unstable_mockModule("./x904GymVisitorCardReservations", () => ({
+  recoverUnallocatedPaidGymVis: recover,
 }));
 const { wakeX904PaidGymAfterConfirmation, trackX904FastWakeTask, waitForX904FastWakeIdle } = await import("./x904PaidGymFastWake.js");
 const flush = async () => {
@@ -125,6 +130,54 @@ describe("paid Gym post-commit wake with opt-out and intact periodic fallback", 
     expect(trackX904FastWakeTask(task)).toBe(task);
     await expect(task).rejects.toBe(error);
     await waitForX904FastWakeIdle();
+  });
+  test("new handovers arriving during the follow-up trigger one more guarded pass", async () => {
+    delete process.env.GYM_X904_PAID_GYM_FAST_WAKE_ENABLED;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const run = jest.fn<() => Promise<void>>()
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => pending)
+      .mockResolvedValue(undefined);
+    try {
+      wakeX904PaidGymAfterConfirmation(true, run);
+      wakeX904PaidGymAfterConfirmation(true, run);
+      await flush();
+      expect(run).toHaveBeenCalledTimes(2);
+      for (let i = 0; i < 6; i++) expect(wakeX904PaidGymAfterConfirmation(true, run)).toBe(true);
+      expect(run).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      await waitForX904FastWakeIdle();
+    }
+    expect(run).toHaveBeenCalledTimes(3);
+  });
+  test("an opt-out while running cancels the queued pass without interrupting work in flight", async () => {
+    delete process.env.GYM_X904_PAID_GYM_FAST_WAKE_ENABLED;
+    const run = jest.fn(async () => { process.env.GYM_X904_PAID_GYM_FAST_WAKE_ENABLED = "false"; });
+    wakeX904PaidGymAfterConfirmation(true, run);
+    wakeX904PaidGymAfterConfirmation(true, run);
+    await waitForX904FastWakeIdle();
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+  test("verified grants start before VIS recovery and newly allocated cards get a second pass", async () => {
+    delete process.env.GYM_X904_PAID_GYM_FAST_WAKE_ENABLED;
+    const events: string[] = [];
+    let finish!: (count: number) => void;
+    const blocked = new Promise<number>(resolve => { finish = resolve; });
+    scan.mockImplementation(async () => { events.push("paid"); });
+    recover.mockImplementation(async () => { events.push("recovery"); return blocked; });
+    try {
+      expect(wakeX904PaidGymAfterConfirmation(true)).toBe(true);
+      await flush();
+      expect(events).toEqual(["paid", "recovery"]);
+    } finally {
+      finish(1);
+      await waitForX904FastWakeIdle();
+      scan.mockReset();
+      recover.mockReset();
+    }
+    expect(events).toEqual(["paid", "recovery", "paid"]);
   });
   test("simultaneous callbacks coalesce into at most one follow-up cycle", async () => {
     process.env.GYM_X904_PAID_GYM_FAST_WAKE_ENABLED = "true";

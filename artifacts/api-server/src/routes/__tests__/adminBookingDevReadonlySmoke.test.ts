@@ -1,4 +1,42 @@
 import { describe, expect, test } from "@jest/globals";
+import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
+import pg from "pg";
+
+const devPolicy = new URL("../../../scripts/cst-dev-connection.mjs", import.meta.url);
+const rootCert = fileURLToPath(new URL("./supabase-root-ca-2021.crt", devPolicy));
+
+async function readonlyDevConnection(raw: string) {
+  const { createCstDevTransactionPoolerClientConfig } = await import(devPolicy.href);
+  // Reuse the CI project's DSN and CA checks. Keep this smoke's original
+  // host and port so a read-only session is never switched to another pool.
+  const { ssl } = createCstDevTransactionPoolerClientConfig(raw);
+  const url = new URL(raw);
+  url.searchParams.set("sslmode", "verify-full");
+  url.searchParams.set("sslrootcert", rootCert);
+  url.searchParams.set("options", "-c default_transaction_read_only=on");
+  return { connectionString: url.toString(), ca: ssl.ca as string };
+}
+
+test("offline DEV smoke configuration keeps the pinned CA and read-only startup", async () => {
+  const { CST_DEV_PROJECT_REF, CST_DEV_SHARED_POOLER_HOST } = await import(devPolicy.href);
+  const host = CST_DEV_SHARED_POOLER_HOST;
+  const sample = new URL("postgresql://" + host + ":5432/postgres?sslmode=require");
+  sample.username = "postgres." + CST_DEV_PROJECT_REF;
+  sample.password = randomUUID();
+  const { connectionString, ca } = await readonlyDevConnection(sample.toString());
+  // Parse the effective driver settings without opening a connection.
+  const client = new pg.Client({ connectionString });
+  const config = (client as unknown as { connectionParameters: {
+    ssl: {ca: string; rejectUnauthorized?: boolean}; host: string; port: number; options: string;
+  }}).connectionParameters;
+  expect(config.host).toBe(host);
+  expect(config.port).toBe(5432);
+  expect(config.ssl.ca === ca).toBe(true);
+  expect(config.ssl.rejectUnauthorized).not.toBe(false);
+  expect(new URL(connectionString).searchParams.get("sslmode")).toBe("verify-full");
+  expect(config.options).toBe("-c default_transaction_read_only=on");
+});
 
 describe("Admin Lapangan DEV read-only HTTP readiness", () => {
   test("real DEV role authorizes detail GET without creating any booking or X904 command", async () => {
@@ -16,14 +54,18 @@ describe("Admin Lapangan DEV read-only HTTP readiness", () => {
       throw new Error("TEST_SESSION_SECRET_REQUIRED");
     // Enforce PostgreSQL read-only at connection startup. Even if a route
     // accidentally writes, the server refuses the write before commit.
-    const protectedUrl = new URL(raw);
-    protectedUrl.searchParams.set("options", "-c default_transaction_read_only=on");
-    process.env.SUPABASE_DATABASE_URL_DEV = protectedUrl.toString();
+    const { connectionString } = await readonlyDevConnection(raw);
+    process.env.SUPABASE_DATABASE_URL_DEV = connectionString;
     const { pool } = await import("@workspace/db");
     // Use the single application connection for this read-only smoke. The
     // session is explicitly locked READ ONLY before an authenticated request.
     const client = await pool.connect();
     try {
+      const tls = (client as unknown as { connection: {
+        stream: { encrypted?: boolean; authorized?: boolean };
+      }}).connection.stream;
+      if (tls.encrypted !== true || tls.authorized !== true)
+        throw new Error("DEV_READONLY_TLS_REQUIRED");
       await client.query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
       const locked = await client.query("SHOW default_transaction_read_only");
       expect(locked.rows[0].default_transaction_read_only).toBe("on");

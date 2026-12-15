@@ -84,7 +84,7 @@ export function startX904NonmemberAccessWorker(): void {
       // The original 60s recovery/audit cycle remains intact and cannot be
       // starved by fast-lane contention.
       // Closing and refund transitions must not wait behind inventory or VIS recovery.
-      await processX904NonmemberDailyAccess(db, new Date(), true);
+      await processX904NonmemberDailyAccess(db, undefined, true);
       if (fullCycleRequested) {
         fullCycleRequested = false;
         await processPaidVisRecoveryCycle(
@@ -226,7 +226,13 @@ export function x904NonmemberScheduledStart(bookingDate: unknown, startTime: unk
 }
 
 /** Enqueue only. The existing VMSC group executor owns physical writes and ACK. */
-export async function processX904NonmemberDailyAccess(store: Store = db, now = new Date(), expiryOnly = false): Promise<void> {
+export async function processX904NonmemberDailyAccess(
+  store: Store = db, at?: Date | (() => Date), expiryOnly = false,
+): Promise<void> {
+  // A supplied Date freezes deterministic fixtures. Live runs read the clock
+  // again after asynchronous work, especially locks and inventory reads.
+  const readClock = typeof at === "function" ? at : () => at ?? new Date();
+  const now = readClock();
   if (process.env.GYM_X904_NONMEMBER_ACCESS_ENABLED !== "true" ||
       process.env.GYM_X904_MANUAL_ACCESS_ENABLED !== "true" ||
       process.env.GYM_X904_USER_WRITE_ENABLED !== "true") return;
@@ -289,6 +295,16 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         console.warn("[x904-nonmember] legacy VIS verification deferred; paid grants remain eligible",
           error instanceof Error ? error.message : String(error)));
 
+  }
+
+  // Expiry and paid bookings must not wait for the legacy registry sweep.
+  await processVerifiedGrants(store, readClock, expiryOnly, actor, testPin);
+  if (!expiryOnly) await reconcileLegacyNonmembers(store, readClock(), actor, testPin);
+}
+
+async function reconcileLegacyNonmembers(
+  store: Store, now: Date, actor: number, testPin: string | undefined,
+): Promise<void> {
   // Inventory reconciliation is read-only unless a PIN has an independently
   // verified nonmember grant. An absent member mapping is NOT proof of nonmembership.
   // In particular, do not enqueue commands for legacy PINs based on Group 1 alone.
@@ -359,7 +375,12 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         now.getTime() >= observedAt.getTime() &&
         now.getTime() - observedAt.getTime() <= FRESH_SNAPSHOT_MS &&
         users.length === Number(snapshot.user_count)) {
+      // Group 2 cannot need a legacy suspension. Filter before opening a
+      // transaction, keeping the registry and identity checks under the lock.
+      const openPins = new Set(users.filter((u: any) => Number(u.group) === 1)
+        .map((u: any) => String(u.pin)));
       for (const { pin, uid, name: expectedName } of verifiedLegacyNonmembers) {
+        if (!openPins.has(pin)) continue;
         if (testPin !== undefined && testPin !== pin) continue;
         await store.transaction(async tx => {
           await tx.execute(sql`SELECT pg_advisory_xact_lock(904212)`);
@@ -429,7 +450,12 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       error instanceof Error ? error.message : String(error));
   }
 
-  } // Expiry-only lane skips legacy inventory and public PIN recovery.
+}
+
+async function processVerifiedGrants(
+  store: Store, readClock: () => Date, expiryOnly: boolean, actor: number, testPin: string | undefined,
+): Promise<void> {
+  const sweepTime = readClock();
 
   // Only independently verified paid grants can enqueue X904 access commands.
   const due = await store.execute(sql`SELECT a.access_id,a.user_pin,a.device_uid,a.verified_name,
@@ -448,12 +474,12 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       -- The card allowlist must not silently exclude verified PIN bookings.
     AND (NOT ${expiryOnly} OR NOT COALESCE(booking.status::text IN ('confirmed','completed'),false) OR (a.activated_at IS NOT NULL AND (
       LEAST(a.expires_at,a.activated_at+interval '12 hours',
-        ((a.activated_at AT TIME ZONE 'Asia/Jakarta')::date+time '23:00') AT TIME ZONE 'Asia/Jakarta') <= ${now}
+        ((a.activated_at AT TIME ZONE 'Asia/Jakarta')::date+time '23:00') AT TIME ZONE 'Asia/Jakarta') <= ${sweepTime}
       OR p.status::text IS DISTINCT FROM 'confirmed'
     )))
     ORDER BY CASE WHEN a.activated_at IS NOT NULL AND
       LEAST(a.expires_at,a.activated_at+interval '12 hours',
-        ((a.activated_at AT TIME ZONE 'Asia/Jakarta')::date+time '23:00') AT TIME ZONE 'Asia/Jakarta') <= ${now}
+        ((a.activated_at AT TIME ZONE 'Asia/Jakarta')::date+time '23:00') AT TIME ZONE 'Asia/Jakarta') <= ${sweepTime}
       THEN 0 ELSE 1 END,
       CASE WHEN a.access_id > ${grantSweepCursor} THEN 0 ELSE 1 END, a.access_id LIMIT 25`);
 
@@ -478,6 +504,7 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
         LEFT JOIN sport_center.sport_bookings booking ON booking.id=a.booking_id
         WHERE a.access_id=${Number(row.access_id)} FOR UPDATE OF a`);
       if (locked.rows.length !== 1) return;
+      const now = readClock();
       const a = locked.rows[0] as any;
       if (a.verification_state !== "verified" ||
           !/^[0-9]{1,8}$/.test(String(a.user_pin)) ||
@@ -730,9 +757,14 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
       }
       const snap = machine.rows[0] as any;
       const observedAt = new Date(String(snap.observed_at));
-      const age = now.getTime() - observedAt.getTime();
+      // A newer snapshot can arrive while this cycle is waiting. Compare it
+      // with the actual read time, never accept a future or stale snapshot.
+      const freshAt = (time: Date) => {
+        const age = time.getTime() - observedAt.getTime();
+        return age >= 0 && age <= FRESH_SNAPSHOT_MS;
+      };
       const users = Array.isArray(snap.users) ? snap.users : [];
-      if (!Number.isFinite(observedAt.getTime()) || age < 0 || age > FRESH_SNAPSHOT_MS ||
+      if (!freshAt(readClock()) ||
           users.length !== Number(snap.user_count)) {
         if (targetGroup === 2) await tx.execute(sql`UPDATE sport_center.x904_nonmember_daily_access
           SET access_state='review_required' WHERE access_id=${Number(a.access_id)}`);
@@ -884,6 +916,14 @@ export async function processX904NonmemberDailyAccess(store: Store = db, now = n
           SET access_state='review_required' WHERE access_id=${Number(a.access_id)}`);
         return;
       }
+      // A slow history lookup must not carry a valid decision past closing,
+      // expiry or the end of the snapshot window. The next cycle re-evaluates.
+      const enqueueAt = readClock();
+      if (!freshAt(enqueueAt)) return;
+      if (shouldBeActive && (!x904NonmemberOpeningHours(enqueueAt) ||
+          !x904NonmemberSameWibDate(enqueueAt, new Date(scheduledStart)) ||
+          enqueueAt.getTime() < new Date(String(a.confirmed_at)).getTime() ||
+          (expiry !== null && enqueueAt >= expiry))) return;
       const attempt = priorCount + 1;
       const key = x904AutomaticCommandKey("nonmember-12h:" + a.access_id + ":" + attempt, commandType, pin);
       const payload = JSON.stringify({
