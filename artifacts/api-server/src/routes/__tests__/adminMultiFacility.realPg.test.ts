@@ -7,6 +7,7 @@ import {
   bookingGroupsTable, blockedSchedulesTable, paymentsTable,
   paymentAllocationsTable, companyInvoiceItemsTable, companyInvoicesTable,
   usersTable, rescheduleRequestsTable, auditLogsTable,
+  bankMutationsTable, bankReconciliationMatchesTable,
 } from "@workspace/db";
 
 // Actual admin HTTP route and Drizzle/PostgreSQL transaction, disposable CI DB only.
@@ -35,8 +36,11 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       if (c.enum) {
         const en = c.enum;
         const name = `${ident(en.schema || "sport_center")}.${ident(en.enumName)}`;
+        // Reproduce the pre-PR937 database enum only in this disposable PostgreSQL fixture.
+        const enumValues = en.enumName === "recon_candidate_type"
+          ? en.enumValues.filter((value: string) => value !== "group_payment") : en.enumValues;
         await pool.query(
-          `DO $$ BEGIN CREATE TYPE ${name} AS ENUM (${en.enumValues.map(quote).join(",")}); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+          `DO $ BEGIN CREATE TYPE ${name} AS ENUM (${enumValues.map(quote).join(",")}); EXCEPTION WHEN duplicate_object THEN NULL; END $`,
         );
         type = name;
       }
@@ -63,7 +67,7 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       facilitiesTable, bookingsTable, bookingHistoryTable, bookingGroupsTable,
       blockedSchedulesTable, paymentsTable, paymentAllocationsTable,
       companyInvoicesTable, companyInvoiceItemsTable, usersTable,
-      rescheduleRequestsTable, auditLogsTable,
+      rescheduleRequestsTable, auditLogsTable, bankMutationsTable, bankReconciliationMatchesTable,
     ]) {
       await makeTable(table);
     }
@@ -80,8 +84,9 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     rescheduleToken = auth.createToken(1, "admin");
     jest.unstable_mockModule("../../lib/auth.js", () => ({
       ...auth,
-      adminMiddleware: (req: any, res: any, next: any) => req.path.startsWith("/reschedule-requests")
-        ? auth.adminMiddleware(req, res, next) : next(),
+      adminMiddleware: (req: any, res: any, next: any) =>
+        (req.path.startsWith("/reschedule-requests") || req.path.endsWith("/reconciliation-sync"))
+          ? auth.adminMiddleware(req, res, next) : next(),
       verifyToken: (token: string) => token === "isolated-test" ? { role: "admin", userId: 1 } : auth.verifyToken(token),
     }));
     const tax = await import("../../lib/tax.js");
@@ -118,6 +123,7 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     const { default: supertest } = await import("supertest");
     const { default: router } = await import("../bookings.js");
     const { default: rescheduleRouter } = await import("../reschedule.js");
+    const { default: paymentsRouter } = await import("../payments.js");
     const app = express();
     app.use(express.json());
     app.use((req: any, _res: any, next: any) => {
@@ -125,6 +131,7 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       next();
     });
     app.use("/api", rescheduleRouter);
+    app.use("/api", paymentsRouter);
     app.use("/api", router);
     request = supertest(app);
   }, 30000);
@@ -134,7 +141,7 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
   });
 
   beforeEach(async () => {
-    await pool.query("TRUNCATE sport_center.reschedule_requests, sport_center.audit_logs, sport_center.company_invoice_items, sport_center.company_invoices, sport_center.sport_payment_allocations, sport_center.sport_payments, sport_center.booking_history, sport_center.booking_groups, sport_center.sport_bookings, sport_center.blocked_schedules");
+    await pool.query("TRUNCATE sport_center.bank_reconciliation_matches, sport_center.bank_mutations, sport_center.reschedule_requests, sport_center.audit_logs, sport_center.company_invoice_items, sport_center.company_invoices, sport_center.sport_payment_allocations, sport_center.sport_payments, sport_center.booking_history, sport_center.booking_groups, sport_center.sport_bookings, sport_center.blocked_schedules");
   });
 
   const dates = ["2026-12-04", "2026-12-11", "2026-12-18"];
@@ -275,6 +282,75 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
   function groupSnapshot(groupRef: string) {
     return pool.query("SELECT id, group_ref, order_number, facility_id, booking_date, start_time, end_time, total_price, status FROM sport_center.sport_bookings WHERE group_ref=$1 ORDER BY id", [groupRef]);
   }
+  test("PR937: real payment reconciliation-sync fails on the old enum, succeeds after exact migration, and is replay-safe", async () => {
+    const f = await seedPaidRescheduleGroup();
+    // Synthetic bank transfer: paid on 2 December, originally entered as 4 December.
+    await pool.query(`UPDATE sport_center.sport_payments
+      SET payment_method='Transfer Bank', provider_name='bank_transfer', company_id=1,
+          paid_at='2026-12-04T05:00:00Z', confirmed_at='2026-12-04T05:00:00Z'
+      WHERE id=$1`, [f.paymentId]);
+    const stableKey = "SC-PAY-" + f.paymentId;
+    const mutation = (await pool.query(`INSERT INTO sport_center.bank_mutations
+      (company_id,bank_account_id,transaction_date,description,credit_amount,debit_amount,amount,direction,mutation_key,status,matched_payment_id,matched_order_id)
+      VALUES (1,'fixture-bank','2026-12-04','ISOLATED TEST ONLY',1200000,0,1200000,'IN',$1,'unmatched',$2,$3)
+      RETURNING id`, [stableKey, f.paymentId, f.bookingId])).rows[0];
+    const mutationId = Number(mutation.id);
+    const rejected = (await pool.query(`INSERT INTO sport_center.bank_reconciliation_matches
+      (mutation_id,candidate_type,candidate_id,match_score,status)
+      VALUES ($1,'payment',$2,50,'rejected') RETURNING *`, [mutationId, f.paymentId])).rows[0];
+    // The source correction is fixture data; this test exercises the actual HTTP resync handler.
+    await pool.query(`UPDATE sport_center.sport_payments
+      SET paid_at='2026-12-02T05:00:00Z',confirmed_at='2026-12-02T05:00:00Z'
+      WHERE id=$1`, [f.paymentId]);
+    const paymentBefore = (await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [f.paymentId])).rows;
+    const allocationsBefore = (await pool.query("SELECT * FROM sport_center.sport_payment_allocations WHERE payment_id=$1 ORDER BY id", [f.paymentId])).rows;
+    const bookingBefore = (await groupSnapshot(f.groupRef)).rows;
+    const sync = () => request.post("/api/payments/" + f.paymentId + "/reconciliation-sync")
+      .set("Authorization", "Bearer " + rescheduleToken).send({});
+    expect((await request.post("/api/payments/" + f.paymentId + "/reconciliation-sync").send({})).status).toBe(401);
+    const enumLabels = async () => (await pool.query(`SELECT e.enumlabel FROM pg_enum e
+      JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace
+      WHERE n.nspname='sport_center' AND t.typname='recon_candidate_type' ORDER BY e.enumsortorder`)).rows.map((row: any) => row.enumlabel);
+    expect(await enumLabels()).toEqual(["payment","order","invoice","expense"]);
+    expect((await sync()).status).toBe(500);
+    const failedAudit = (await pool.query(`SELECT "after" FROM sport_center.audit_logs
+      WHERE action='PAYMENT_RECONCILIATION_RESYNC' AND entity_id=$1 ORDER BY id DESC LIMIT 1`, [f.paymentId])).rows[0];
+    expect(JSON.stringify(failedAudit)).toContain("group_payment");
+    expect((await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches WHERE mutation_id=$1", [mutationId])).rows).toEqual([rejected]);
+    const migration = readFileSync(new URL("../../../../../migrations/20261215_reconciliation_group_payment_candidate.sql", import.meta.url), "utf8");
+    await pool.query(migration);
+    expect(await enumLabels()).toEqual(["payment","order","invoice","expense","group_payment"]);
+    const response = await sync();
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ok: true, paymentId: f.paymentId, mutationId, created: false, status: "auto_matched"});
+    const candidates = async () => (await pool.query(`SELECT candidate_type,candidate_id,match_score,status
+      FROM sport_center.bank_reconciliation_matches WHERE mutation_id=$1 ORDER BY candidate_type,candidate_id,match_score,status`, [mutationId])).rows;
+    const first = await candidates();
+    expect(first.filter((c: any) => c.candidate_type === "group_payment" && c.status === "candidate")).toHaveLength(1);
+    expect(first.some((c: any) => c.candidate_type === "payment" && c.candidate_id === f.paymentId && c.status === "candidate")).toBe(true);
+    const readMutation = async () => (await pool.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1", [mutationId])).rows[0];
+    const refreshed = await readMutation();
+    expect(refreshed).toMatchObject({transaction_date:"2026-12-02",status:"auto_matched",matched_payment_id:f.paymentId,accounting_posted:false,journal_id:null});
+    expect(Number(refreshed.amount)).toBe(1_200_000);
+    await pool.query(migration); // exact additive migration is idempotent
+    expect((await sync()).status).toBe(200);
+    expect(await candidates()).toEqual(first);
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.bank_mutations WHERE mutation_key=$1", [stableKey])).rows[0].n).toBe(1);
+    expect((await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches WHERE id=$1", [rejected.id])).rows).toEqual([rejected]);
+    expect((await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [f.paymentId])).rows).toEqual(paymentBefore);
+    expect((await pool.query("SELECT * FROM sport_center.sport_payment_allocations WHERE payment_id=$1 ORDER BY id", [f.paymentId])).rows).toEqual(allocationsBefore);
+    expect((await groupSnapshot(f.groupRef)).rows).toEqual(bookingBefore);
+    // A finalized bank posting is immutable, including on later sync attempts.
+    await pool.query("UPDATE sport_center.bank_mutations SET accounting_posted=true,journal_id='ISOLATED-JOURNAL',status='approved' WHERE id=$1", [mutationId]);
+    const locked = await readMutation();
+    const lockedCandidates = await candidates();
+    const denied = await sync();
+    expect(denied.status).toBe(423);
+    expect(denied.body.code).toBe("RECONCILIATION_LOCKED");
+    expect(await readMutation()).toEqual(locked);
+    expect(await candidates()).toEqual(lockedCandidates);
+  });
+
   test("PR937: reschedule approval moves only one confirmed group session and preserves its payment and allocation", async () => {
     const f = await seedPaidRescheduleGroup();
     const before = (await groupSnapshot(f.groupRef)).rows;
