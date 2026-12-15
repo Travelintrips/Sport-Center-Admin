@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { resolveX904NonmemberCard } from "../services/x904NonmemberAccessPolicy";
+import { wakeX904CollectedVisAfterHandover } from "../services/x904VisFastWake";
 import { autoReserveVisAfterFundsVerified, VisReservationError } from "../services/x904GymVisitorCardReservations";
 import { normalizeX904VisitorName } from "../services/x904VisitorName";
 import { getConfirmedGymAccessOutcome } from "../services/x904PaidGymAccessOutcome";
@@ -2032,6 +2033,7 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
       return;
     }
     // The card claim and authorization have already committed atomically.
+    wakeX904CollectedVisAfterHandover(true);
     // An optional audit-write outage must not falsely report a failed handover
     // and encourage an operator to repeat it. The collected inventory row is
     // independently durable evidence of the physical handover.
