@@ -37,6 +37,17 @@ export BAYU_SCHEMA_QA_PG_URL="postgresql://postgres:qa17@127.0.0.1:55487/bayu_sc
 (cd artifacts/api-server && node --test scripts/bayu-ledger-schema-stage.realpg.mjs)
 echo BAYU_LEDGER_SCHEMA_STAGE_QA=PASS
 
+# Separate disposable database WITH the unchanged captured production mirror
+# guard. A successful QA result here is refusal + complete rollback, NOT a
+# successful financial correction.
+docker exec "$container" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE bayu_schema_mirror_ci" >/dev/null
+node artifacts/api-server/scripts/bayu-ledger-schema-fixture.mjs |
+ docker exec -i "$container" psql -U postgres -d bayu_schema_mirror_ci -v ON_ERROR_STOP=1 >/dev/null
+export BAYU_SCHEMA_QA_PG_URL="postgresql://postgres:qa17@127.0.0.1:55487/bayu_schema_mirror_ci"
+(cd artifacts/api-server && node --test scripts/bayu-ledger-schema-stage.realpg.mjs)
+echo BAYU_ACTUAL_MIRROR_GUARD_REFUSAL_QA=PASS
+
+
 # Captured PROD report definitions and candidate pair treatment: QA only.
 docker exec "$container" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE bayu_reporting_ci" >/dev/null
 docker exec -i "$container" psql -U postgres -d bayu_reporting_ci -v ON_ERROR_STOP=1 < "$(dirname "$0")/bayu-report-views-pg17-qa.sql"

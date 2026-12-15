@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import pg from 'pg';
+import {readFileSync} from 'node:fs';
 import {postBayuLedgerStageOnIsolatedPg} from './bayu-ledger-schema-stage.mjs';
 const uri=new URL(process.env.BAYU_SCHEMA_QA_PG_URL??'postgresql://invalid@invalid.invalid/invalid');
-if(process.env.NODE_ENV!=='test'||uri.hostname!=='127.0.0.1'||uri.port!=='55487'||uri.pathname!=='/bayu_schema_ci'||uri.username!=='postgres')throw Error('QA_LOCALHOST_ONLY');
+if(process.env.NODE_ENV!=='test'||uri.hostname!=='127.0.0.1'||uri.port!=='55487'||!['/bayu_schema_ci','/bayu_schema_mirror_ci'].includes(uri.pathname)||uri.username!=='postgres')throw Error('QA_LOCALHOST_ONLY');
+const mirrorMode=uri.pathname==='/bayu_schema_mirror_ci';
 const pool=new pg.Pool({connectionString:uri.toString(),max:2});
 const run=async()=>{const c=await pool.connect();try{return await postBayuLedgerStageOnIsolatedPg(c)}finally{c.release()}};
 const q=(s,p)=>pool.query(s,p);
@@ -38,9 +40,9 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
    INSERT INTO sport_center.accounting_journal_lines(journal_id,line_type,account_code,account_name,amount) VALUES
     (1128,'debit','1-1024-CST','Clearing',300000),(1128,'credit','4-1017-CST','Revenue',270270.27),(1128,'credit','2-1020-CST','Tax',29729.73);
    UPDATE sport_center.accounting_journals SET status='posted' WHERE id=1128;
-   INSERT INTO public.accounting_entries(id,entry_number,journal_id,date,ref,status,entry_status,source,source_id,total_debit,total_credit,company_id,created_by_id)
-    VALUES(33443,'QA46',8194,'2026-09-08','QA46','draft','DRAFT','sport_center_payment',530,300000,300000,1,'qa-only'),
-          (33462,'QA51',8194,'2026-09-08','QA51','draft','DRAFT','sport_center_payment',540,300000,300000,1,'qa-only');
+   INSERT INTO public.accounting_entries(id,entry_number,journal_id,date,ref,status,entry_status,source,source_id,total_debit,total_credit,company_id,created_by_id,payment_method)
+    VALUES(33443,'QA46',8194,'2026-09-08','QA46','draft','DRAFT','sport_center_payment',530,300000,300000,1,'qa-only','qris'),
+          (33462,'QA51',8194,'2026-09-08','QA51','draft','DRAFT','sport_center_payment',540,300000,300000,1,'qa-only','qris');
    INSERT INTO public.accounting_entry_lines(entry_id,account_id,debit,credit,company_id)
     SELECT e.id,l.a,l.d,l.c,1 FROM public.accounting_entries e CROSS JOIN(VALUES(49109,0,29730),(72354,0,270270),(75590,300000,0))l(a,d,c);
    UPDATE public.accounting_entries SET status='posted',entry_status='POSTED' WHERE id IN(33443,33462);
@@ -68,6 +70,27 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
    SELECT setval(pg_get_serial_sequence('public.accounting_entries','id'),33462);`);
   await q(`CREATE FUNCTION sport_center.qa_detect_membership_bridge() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'QA_CANONICAL_BRIDGE_WOULD_FIRE'; END $$;
    CREATE TRIGGER qa_detect_membership_bridge AFTER INSERT OR UPDATE OF amount,payment_method,payment_proof_url,status,confirmed_at,mutation_key,accounting_ref,updated_at ON sport_center.sport_membership_payments FOR EACH ROW WHEN (lower(COALESCE(new.status,''))='confirmed') EXECUTE FUNCTION sport_center.qa_detect_membership_bridge()`);
+  if(mirrorMode){
+   // Install the hash-matching captured function AFTER synthetic seed only
+   // inside the dedicated local fixture database. No other fixture removes it.
+   await q(readFileSync(new URL('./bayu-mirror-sync-captured.qa.sql',import.meta.url),'utf8'));
+   const original=await snapshot();
+   const client=await pool.connect();
+   try{
+    await client.query('BEGIN');
+    await client.query("UPDATE public.sport_payments SET status='reversed',posting_status='reversed' WHERE id=205515");
+    const marker=(await client.query("SELECT status,posting_status,posting_error FROM public.sport_payments WHERE id=205515")).rows[0];
+    assert.equal(marker.status,'reversed');assert.equal(marker.posting_status,'manual_review');
+    assert.match(marker.posting_error,/reversal\/correction workflow/);
+   }finally{await client.query('ROLLBACK');client.release()}
+   assert.deepEqual(await snapshot(),original);
+   await assert.rejects(run(),/BAYU_SCHEMA_MIRROR_REVIEW_REQUIRED/);
+   assert.deepEqual(await snapshot(),original);
+   const guard=(await q("SELECT md5(pg_get_functiondef(p.oid)) hash,t.tgenabled FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgname='trg_sync_sport_payment_to_accounting' AND t.tgrelid='public.sport_payments'::regclass")).rows[0];
+   assert.deepEqual(guard,{hash:'020899e0125cb64c75c82e2481894e7a',tgenabled:'O'});
+   console.log('PASS_BAYU_ACTUAL_MIRROR_REVIEW_FULL_ROLLBACK');
+   return;
+  }
   const initial=await snapshot();
   await assert.rejects(q("UPDATE sport_center.sport_membership_payments SET period_start='2026-10-09',updated_at=now() WHERE id=75"),/QA_CANONICAL_BRIDGE_WOULD_FIRE/);
   assert.deepEqual(await snapshot(),initial);

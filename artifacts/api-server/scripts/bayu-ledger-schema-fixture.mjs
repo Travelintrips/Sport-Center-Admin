@@ -9,7 +9,7 @@ const take=(start,end)=> {
  return source.slice(i,j+end.length);
 };
 const parts=[
- "DO $$ BEGIN IF current_database() <> 'bayu_schema_ci' THEN RAISE EXCEPTION 'QA_DATABASE_ONLY'; END IF; END $$;",
+ "DO $$ BEGIN IF current_database() NOT IN ('bayu_schema_ci','bayu_schema_mirror_ci') THEN RAISE EXCEPTION 'QA_DATABASE_ONLY'; END IF; END $$;",
  'CREATE SCHEMA sport_center;',
  // Column subset follows the checked-in Drizzle membership, booking and
  // payment schemas. No production booking/settlement triggers are installed.

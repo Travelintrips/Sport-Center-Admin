@@ -9,7 +9,7 @@ const publicExpected=[[49109,0,29730],[72354,0,270270],[75590,300000,0]].sort();
 export async function postBayuLedgerStageOnIsolatedPg(client) {
  check(process.env.NODE_ENV==='test','TEST_ONLY');
  const identity=await client.query("SELECT current_database() db,to_regclass('sport_center.bayu_schema_qa_marker') IS NOT NULL marker");
- check(identity.rows[0]?.db==='bayu_schema_ci'&&identity.rows[0]?.marker===true,'DATABASE_ONLY');
+ check(['bayu_schema_ci','bayu_schema_mirror_ci'].includes(identity.rows[0]?.db)&&identity.rows[0]?.marker===true,'DATABASE_ONLY');
  await client.query('BEGIN');
  try{
   await client.query("SET LOCAL lock_timeout='4s'");
@@ -102,6 +102,12 @@ export async function postBayuLedgerStageOnIsolatedPg(client) {
     FROM public.gl_tax_lines WHERE id=3982 RETURNING id`,[b])).rows[0].id;
   check((await client.query("UPDATE sport_center.sport_payments SET status='rejected' WHERE id=540 AND source_membership_payment_id=51 AND status='confirmed' AND settlement_status='unsettled'")).rowCount===1,'CANONICAL_VOID');
   check((await client.query("UPDATE public.sport_payments SET status='reversed',posting_status='reversed',updated_at=now() WHERE id=205515 AND source_payment_id=540 AND accounting_payment_id=11628 AND entry_id=33462 AND status='paid' AND posting_status='posted'")).rowCount===1,'MIRROR_VOID');
+  // The live sync trigger may legitimately queue an accounting review.
+  // A row-count alone does not prove finality. Abort the entire financial
+  // transaction if the review is required; never reset the marker here.
+  const mirrorState=(await client.query("SELECT status,posting_status,posting_error FROM public.sport_payments WHERE id=205515")).rows[0];
+  check(mirrorState?.posting_status!=='manual_review','MIRROR_REVIEW_REQUIRED');
+  check(mirrorState?.status==='reversed'&&mirrorState?.posting_status==='reversed'&&mirrorState?.posting_error==null,'MIRROR_POST_STATE');
   check((await client.query("UPDATE public.sport_bookings SET status='cancelled',payment_status='cancelled',updated_at=now() WHERE id=15161 AND sc_booking_id=791 AND payment_status='paid'")).rowCount===1,'MIRROR_BOOKING_VOID');
   // The fixture models the desired membership transition without changing
   // cash or creating a new payment. Live runtime trigger behavior and
