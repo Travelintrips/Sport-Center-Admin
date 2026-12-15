@@ -190,6 +190,11 @@ test("actual HTTP Owner preflight uses read-only repeatable-read PostgreSQL and 
  expect(result.body.accountingDraft.postingDateApprovedForExecution).toBe(false);
  expect(result.body.postingPeriodImpact.selectedDraftPostingDate).toBe("2026-09-08");
  expect(result.body.accountingDraft.executable).toBe(false);
+ expect(result.body.financeReviewHandoff).toMatchObject({
+   status:"DRAFT_READY_FOR_FINANCE_REVIEW",snapshotDigest:result.body.reviewFingerprint,
+   duplicatePublicEntryId:33462,preservePublicEntryId:33443,
+   reviewDecisionStatus:"NOT_VERIFIED",decisionRecordingEnabled:false,executionAllowed:false,
+ });
  expect(result.body.reportingImpact.accounts).toContainEqual(expect.objectContaining({accountId:75590,intendedNet:300000,currentFilterAfterReversalNet:null}));
  expect(result.body.currentMembership).toEqual({id:80,start:"2026-12-11",end:"2027-01-11",status:"active"});
  expect(result.body.merchantSource).toBe("DEV_SANDBOX");
@@ -285,6 +290,7 @@ test("actual PostgreSQL five period checks invalidate reviewed snapshot, includi
    expect(changed.body.postingPeriodImpact.closedOrBankReviewPeriods).toEqual(["2026-09"]);
    expect(changed.body.reviewFingerprint).not.toBe(before.body.reviewFingerprint);expect(changed.body.blockers).toContain("PERIOD_CLOSURE_REVIEW_REQUIRED");
    expect(changed.body.postingPeriodImpact.dateSelected).toBe(false);expect(changed.body.accountingDraft.postingDate).toBeNull();expect(writeAttempted).toBe(false);
+   expect(changed.body.financeReviewHandoff).toMatchObject({status:"SOURCE_OR_PERIOD_HOLD",snapshotDigest:changed.body.reviewFingerprint,draftPostingDate:null,executionAllowed:false});
   }finally{await pool.query("DELETE FROM "+table)}
  }
 },15000);
@@ -297,12 +303,14 @@ test("reported public tax and changed original internal line refuse draft and in
   const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
   expect(r.status).toBe(200);expect(r.body.accountingDraft.status).toBe("TAX_SOURCE_OR_REPORTING_REVIEW_REQUIRED");
   expect(r.body.accountingDraft.draft).toBeNull();expect(r.body.accountingDraft.postingDate).toBeNull();expect(r.body.reviewFingerprint).not.toBe(before.body.reviewFingerprint);
+  expect(r.body.financeReviewHandoff).toMatchObject({status:"SOURCE_OR_PERIOD_HOLD",snapshotDigest:r.body.reviewFingerprint,draftPostingDate:null,executionAllowed:false});
  }finally{await pool.query("UPDATE public.gl_tax_lines SET is_reported=false WHERE id=3982")}
  await pool.query("UPDATE sport_center.accounting_journal_lines SET amount=29730 WHERE id=3393");
  try{
   const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
   expect(r.status).toBe(200);expect(r.body.accountingDraft.status).toBe("ACCOUNTING_LINE_SOURCE_DRIFT");
   expect(r.body.accountingDraft.draft).toBeNull();expect(r.body.accountingDraft.postingDate).toBeNull();expect(r.body.reviewFingerprint).not.toBe(before.body.reviewFingerprint);
+  expect(r.body.financeReviewHandoff).toMatchObject({status:"SOURCE_OR_PERIOD_HOLD",snapshotDigest:r.body.reviewFingerprint,draftPostingDate:null,executionAllowed:false});
   expect(writeAttempted).toBe(false);
  }finally{await pool.query("UPDATE sport_center.accounting_journal_lines SET amount=29729.73 WHERE id=3393")}
 },15000);

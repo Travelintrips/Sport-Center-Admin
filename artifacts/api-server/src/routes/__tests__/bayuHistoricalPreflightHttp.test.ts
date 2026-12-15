@@ -123,6 +123,16 @@ test("Owner receives a read-only NO_GO with exact source and fingerprint",async(
  expect(r.body.blockers).toContain("PUBLIC_ENTRY_33462_REVERSAL_REQUIRED_PRESERVE_33443");
  expect(r.body.publicAccounting.doNotReverseWholeJournal).toBe(true);
  expect(r.body.blockers).toContain("OWNER_RELEASE_APPROVAL_REQUIRED");
+ expect(r.body.blockers).toContain("FINANCE_HISTORICAL_DUPLICATE_REVIEW_DECISION_REQUIRED");
+ expect(r.body.financeReviewHandoff).toMatchObject({
+   status:"DRAFT_READY_FOR_FINANCE_REVIEW",snapshotDigest:r.body.reviewFingerprint,
+   duplicateMembershipPaymentId:51,originalSportCenterJournalId:1128,
+   duplicatePublicEntryId:33462,preservePublicEntryId:33443,
+   draftPostingDate:"2026-09-08",cashOutflowAllowed:false,
+   reviewDecisionStatus:"NOT_VERIFIED",decisionRecordingEnabled:false,
+   executionAllowed:false,novemberReceiptCreationAllowed:false,
+ });
+ expect(r.body.financeReviewHandoff.purpose).not.toBe(r.body.financeReviewHandoff.ownerOtpPurpose);
  expect(capturedSql).toBe(5);expect(writes).toBe(0);
 });
 test("finance role can review but not execute",async()=>{
@@ -142,6 +152,7 @@ test("changed payment 75 blocks the correction preview",async()=>{
  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  expect(r.status).toBe(200);expect(r.body.sourceState).toBe("DRIFT_REVIEW_REQUIRED");
  expect(r.body.correctionPreview).toBeNull();expect(writes).toBe(0);
+ expect(r.body.financeReviewHandoff.status).toBe("SOURCE_OR_PERIOD_HOLD");
 });
 test("a POST cannot execute financial correction",async()=>{
  const r=await request(app).post("/memberships/80/historical-correction-preflight")
@@ -160,4 +171,5 @@ test("September source period drift fails closed as read-only NO_GO",async()=>{
  const r=await request(app).get("/memberships/80/historical-correction-preflight").set("x-test-role","owner");
  expect(r.status).toBe(200);expect(r.body.sourceState).toBe("DRIFT_REVIEW_REQUIRED");
  expect(r.body.correctionPreview).toBeNull();expect(writes).toBe(0);
+ expect(r.body.financeReviewHandoff.status).toBe("SOURCE_OR_PERIOD_HOLD");
 });

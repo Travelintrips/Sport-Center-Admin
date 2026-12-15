@@ -1210,6 +1210,7 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
     // issuer/acquirer cross-reference and signed Owner receipt are still
     // required before any money or access is changed.
     blockers.push("NOVEMBER_ISSUER_ACQUIRER_PROVENANCE_REQUIRED");
+    blockers.push("FINANCE_HISTORICAL_DUPLICATE_REVIEW_DECISION_REQUIRED");
     blockers.push("OWNER_RELEASE_APPROVAL_REQUIRED");
     blockers.push("ATOMIC_CORRECTION_EXECUTOR_NOT_DEPLOYED");
     // The digest binds the reviewer to a concrete immutable *reading* of
@@ -1277,6 +1278,27 @@ router.get("/memberships/:id/historical-correction-preflight", adminMiddleware, 
       membershipId, caseId:"SC-BAYU-80-20261214", readOnly:true,
       decision:"NO_GO", blockers,reviewFingerprint,reviewFingerprintAlgorithm:"sha256",reviewFingerprintVersion:"v9", reportingImpact, postingPeriodImpact, accountingDraft,
       correctionPreview, correctionPreviewIsExecutable:false,
+      // Handoff is a draft bound to the same read-only source snapshot.
+      // It must never be confused with a persisted Finance decision or OTP.
+      financeReviewHandoff:{
+        purpose:"sc-bayu-80-historical-duplicate-finance-review-v1",
+        status:sourceReady&&currentMembershipExact&&journalExact&&reversalCount===0&&
+          publicPostingExact&&octoberClaimExact&&pendingCount===0&&
+          accountingDraft.sourceExact&&accountingDraft.postingDate!==null
+          ?"DRAFT_READY_FOR_FINANCE_REVIEW":"SOURCE_OR_PERIOD_HOLD",
+        snapshotDigest:reviewFingerprint, snapshotVersion:"v9",
+        companyId:1,membershipId:80,duplicateMembershipPaymentId:51,
+        originalSportCenterJournalId:1128,duplicatePublicEntryId:33462,
+        preservePublicEntryId:33443,publicAccountingPaymentId:11628,
+        requestedPostingDate:accountingDraft.requestedPostingDate,
+        draftPostingDate:accountingDraft.postingDate,
+        cashOutflowAllowed:false, novemberReceiptCreationAllowed:false,
+        reviewDecisionStatus:"NOT_VERIFIED",decisionRecordingEnabled:false,
+        ownerOtpPurpose:"sc-bayu-80-dual-ledger-correction-v1",
+        requiredDecisions:["DUPLICATE_NO_BANK_OUTFLOW","TAX_TREATMENT_AND_HISTORICAL_POSTING_PERIOD",
+          "AUTHORIZED_MIRROR_REVIEW_FINALIZATION","REPORT_PAIR_RECONCILIATION"],
+        executionAllowed:false,
+      },
       sourceState:sourceReady&&currentMembershipExact?"UNCHANGED":"DRIFT_REVIEW_REQUIRED",
       currentMembership, currentMembershipMustBePreserved:true,
       originalJournal:journalExact?"VERIFIED":"DRIFT_REVIEW_REQUIRED",
