@@ -384,6 +384,10 @@ test("DEV Finance assessment is a separate non-posting decision with existing CS
  const get=()=>request(app).get(root+"preflight").set("x-test-role","owner");
  const owner=(digest:string)=>request(app).post(root+"review-request").set("x-test-role","owner").send({snapshotDigest:digest});
  const priorFlag=process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED;
+ const priorRevision=process.env.SC_DEV_REVISION;
+ const readiness=(role="owner",user=9001)=>request(app).get(root+"authorization-readiness")
+   .set("x-test-role",role).set("x-test-user",String(user));
+
  const snap=await get();
  const digest=snap.body.reviewFingerprint;
  const payload={requestId:"1",snapshotDigest:digest,decision:"ACCEPT_ACCOUNTING_DRAFT",
@@ -415,6 +419,11 @@ test("DEV Finance assessment is a separate non-posting decision with existing CS
   reviewRequestEnabled=true;
   expect((await assess()).status).toBe(404);
   process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED="true";
+  process.env.SC_DEV_REVISION="b".repeat(40);
+  expect((await readiness("finance",9010)).status).toBe(403);
+  expect((await readiness("owner",9999)).status).toBe(403);
+  expect((await readiness()).body).toMatchObject({status:"ASSESSMENT_MISSING_OR_AMBIGUOUS",otpIssuanceAllowed:false,executionAllowed:false});
+
   expect((await assess()).status).toBe(409);
   expect((await assess(payload,"owner",9001)).status).toBe(403);
   expect((await assess(payload,"finance",9011)).status).toBe(403);
@@ -450,8 +459,34 @@ test("DEV Finance assessment is a separate non-posting decision with existing CS
     metadata:{snapshotDigest:digest,requestId:payload.requestId,decision:"ACCEPT_ACCOUNTING_DRAFT",executionAllowed:false,postingAllowed:false,stillRequired:["AUTHORIZED_MIRROR_REVIEW_FINALIZATION","REPORT_PAIR_RECONCILIATION","OWNER_OTP"]}});
   expect((await assess()).status).toBe(409);
   expect((await get()).body.financeReviewHandoff.reviewDecisionStatus).toBe("NOT_VERIFIED");
+  writeAttempted=false;
+  const bound=await readiness();
+  expect(bound.status).toBe(200);
+  expect(bound.body).toMatchObject({status:"ACCOUNTING_DRAFT_BOUND_NO_RELEASE",decision:"NO_GO",readOnly:true,otpIssuanceAllowed:false,ownerOtpVerified:false,executionAllowed:false,financePostingAllowed:false});
+  expect(bound.body.contextDigest).toMatch(/^[a-f0-9]{64}$/);
+  expect(writeAttempted).toBe(false);
+  expect(lastTransactionWasReadOnly).toBe(true);
+  expect((await readiness()).body.contextDigest).toBe(bound.body.contextDigest);
+  process.env.SC_DEV_REVISION="c".repeat(40);
+  expect((await readiness()).body.contextDigest).not.toBe(bound.body.contextDigest);
+  process.env.SC_DEV_REVISION="b".repeat(40);
+  await pool.query("UPDATE public.users SET is_active=false WHERE id=9010");
+  try {expect((await readiness()).body).toMatchObject({status:"FINANCE_AUTHORITY_CHANGED",contextDigest:null,executionAllowed:false});}
+  finally {await pool.query("UPDATE public.users SET is_active=true WHERE id=9010")}
+  await pool.query("UPDATE public.approval_requests SET status='approved' WHERE doc_type='bayu_historical_duplicate_finance_assessment'");
+  try {expect((await readiness()).body).toMatchObject({status:"ASSESSMENT_EVIDENCE_MISMATCH",contextDigest:null});}
+  finally {await pool.query("UPDATE public.approval_requests SET status='reviewed' WHERE doc_type='bayu_historical_duplicate_finance_assessment'")}
+  await pool.query("UPDATE public.approval_requests SET metadata=jsonb_set(metadata,'{decision}',to_jsonb($1::text)) WHERE doc_type='bayu_historical_duplicate_finance_assessment'",["REJECT_ACCOUNTING_DRAFT"]);
+  try {expect((await readiness()).body).toMatchObject({status:"ACCOUNTING_DRAFT_REJECTED",contextDigest:null,otpIssuanceAllowed:false});}
+  finally {await pool.query("UPDATE public.approval_requests SET metadata=jsonb_set(metadata,'{decision}',to_jsonb($1::text)) WHERE doc_type='bayu_historical_duplicate_finance_assessment'",["ACCEPT_ACCOUNTING_DRAFT"])}
+  await pool.query("UPDATE sport_center.sport_membership_payments SET period_end='2027-01-12' WHERE id=138");
+  try {expect((await readiness()).body).toMatchObject({status:"SOURCE_OR_PERIOD_HOLD",contextDigest:null});}
+  finally {await pool.query("UPDATE sport_center.sport_membership_payments SET period_end='2027-01-11' WHERE id=138")}
+  expect((await readiness()).body.contextDigest).toBe(bound.body.contextDigest);
   expect(await financialState()).toEqual(before);
  }finally{
+  if(priorRevision===undefined)delete process.env.SC_DEV_REVISION;
+  else process.env.SC_DEV_REVISION=priorRevision;
   if(priorFlag===undefined)delete process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED;
   else process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED=priorFlag;
   await pool.query("DELETE FROM public.approval_requests; DELETE FROM sport_center.users WHERE id BETWEEN 9010 AND 9013; DELETE FROM public.users WHERE id BETWEEN 9010 AND 9013");

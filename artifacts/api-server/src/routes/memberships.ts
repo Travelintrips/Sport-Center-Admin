@@ -1554,6 +1554,126 @@ router.post("/memberships/:id/historical-correction-finance-assessment", adminMi
   }
 });
 
+// Read-only handoff: bind a current, distinct Finance draft assessment to
+// the Owner and candidate revision, without issuing/consuming an OTP or posting.
+router.get("/memberships/:id/historical-correction-authorization-readiness", adminMiddleware, async (req,res) => {
+  res.setHeader("Cache-Control","no-store");
+  if (!bayuFinanceReviewRequestEnabled() || process.env.BAYU_FINANCE_ASSESSMENT_DEV_ENABLED!=="true") {
+    res.status(404).json({code:"BAYU_AUTHORIZATION_READINESS_DISABLED"});return;
+  }
+  const session=(req as any).user;
+  if (session?.role!=="owner" || !Number.isSafeInteger(session.userId) || session.userId<=0) {
+    res.status(403).json({code:"BAYU_AUTHORIZATION_OWNER_REQUIRED"});return;
+  }
+  if (req.params.id!=="80") {
+    res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"});return;
+  }
+  try {
+    const result=await db.transaction(async(tx)=>{
+      await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+      const owners=await tx.execute(sql`
+        SELECT s.email FROM sport_center.users s
+        JOIN public.users p ON lower(btrim(p.email))=lower(btrim(s.email))
+        WHERE s.id=${session.userId} AND s.role::text='owner'
+          AND lower(coalesce(s.account_status,''))='active'
+          AND p.role='super_admin' AND p.system_role='super_admin' AND p.is_active IS TRUE
+          AND lower(coalesce(p.status,''))='active' AND p.company_id IS NULL LIMIT 2
+      `);
+      const owner=owners.rows[0] as any;
+      if (owners.rows.length!==1 || typeof owner?.email!=="string" || !owner.email.trim()) {
+        return {status:403,body:{code:"BAYU_AUTHORIZATION_LINKED_OWNER_REQUIRED"}};
+      }
+      const snapshot=await readBayuHistoricalSnapshot(tx);
+      const response=(assessmentStatus:string,contextDigest:string|null=null)=>({
+        status:assessmentStatus,decision:"NO_GO",readOnly:true,contextDigest,
+        snapshotDigest:snapshot.reviewFingerprint,otpIssuanceAllowed:false,
+        ownerOtpVerified:false,executionAllowed:false,financePostingAllowed:false,
+        unresolved:["AUTHORIZED_MIRROR_REVIEW_FINALIZATION","REPORT_PAIR_RECONCILIATION",
+          "INDEPENDENT_SIGNED_RELEASE_EVIDENCE","OWNER_OTP","ISSUER_ACQUIRER_BANK_CORRELATION"],
+      });
+      if (snapshot.financeReviewHandoff.status!=="DRAFT_READY_FOR_FINANCE_REVIEW") {
+        return {status:200,body:response("SOURCE_OR_PERIOD_HOLD")};
+      }
+      const rows=await tx.execute(sql`
+        SELECT id,doc_type,requested_by,status,approver_role,approval_type,metadata,
+          approved_by,approved_at,decided_by,decided_at
+        FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_id=80
+          AND doc_type IN ('bayu_historical_duplicate_review','bayu_historical_duplicate_finance_assessment')
+        ORDER BY id LIMIT 3
+      `);
+      if (rows.rows.length!==2) return {status:200,body:response("ASSESSMENT_MISSING_OR_AMBIGUOUS")};
+      const p=rows.rows.find(r=>r.doc_type==="bayu_historical_duplicate_review") as any;
+      const f=rows.rows.find(r=>r.doc_type==="bayu_historical_duplicate_finance_assessment") as any;
+      const m=p?.metadata; const a=f?.metadata;
+      const exactList=(value:unknown,expected:string[])=>Array.isArray(value) &&
+        value.length===expected.length && expected.every((v,i)=>value[i]===v);
+      const same=(x:unknown,y:unknown)=>typeof x==="string" && typeof y==="string" &&
+        x.trim().toLowerCase()===y.trim().toLowerCase();
+      const digest=snapshot.reviewFingerprint;
+      const postingDate=snapshot.financeReviewHandoff.draftPostingDate;
+      if (!p || !f || !same(p.requested_by,owner.email) || !same(f.requested_by,owner.email) ||
+          p.status!=="pending" || p.approval_type!=="historical_duplicate_review_request" ||
+          p.approver_role!=="finance_approver" || p.approved_by!==null || p.approved_at!==null ||
+          p.decided_by!==null || p.decided_at!==null ||
+          m?.purpose!=="sc-bayu-80-historical-duplicate-finance-review-v1" ||
+          m?.requestOnly!==true || m?.executionAllowed!==false || m?.snapshotDigest!==digest ||
+          m?.snapshotVersion!=="v9" || m?.membershipId!==80 || m?.duplicateMembershipPaymentId!==51 ||
+          m?.octoberMembershipPaymentId!==75 || m?.duplicatePublicEntryId!==33462 ||
+          m?.preservePublicEntryId!==33443 || m?.originalSportCenterJournalId!==1128 ||
+          m?.draftPostingDate!==postingDate || m?.cashOutflowAllowed!==false ||
+          m?.novemberReceiptCreationAllowed!==false ||
+          f.status!=="reviewed" || f.approver_role!=="finance_approver" ||
+          f.approval_type!=="historical_duplicate_finance_assessment" ||
+          f.approved_by!==null || f.approved_at!==null || typeof f.decided_by!=="string" ||
+          !f.decided_by.trim() || same(f.decided_by,owner.email) ||
+          a?.purpose!=="sc-bayu-80-accounting-draft-finance-assessment-v1" ||
+          a?.requestId!==String(p.id) || a?.snapshotDigest!==digest || a?.snapshotVersion!=="v9" ||
+          a?.membershipId!==80 || a?.duplicateMembershipPaymentId!==51 ||
+          a?.octoberMembershipPaymentId!==75 || a?.postingDate!==postingDate ||
+          !["ACCEPT_ACCOUNTING_DRAFT","REJECT_ACCOUNTING_DRAFT"].includes(a?.decision) ||
+          typeof a?.reason!=="string" || a.reason.trim().length<12 || a.reason.trim().length>1000 ||
+          !exactList(a?.reviewScope,["DUPLICATE_NO_BANK_OUTFLOW","TAX_TREATMENT_AND_HISTORICAL_POSTING_PERIOD"]) ||
+          !exactList(a?.stillRequired,["AUTHORIZED_MIRROR_REVIEW_FINALIZATION","REPORT_PAIR_RECONCILIATION","OWNER_OTP"]) ||
+          a?.cashOutflowAllowed!==false || a?.novemberReceiptCreationAllowed!==false ||
+          a?.postingAllowed!==false || a?.executionAllowed!==false || a?.ownerOtpVerified!==false) {
+        return {status:200,body:response("ASSESSMENT_EVIDENCE_MISMATCH")};
+      }
+      // Recheck the actual recorded reviewer against existing CST permissions.
+      const finance=await tx.execute(sql`
+        SELECT s.id FROM sport_center.users s
+        JOIN public.users p ON lower(btrim(p.email))=lower(btrim(s.email))
+        WHERE lower(btrim(s.email))=lower(btrim(${f.decided_by})) AND s.role::text='finance'
+          AND lower(coalesce(s.account_status,''))='active'
+          AND p.role='finance' AND p.is_active IS TRUE AND lower(coalesce(p.status,''))='active'
+          AND (p.company_id=1 OR (p.company_id IS NULL AND EXISTS (
+            SELECT 1 FROM public.user_allowed_companies c
+            WHERE c.user_id::text=p.id::text AND c.company_id=1
+          ))) LIMIT 2
+      `);
+      if (finance.rows.length!==1) return {status:200,body:response("FINANCE_AUTHORITY_CHANGED")};
+      const decidedAt=f.decided_at instanceof Date?f.decided_at:new Date(f.decided_at??"");
+      const revision=process.env.SC_DEV_REVISION??"";
+      if (!/^[a-f0-9]{40}$/.test(revision) || !Number.isFinite(decidedAt.getTime()) ||
+          decidedAt.getTime()>Date.now()+1000) {
+        return {status:200,body:response("ASSESSMENT_CONTEXT_INVALID")};
+      }
+      if (a.decision!=="ACCEPT_ACCOUNTING_DRAFT") return {status:200,body:response("ACCOUNTING_DRAFT_REJECTED")};
+      // This hash is only a future OTP context binding. It is not a signed
+      // receipt, OTP, permission, or release authorization.
+      const contextDigest=createHash("sha256").update(JSON.stringify([
+        "sc-bayu-80-dual-ledger-correction-v1",revision,digest,String(p.id),String(f.id),
+        owner.email.trim().toLowerCase(),f.decided_by.trim().toLowerCase(),decidedAt.toISOString(),
+        postingDate,a.decision,a.reason,
+      ])).digest("hex");
+      return {status:200,body:response("ACCOUNTING_DRAFT_BOUND_NO_RELEASE",contextDigest)};
+    });
+    res.status(result.status).json(result.body);
+  } catch(err) {
+    req.log.error({err},"Bayu Owner authorization readiness unavailable");
+    res.status(503).json({code:"BAYU_AUTHORIZATION_READINESS_UNAVAILABLE"});
+  }
+});
+
 router.get("/memberships/:id/payments", adminMiddleware, async (req, res) => {
   try {
     const id = parseInt(String(req.params.id));
