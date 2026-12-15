@@ -176,7 +176,7 @@ test("standard Owner test sessions are issued by the production auth createToken
   const response = await request.get("/admin/release-approval/target")
     .set("Authorization", "Bearer " + createIssuedToken!(1,"owner"));
   expect(response.status).toBe(200);
-  expect(response.body.target.pullRequest).toBe(939);
+  expect(response.body.target.pullRequest).toBe(938);
 });
 
 test("linked global Super Admin is required even for a Sport Center Owner or admin session", async () => {
@@ -286,15 +286,38 @@ test("SC939 rehearses five policy changes with a non-owner role, then rolls back
     expect((await db.query("SELECT doc_id FROM public.approval_requests")).rows).toEqual([{doc_id:939}]);
     await db.query("RESET ROLE");
     expect((await db.query("SELECT id FROM public.approval_requests WHERE doc_id=915")).rows).toEqual(history.rows);
+    // Keep the original #915 -> #939 rehearsal and then verify #939 -> #938
+    // inside this same disposable transaction. No live database use.
+    const before938 = (await db.query("SELECT id FROM public.approval_requests WHERE doc_id IN (915,939) ORDER BY id")).rows;
+    expect(before938).toHaveLength(2);
+    const nextCandidate = readFileSync(new URL("../../../../../scripts/sc938-approval-rehearsal.sql",import.meta.url),"utf8");
+    const nextPurpose = "sport-center-release:Travelintrips/Sport-Center-Admin:938:8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81";
+    await db.query(nextCandidate);
+    await db.query("SET LOCAL ROLE sc_release_approval_dev");
+    await denied(issue,[actor,purpose]);
+    await denied(issue,[actor,previous]);
+    await denied(issue,["admin-test@example.invalid",nextPurpose]);
+    const nextOtpId = (await db.query(issue,[actor,nextPurpose])).rows[0].id;
+    await denied(record,[938,actor,metadata(otpId,"8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81")]);
+    await denied(record,[938,actor,metadata(nextOtpId,"8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81")]);
+    const verifiedNext = await db.query("UPDATE public.bizportal_email_otp_codes SET verified_at=now() WHERE id=$1 AND purpose=$2",[nextOtpId,nextPurpose]);
+    expect(verifiedNext.rowCount).toBe(1);
+    await denied(record,[939,actor,metadata(nextOtpId,"8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81")]);
+    await denied(record,[938,actor,metadata(nextOtpId,"02e233285c0727c0793ef6c7d2164a9ee37d7da4")]);
+    await db.query(record,[938,actor,metadata(nextOtpId,"8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81")]);
+    expect((await db.query("SELECT doc_id FROM public.approval_requests")).rows).toEqual([{doc_id:938}]);
+    await db.query("RESET ROLE");
+    expect((await db.query("SELECT id FROM public.approval_requests WHERE doc_id IN (915,939) ORDER BY id")).rows).toEqual(before938);
+
   } finally {
     try { await db.query("ROLLBACK"); } finally { db.release(); }
   }
   expect((await pool.query("SELECT count(*)::int AS n FROM public.approval_requests")).rows[0].n).toBe(0);
 });
 
-test("SC939 email, session target and receipt stay bound to this commit and preserve SC915 history", async () => {
+test("SC938 email, session target and receipt stay bound to this commit and preserve SC915 history", async () => {
   const actor = "owner-test@example.invalid";
-  const purpose = "sport-center-release:Travelintrips/Sport-Center-Admin:939:02e233285c0727c0793ef6c7d2164a9ee37d7da4";
+  const purpose = "sport-center-release:Travelintrips/Sport-Center-Admin:938:8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81";
   const previous = "sport-center-release:Travelintrips/Sport-Center-Admin:915:a1ff588f06c78cd87ed3f0d045f9b4533c695809";
   const history = await pool.query(
     "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,attempts,expires_at,verified_at) VALUES($1,'fixture',$2,0,now()-interval '1 day',now()-interval '2 days') RETURNING *",
@@ -307,16 +330,16 @@ test("SC939 email, session target and receipt stay bound to this commit and pres
   expect(issue.status).toBe(202);
   expect(issue.body.target).toEqual(sessionCheck.body.target);
   const mail = mailByRecipient.get(actor);
-  expect(mail.subject).toContain("PR #939");
-  expect(mail.text).toContain("Commit SHA: 02e233285c0727c0793ef6c7d2164a9ee37d7da4");
+  expect(mail.subject).toContain("PR #938");
+  expect(mail.text).toContain("Commit SHA: 8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81");
   expect(mail.text).not.toContain("#915");
   const result = await request.post("/admin/release-approval/otp/verify").set("Authorization","Bearer " + owner)
     .send({code:otpFromMail(actor)});
   expect(result.status).toBe(200);
   const ledger = await pool.query("SELECT a.doc_id,a.doc_number,a.metadata,otp.purpose FROM public.approval_requests a JOIN public.bizportal_email_otp_codes otp ON otp.id::text=a.metadata->>'otpEvidenceId'");
   expect(ledger.rows).toHaveLength(1);
-  expect(ledger.rows[0]).toMatchObject({doc_id:939,doc_number:"SC-RELEASE-PR939-02e23328",purpose,
-    metadata:{pullRequest:939,head_sha:"02e233285c0727c0793ef6c7d2164a9ee37d7da4",target_environment:"production"}});
+  expect(ledger.rows[0]).toMatchObject({doc_id:938,doc_number:"SC-RELEASE-PR938-8b5c79b5",purpose,
+    metadata:{pullRequest:938,head_sha:"8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81",target_environment:"production"}});
   expect((await pool.query("SELECT * FROM public.bizportal_email_otp_codes WHERE purpose=$1",[previous])).rows).toEqual(history.rows);
 });
 
@@ -336,8 +359,8 @@ test("Owner OTP route emails code and commits SHA-bound receipt in isolated Post
   const verified = await request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code });
   expect(verified.status).toBe(200);
   expect(verified.body.status).toBe("approved");
-  expect(verified.body.target.pullRequest).toBe(939);
-  expect(verified.body.target.headSha).toBe("02e233285c0727c0793ef6c7d2164a9ee37d7da4");
+  expect(verified.body.target.pullRequest).toBe(938);
+  expect(verified.body.target.headSha).toBe("8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81");
   expect(typeof verified.body.approvalId).toBe("string");
   expect(verified.body.approvalId).toMatch(/^\d+$/);
   expect(verified.body.releaseReference).toBe("approval_requests:" + verified.body.approvalId);
@@ -353,7 +376,7 @@ test("Owner OTP route emails code and commits SHA-bound receipt in isolated Post
   expect(receipt.rows[0].approver_role).toBe("owner");
   expect(receipt.rows[0].approval_type).toBe("signed_email_otp");
   expect(receipt.rows[0].metadata.repository).toBe("Travelintrips/Sport-Center-Admin");
-  expect(receipt.rows[0].metadata.head_sha).toBe("02e233285c0727c0793ef6c7d2164a9ee37d7da4");
+  expect(receipt.rows[0].metadata.head_sha).toBe("8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81");
   expect(Date.parse(receipt.rows[0].metadata.expires_at_utc)).toBeGreaterThan(Date.now());
   expect(Date.parse(receipt.rows[0].metadata.expires_at_utc)-Date.parse(otp.rows[0].verified_at_utc)).toBe(30*60*1000);
   expect((await request.post("/admin/release-approval/execute").set("Authorization", "Bearer " + owner).send({})).status).toBe(404);
@@ -371,7 +394,7 @@ test("concurrent approvals remain single-receipt under a REPEATABLE READ databas
   let discardBlocker = false;
   try {
     await blocker.query("BEGIN");
-    await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["release-target:Travelintrips/Sport-Center-Admin:939:02e233285c0727c0793ef6c7d2164a9ee37d7da4"]);
+    await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["release-target:Travelintrips/Sport-Center-Admin:938:8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81"]);
     const blockerPid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
     pending = Promise.allSettled([
       request.post("/admin/release-approval/otp/verify").set("Authorization", "Bearer " + owner).send({ code: firstCode }),
@@ -600,7 +623,7 @@ test("fourth OTP request within ten minutes is rate limited even without a creat
 
 test("expired unverified OTP hashes are cleared by bounded opportunistic cleanup", async () => {
   await pool.query(
-    "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at) VALUES('owner-test@example.invalid','test','sport-center-release:Travelintrips/Sport-Center-Admin:939:02e233285c0727c0793ef6c7d2164a9ee37d7da4',repeat('a',64),0,clock_timestamp()-interval '1 minute')",
+    "INSERT INTO public.bizportal_email_otp_codes(email,request_ip,purpose,code_hash,attempts,expires_at) VALUES('owner-test@example.invalid','test','sport-center-release:Travelintrips/Sport-Center-Admin:938:8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81',repeat('a',64),0,clock_timestamp()-interval '1 minute')",
   );
   const before = await pool.query("SELECT code_hash FROM public.bizportal_email_otp_codes");
   expect(before.rows[0].code_hash).not.toBeNull();

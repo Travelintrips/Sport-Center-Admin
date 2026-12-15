@@ -10,10 +10,10 @@ const router = Router();
 
 const TARGET = Object.freeze({
   repository: "Travelintrips/Sport-Center-Admin",
-  pullRequest: 939,
-  headSha: "02e233285c0727c0793ef6c7d2164a9ee37d7da4",
+  pullRequest: 938,
+  headSha: "8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81",
   environment: "production",
-  purpose: "sport-center-release:Travelintrips/Sport-Center-Admin:939:02e233285c0727c0793ef6c7d2164a9ee37d7da4",
+  purpose: "sport-center-release:Travelintrips/Sport-Center-Admin:938:8b5c79b5d4fee85cf8088fc71a9a1b717a50ad81",
 });
 let devPool: PgPool | null = null;
 
