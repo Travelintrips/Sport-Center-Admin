@@ -40,3 +40,34 @@ echo BAYU_LEDGER_SCHEMA_STAGE_QA=PASS
 # Captured PROD report definitions and candidate pair treatment: QA only.
 docker exec "$container" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE bayu_reporting_ci" >/dev/null
 docker exec -i "$container" psql -U postgres -d bayu_reporting_ci -v ON_ERROR_STOP=1 < "$(dirname "$0")/bayu-report-views-pg17-qa.sql"
+
+# Execute the reviewable candidate DDL against captured PROD views in an isolated DB.
+# This is not installed by application migrations or deployed to any live database.
+docker exec "$container" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE bayu_report_patch_ci" >/dev/null
+{
+  sed -e 's/bayu_reporting_ci/bayu_report_patch_ci/g' -e '/^-- In a real reviewed lifecycle/,$d' "$(dirname "$0")/bayu-report-views-pg17-qa.sql"
+  cat "$(dirname "$0")/bayu-scoped-report-patch-setup.qa.sql"
+  cat "$(dirname "$0")/bayu-scoped-report-patch.candidate.sql"
+  cat "$(dirname "$0")/bayu-scoped-report-patch-verify.qa.sql"
+} | docker exec -i "$container" psql -U postgres -d bayu_report_patch_ci -v ON_ERROR_STOP=1
+out=$(mktemp)
+if docker exec -i "$container" psql -U postgres -d bayu_report_patch_ci -v ON_ERROR_STOP=1 < "$(dirname "$0")/bayu-scoped-report-patch.candidate.sql" >"$out" 2>&1; then
+  echo BAYU_SCOPED_REPORT_PATCH_REAPPLY_UNEXPECTED >&2; rm -f "$out"; exit 1
+fi
+if ! grep -q 'BAYU_SCOPED_REPORT_ACTUAL_PROD_BASELINE_MISMATCH' "$out"; then cat "$out" >&2; rm -f "$out"; exit 1; fi
+rm -f "$out"
+echo BAYU_SCOPED_REPORT_CHANGED_BASELINE_REFUSED=PASS
+# Test rollback refusal with a synthetic linked offset, then restore the original
+# definitions only before a financial event in the disposable fixture.
+docker exec "$container" psql -U postgres -d bayu_report_patch_ci -v ON_ERROR_STOP=1 -c "INSERT INTO public.accounting_entries(id,company_id,date,status,journal_id,source,source_id,previous_entry_id) VALUES(99004,1,'2026-09-08','posted',8194,'historical_duplicate_reversal',33462,33462)" >/dev/null
+out=$(mktemp)
+if docker exec -i "$container" psql -U postgres -d bayu_report_patch_ci -v ON_ERROR_STOP=1 < "$(dirname "$0")/bayu-scoped-report-restore.candidate.sql" >"$out" 2>&1; then
+  echo BAYU_SCOPED_REPORT_RESTORE_UNEXPECTED >&2; rm -f "$out"; exit 1
+fi
+if ! grep -q 'BAYU_REPORT_RESTORE_REFUSED_FINANCIAL_PAIR_EXISTS_OR_SOURCE_DRIFT' "$out"; then cat "$out" >&2; rm -f "$out"; exit 1; fi
+rm -f "$out"
+docker exec "$container" psql -U postgres -d bayu_report_patch_ci -v ON_ERROR_STOP=1 -c "DELETE FROM public.accounting_entries WHERE id=99004" >/dev/null
+docker exec -i "$container" psql -U postgres -d bayu_report_patch_ci -v ON_ERROR_STOP=1 < "$(dirname "$0")/bayu-scoped-report-restore.candidate.sql"
+restored=$(docker exec "$container" psql -U postgres -d bayu_report_patch_ci -Atqc "SELECT count(*) FROM pg_views WHERE schemaname='public' AND ((viewname='accounting_balance_sheet_v' AND md5(definition)='53e541e065647ed575ddcc9402f49c3a') OR (viewname='accounting_profit_loss_v' AND md5(definition)='7cf80a6bf4b1480352112b287eb7de0b') OR (viewname='accounting_trial_balance_v' AND md5(definition)='8959fe60c3ece70b90ab99b886ae7a83'))")
+test "$restored" = 3
+echo BAYU_SCOPED_REPORT_PRE_POSTING_RESTORE_QA=PASS
