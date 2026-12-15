@@ -25,8 +25,8 @@ for(const name of ['accounting_entry_source','accounting_entry_status','account_
  parts.push(line);
 }
 for(const table of ['public.chart_of_accounts','public.accounting_journals','public.accounting_entries',
- 'public.accounting_entry_lines','public.financial_periods','public.fleet_ledger_entries',
- 'sport_center.accounting_journals','sport_center.accounting_journal_lines']) {
+ 'public.accounting_entry_lines','public.financial_periods','public.fleet_ledger_entries','public.gl_tax_lines','public.sport_bookings','public.sport_payments',
+ 'sport_center.accounting_journals','sport_center.accounting_journal_lines','sport_center.tax_transactions']) {
  parts.push(take('CREATE TABLE IF NOT EXISTS '+table+' (','\n);'));
 }
 for(const fn of ['ae_immutability_fn','ae_insert_guard_fn','ae_period_lock_insert_guard_fn',
@@ -46,6 +46,10 @@ for(const name of ['patch_posted_accounting_journal_lines_backfill.sql','patch_p
  parts.push(readFileSync(new URL('../../../scripts/'+name,import.meta.url),'utf8'));
 }
 parts.push(
+ // Minimal subset of actual accounting_payments catalog. This does not
+ // reproduce all live RLS, mirror or payment-worker behavior.
+ 'CREATE TABLE public.accounting_payments(id integer PRIMARY KEY,company_id integer NOT NULL,status text NOT NULL,amount numeric(14,2) NOT NULL,journal_id integer NOT NULL,entry_id integer NOT NULL REFERENCES public.accounting_entries(id),void_entry_id integer REFERENCES public.accounting_entries(id),source_type text,source_doc_id integer,void_reason text,voided_at timestamp,updated_at timestamptz);',
+ 'CREATE UNIQUE INDEX qa_sc_tax_one_reversal ON sport_center.tax_transactions(reversal_of_id) WHERE reversal_of_id IS NOT NULL;',
  'CREATE TRIGGER qa_sc_guard_lines BEFORE INSERT OR UPDATE OR DELETE ON sport_center.accounting_journal_lines FOR EACH ROW EXECUTE FUNCTION sport_center.guard_posted_accounting_journal_lines();',
  'CREATE TRIGGER qa_sc_guard_journal BEFORE UPDATE OR DELETE ON sport_center.accounting_journals FOR EACH ROW EXECUTE FUNCTION sport_center.guard_posted_accounting_journal();',
  'CREATE UNIQUE INDEX qa_sc_one_reversal ON sport_center.accounting_journals(reversal_of_id) WHERE is_reversal;',

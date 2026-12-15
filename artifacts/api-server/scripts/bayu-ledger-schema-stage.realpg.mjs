@@ -9,7 +9,7 @@ const run=async()=>{const c=await pool.connect();try{return await postBayuLedger
 const q=(s,p)=>pool.query(s,p);
 const snapshot=async()=>{
  const result={};
- for(const t of ['sport_center.accounting_journals','sport_center.accounting_journal_lines','public.accounting_entries','public.accounting_entry_lines','public.fleet_ledger_entries','sport_center.sport_memberships','sport_center.sport_membership_payments','sport_center.sport_bookings','sport_center.sport_payments']){
+ for(const t of ['sport_center.accounting_journals','sport_center.accounting_journal_lines','public.accounting_entries','public.accounting_entry_lines','public.fleet_ledger_entries','sport_center.sport_memberships','sport_center.sport_membership_payments','sport_center.sport_bookings','sport_center.sport_payments','sport_center.tax_transactions','public.gl_tax_lines','public.sport_bookings','public.sport_payments','public.accounting_payments']){
   result[t]=(await q(`SELECT to_jsonb(t) AS r FROM ${t} t ORDER BY to_jsonb(t)::text`)).rows;
  }
  return result;
@@ -25,25 +25,45 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
    (138,80,'2026-12-11','2027-01-11',300000,'confirmed','2026-12-15','qa-proof-138','2026-12-14T23:07:28Z','qa-138','qa-account-138'),
    (900,81,'2026-12-01','2027-01-01',300000,'confirmed','2026-12-01','qa-unrelated','2026-12-01T10:00:00Z','qa-900','qa-account-900');
    INSERT INTO sport_center.sport_bookings(id,membership_id,membership_payment_id,booking_date,status,paid_at,notes)
-   SELECT CASE id WHEN 51 THEN 791 WHEN 75 THEN 1347 WHEN 138 THEN 1890 ELSE id+1000 END,membership_id,id,CASE id WHEN 75 THEN '2026-10-05' ELSE period_start END,'confirmed',confirmed_at,'qa original' FROM sport_center.sport_membership_payments;
+   SELECT CASE id WHEN 36 THEN 733 WHEN 46 THEN 758 WHEN 51 THEN 791 WHEN 75 THEN 1347 WHEN 138 THEN 1890 ELSE id+1000 END,membership_id,id,CASE id WHEN 75 THEN '2026-10-05' ELSE period_start END,'confirmed',confirmed_at,'qa original' FROM sport_center.sport_membership_payments;
    INSERT INTO sport_center.sport_payments(id,booking_id,source_membership_payment_id,amount,status,settlement_status,paid_at,confirmed_at)
-   SELECT CASE p.id WHEN 46 THEN 530 WHEN 51 THEN 540 WHEN 75 THEN 731 WHEN 138 THEN 926 ELSE p.id+1000 END,b.id,p.id,p.amount,'confirmed',CASE WHEN p.id IN(51,138) THEN 'unsettled' ELSE 'settled' END,p.confirmed_at,p.confirmed_at
+   SELECT CASE p.id WHEN 36 THEN 512 WHEN 46 THEN 530 WHEN 51 THEN 540 WHEN 75 THEN 731 WHEN 138 THEN 926 ELSE p.id+1000 END,b.id,p.id,p.amount,'confirmed',CASE WHEN p.id IN(51,138) THEN 'unsettled' ELSE 'settled' END,p.confirmed_at,p.confirmed_at
    FROM sport_center.sport_membership_payments p JOIN sport_center.sport_bookings b ON b.membership_payment_id=p.id;
-   INSERT INTO public.accounting_journals(id,code,name,type,company_id) VALUES(8194,'QA','QA','general',5);
+   INSERT INTO public.accounting_journals(id,code,name,type,company_id) VALUES(8194,'QA','QA','general',1);
    INSERT INTO public.chart_of_accounts(id,code,name,type,company_id) VALUES
-    (49109,'2-1020-CST','Tax','liability',5),(72354,'4-1017-CST','Revenue','revenue',5),(75590,'1-1024-CST','Clearing','asset',5);
-   INSERT INTO public.financial_periods(company_id,month,year,is_closed,override_allowed) VALUES(5,12,2026,false,false);
+    (49109,'2-1020-CST','Tax','liability',1),(72354,'4-1017-CST','Revenue','revenue',1),(75590,'1-1024-CST','Clearing','asset',1);
+   INSERT INTO public.financial_periods(company_id,month,year,is_closed,override_allowed) VALUES(1,9,2026,false,false);
    INSERT INTO sport_center.accounting_journals(id,booking_id,payment_id,company_id,order_number,journal_type,status,debit_amount,credit_revenue_amount,credit_ppn_amount,journal_date,is_reversal)
-    VALUES(1128,791,540,5,'QA-MBP-51','payment','draft',300000,270270.27,29729.73,'2026-09-08',false);
+    VALUES(1128,791,540,1,'QA-MBP-51','payment','draft',300000,270270.27,29729.73,'2026-09-08',false);
    INSERT INTO sport_center.accounting_journal_lines(journal_id,line_type,account_code,account_name,amount) VALUES
     (1128,'debit','1-1024-CST','Clearing',300000),(1128,'credit','4-1017-CST','Revenue',270270.27),(1128,'credit','2-1020-CST','Tax',29729.73);
    UPDATE sport_center.accounting_journals SET status='posted' WHERE id=1128;
    INSERT INTO public.accounting_entries(id,entry_number,journal_id,date,ref,status,entry_status,source,source_id,total_debit,total_credit,company_id,created_by_id)
-    VALUES(33443,'QA46',8194,'2026-09-08','QA46','draft','DRAFT','sport_center_payment',530,300000,300000,5,'qa-only'),
-          (33462,'QA51',8194,'2026-09-08','QA51','draft','DRAFT','sport_center_payment',540,300000,300000,5,'qa-only');
+    VALUES(33443,'QA46',8194,'2026-09-08','QA46','draft','DRAFT','sport_center_payment',530,300000,300000,1,'qa-only'),
+          (33462,'QA51',8194,'2026-09-08','QA51','draft','DRAFT','sport_center_payment',540,300000,300000,1,'qa-only');
    INSERT INTO public.accounting_entry_lines(entry_id,account_id,debit,credit,company_id)
-    SELECT e.id,l.a,l.d,l.c,5 FROM public.accounting_entries e CROSS JOIN(VALUES(49109,0,29730),(72354,0,270270),(75590,300000,0))l(a,d,c);
+    SELECT e.id,l.a,l.d,l.c,1 FROM public.accounting_entries e CROSS JOIN(VALUES(49109,0,29730),(72354,0,270270),(75590,300000,0))l(a,d,c);
    UPDATE public.accounting_entries SET status='posted',entry_status='POSTED' WHERE id IN(33443,33462);
+   INSERT INTO public.sport_bookings(id,company_id,booking_number,customer_name,facility_name,booking_date,start_time,end_time,status,payment_status,total_amount,sc_booking_id)
+   VALUES(15078,1,'QA46','QA','GYM','2026-09-08','00:00','01:00','confirmed','paid',300000,758),
+     (15161,1,'QA51','QA','GYM','2026-10-09','00:00','01:00','confirmed','paid',300000,791),
+     (16216,1,'QA75','QA','GYM','2026-10-05','00:00','01:00','confirmed','paid',300000,1347),
+     (16304,1,'QA138','QA','GYM','2026-12-11','00:00','01:00','confirmed','paid',300000,1890);
+   INSERT INTO public.sport_payments(id,company_id,booking_id,payment_number,amount,method,status,posting_status,accounting_payment_id,entry_id,source_payment_id)
+   VALUES(202035,1,15078,'SCPAY-SC-530',300000,'qris','paid','posted',11619,33443,530),
+     (205515,1,15161,'SCPAY-SC-540',300000,'qris','paid','posted',11628,33462,540),
+     (523818,1,16216,'SCPAY-SC-731',300000,'qris','paid','posted',NULL,34839,731),
+     (1409295,1,16304,'SCPAY-SC-926',300000,'qris','paid','posted',NULL,35199,926);
+   INSERT INTO public.accounting_payments(id,company_id,status,amount,journal_id,entry_id,source_type,source_doc_id)
+   VALUES(11619,1,'posted',300000,8194,33443,'sport_center',202035),(11628,1,'posted',300000,8194,33462,'sport_center',205515);
+   INSERT INTO sport_center.tax_transactions(id,reference_type,reference_id,reference_number,tax_code,tax_rate,dpp,tax_amount,transaction_date,status,transaction_type,dpp_nilai_lain,grand_total)
+   VALUES(5392,'sport_center_payment',530,'QA46','PPN_OUT_11',11,270270,29730,'2026-09-08','posted','original',247747.5,300000),
+     (5421,'sport_center_payment',540,'QA51','PPN_OUT_11',11,270270,29730,'2026-09-08','posted','original',247747.5,300000);
+   INSERT INTO public.gl_tax_lines(id,company_id,accounting_entry_id,tax_type,rate,base_amount,tax_amount,direction,period,entity_type,entity_id,is_reported)
+   VALUES(3972,1,33443,'PPN_OUT',11,270270,29730,'out','2026-09','sport_center_payment','530',false),
+     (3982,1,33462,'PPN_OUT',11,270270,29730,'out','2026-09','sport_center_payment','540',false);
+   SELECT setval(pg_get_serial_sequence('sport_center.tax_transactions','id'),5421);
+   SELECT setval(pg_get_serial_sequence('public.gl_tax_lines','id'),3982);
    SELECT setval(pg_get_serial_sequence('sport_center.accounting_journals','id'),1128);
    SELECT setval(pg_get_serial_sequence('public.accounting_entries','id'),33462);`);
   await q(`CREATE FUNCTION sport_center.qa_detect_membership_bridge() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'QA_CANONICAL_BRIDGE_WOULD_FIRE'; END $$;
@@ -54,11 +74,25 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
   console.log('PASS_BAYU_CATALOG_TRIGGER_UNSAFE_UPDATED_AT_REFUSED');
   await assert.rejects(q("UPDATE sport_center.accounting_journal_lines SET amount=0 WHERE journal_id=1128"),/POSTED_ACCOUNTING_JOURNAL_LINES_IMMUTABLE/);
   await assert.rejects(q("UPDATE public.accounting_entry_lines SET credit=0 WHERE entry_id=33443"),/IMMUTABILITY_VIOLATION/);
-  await q("UPDATE public.financial_periods SET is_closed=true WHERE company_id=5 AND month=12");
+  await q("UPDATE public.financial_periods SET is_closed=true WHERE company_id=1 AND month=9");
   await assert.rejects(run(),/PERIOD_LOCKED|PERIOD LOCK VIOLATION/);
   assert.deepEqual(await snapshot(),initial);
-  await q("UPDATE public.financial_periods SET is_closed=false WHERE company_id=5 AND month=12");
+  await q("UPDATE public.financial_periods SET is_closed=false WHERE company_id=1 AND month=9");
   console.log('PASS_BAYU_ACTUAL_SCHEMA_PERIOD_LOCK_AND_IMMUTABILITY');
+  // Refuse changed or already reported tax evidence before any write.
+  await q("UPDATE public.gl_tax_lines SET is_reported=true WHERE id=3982");
+  const reported=await snapshot();
+  await assert.rejects(run(),/BAYU_SCHEMA_PUBLIC_TAX_SOURCE/);
+  assert.deepEqual(await snapshot(),reported);
+  await q("UPDATE public.gl_tax_lines SET is_reported=false WHERE id=3982");
+  await q("UPDATE sport_center.tax_transactions SET tax_amount=29729.73 WHERE id=5421");
+  const drifted=await snapshot();
+  await assert.rejects(run(),/BAYU_SCHEMA_SC_TAX_SOURCE/);
+  assert.deepEqual(await snapshot(),drifted);
+  await q("UPDATE sport_center.tax_transactions SET tax_amount=29730 WHERE id=5421");
+  assert.deepEqual(await snapshot(),initial);
+  console.log('PASS_BAYU_REPORTED_AND_DRIFTED_TAX_FAIL_CLOSED');
+
   // A downstream projection failure is swallowed by the original trigger.
   // The executor must catch the missing projection through readback.
   await q(`CREATE FUNCTION public.qa_reject_projection() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'QA_PROJECTION_BLOCK'; END $$;
@@ -81,7 +115,8 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
   assert.ok(result.sportReversalId>1128&&result.publicReversalId>33462);
   assert.equal(result.ownerManualBookingRequired,true);
   assert.equal(result.bookingPaymentId,null);
-  assert.equal(result.canonicalVoidPending,true);
+  assert.equal(result.canonicalVoidQa,true);
+  assert.equal(result.taxReversalQa,true);
   assert.equal(result.currentMembershipPreserved,true);
   const h=await q("SELECT id,period_start,period_end,status,payment_date FROM sport_center.sport_membership_payments WHERE membership_id=80 ORDER BY id");
   assert.deepEqual(h.rows,[
@@ -92,7 +127,23 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
    {id:138,period_start:'2026-12-11',period_end:'2027-01-11',status:'confirmed',payment_date:'2026-12-15'}
   ]);
   const finalHistory=await snapshot();
-  assert.deepEqual(finalHistory['sport_center.sport_payments'],initial['sport_center.sport_payments']);
+  const unchangedPayments=x=>x['sport_center.sport_payments'].filter(row=>row.r.id!==540);
+  assert.deepEqual(unchangedPayments(finalHistory),unchangedPayments(initial));
+  const rejected=finalHistory['sport_center.sport_payments'].find(row=>row.r.id===540);
+  assert.deepEqual(rejected,{r:{...initial['sport_center.sport_payments'].find(row=>row.r.id===540).r,status:'rejected'}});
+  // Exercise both existing SC reporting interpretations, plus public GL totals.
+  const taxReport=await q(`SELECT
+    (SELECT COALESCE(sum(tax_amount),0) FROM sport_center.tax_transactions WHERE transaction_type='original' AND status<>'reversed')::text sc_summary,
+    (SELECT COALESCE(sum(tax_amount),0) FROM sport_center.tax_transactions WHERE transaction_date LIKE '2026-09%')::text sc_period,
+    (SELECT COALESCE(sum(tax_amount),0) FROM public.gl_tax_lines WHERE period='2026-09' AND company_id=1 AND tax_type='PPN_OUT')::text public_period,
+    (SELECT COALESCE(sum(tax_amount),0) FROM sport_center.tax_transactions WHERE reference_id=540)::text duplicate_sc_net,
+    (SELECT COALESCE(sum(tax_amount),0) FROM public.gl_tax_lines WHERE accounting_entry_id IN(33462,$1))::text duplicate_public_net`,[result.publicReversalId]);
+  assert.deepEqual(Object.fromEntries(Object.entries(taxReport.rows[0]).map(([k,v])=>[k,Number(v)])),{sc_summary:29730,sc_period:29730,public_period:29730,duplicate_sc_net:0,duplicate_public_net:0});
+  const gl=await q(`SELECT account_id,sum(debit-credit)::numeric AS net FROM public.accounting_entry_lines WHERE entry_id IN(33462,$1) GROUP BY account_id ORDER BY account_id`,[result.publicReversalId]);
+  assert.equal(gl.rows.length,3);
+  assert.ok(gl.rows.every(r=>Number(r.net)===0));
+  console.log('PASS_BAYU_DUPLICATE_VOID_LINK_AND_TAX_OFFSET_KEEP_46');
+
   assert.deepEqual(finalHistory['sport_center.sport_memberships'],initial['sport_center.sport_memberships']);
   for(const [table,id] of [['sport_center.sport_membership_payments',138],['sport_center.sport_bookings',1890]]){
    assert.deepEqual(finalHistory[table].filter(x=>x.r.id===id),initial[table].filter(x=>x.r.id===id));
