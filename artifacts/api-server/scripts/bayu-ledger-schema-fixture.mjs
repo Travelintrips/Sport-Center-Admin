@@ -46,6 +46,7 @@ for(const name of ['patch_posted_accounting_journal_lines_backfill.sql','patch_p
  parts.push(readFileSync(new URL('../../../scripts/'+name,import.meta.url),'utf8'));
 }
 parts.push(
+ 'ALTER TABLE public.fleet_ledger_entries ADD COLUMN is_voided boolean NOT NULL DEFAULT false;',
  // Minimal subset of actual accounting_payments catalog. This does not
  // reproduce all live RLS, mirror or payment-worker behavior.
  'CREATE TABLE public.accounting_payments(id integer PRIMARY KEY,company_id integer NOT NULL,status text NOT NULL,amount numeric(14,2) NOT NULL,journal_id integer NOT NULL,entry_id integer NOT NULL REFERENCES public.accounting_entries(id),void_entry_id integer REFERENCES public.accounting_entries(id),source_type text,source_doc_id integer,void_reason text,voided_at timestamp,updated_at timestamptz);',

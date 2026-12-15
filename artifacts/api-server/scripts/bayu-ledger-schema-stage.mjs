@@ -25,6 +25,23 @@ export async function postBayuLedgerStageOnIsolatedPg(client) {
   const valid=(await client.query("SELECT * FROM public.accounting_entry_lines WHERE entry_id=33443 ORDER BY id FOR UPDATE")).rows;
   check(exactly(scLines(originalSc),scExpected)&&exactly(pubLines(originalPublic),publicExpected)&&exactly(pubLines(valid),publicExpected),'SOURCE_LINES');
 
+  // The historical reporting projection can use a different account from
+  // the current public entry (e.g. a later COA reclassification). A balanced
+  // public offset alone is insufficient. Preserve both historic mirrors,
+  // and refuse before the first write if an ordinary offset would not net
+  // the duplicate mirror to zero. Any companion correction needs an
+  // independently approved accounting path; never rewrite source rows.
+  const refs=entries.map(e=>e.entry_number);
+  check(refs.every(r=>typeof r==='string'&&r.length>0)&&refs[0]!==refs[1],'PUBLIC_SOURCE_REFERENCE');
+  const readFleetOriginal=async(lock=false)=>(await client.query(
+    "SELECT id,account_id,debit,credit,source_type,source_id,source_ref,period,ledger_date::text AS ledger_date,is_voided FROM public.fleet_ledger_entries WHERE company_id=$1 AND source_ref=ANY($2::text[]) ORDER BY id"+(lock?" FOR UPDATE":""),[s.company_id,refs])).rows;
+  const originalFleet=await readFleetOriginal(true);
+  const exactHistoricalMirror=(entry,expected)=>{
+   const mirror=originalFleet.filter(r=>r.source_ref===entry.entry_number);
+   return mirror.length===3&&mirror.every(r=>r.source_type==='sport_center_payment'&&Number(r.source_id)===entry.source_id&&r.period==='2026-09'&&r.ledger_date==='2026-09-08'&&r.is_voided===false)&&exactly(pubLines(mirror),expected);
+  };
+  check(originalFleet.length===6&&exactHistoricalMirror(entries[0],publicExpected)&&exactHistoricalMirror(entries[1],publicExpected),'FLEET_HISTORICAL_ACCOUNT_MAPPING_REVIEW_REQUIRED');
+
   const member=(await client.query("SELECT * FROM sport_center.sport_memberships WHERE id=80 FOR UPDATE")).rows[0];
   const history=(await client.query("SELECT * FROM sport_center.sport_membership_payments WHERE membership_id=80 ORDER BY id FOR UPDATE")).rows;
   const bookings=(await client.query("SELECT * FROM sport_center.sport_bookings WHERE membership_id=80 ORDER BY membership_payment_id FOR UPDATE")).rows;
@@ -142,6 +159,12 @@ export async function postBayuLedgerStageOnIsolatedPg(client) {
   const pt=(await client.query("SELECT * FROM public.gl_tax_lines WHERE id IN(3972,3982,$1) ORDER BY id",[publicTaxReverse])).rows;
   check(st.length===3&&exactly(st[0],scTax[0])&&st[1].status==='reversed'&&exactly(omit(st[1],['status']),omit(scTax[1],['status']))&&st[2].reversal_of_id===5421&&st[2].status==='reversed'&&st[2].transaction_type==='reversal'&&st[2].reference_id===540&&st[2].transaction_date===st[1].transaction_date&&Number(st[2].tax_amount)===-29730&&Number(st[2].dpp)===-270270&&Number(st[2].dpp_nilai_lain)===-247747.5&&Number(st[2].grand_total)===-300000,'SC_TAX_READBACK');
   check(pt.length===3&&exactly(pt.slice(0,2),pubTax)&&pt[2].accounting_entry_id===b&&pt[2].period===pt[1].period&&pt[2].entity_id==='3982'&&pt[2].is_reported===false&&Number(pt[2].tax_amount)===-29730&&Number(pt[2].base_amount)===-270270,'PUBLIC_TAX_READBACK');
+  // The projector is insert-only and can swallow database errors.
+  // Confirm the original mirrored rows have not been reclassified/voided,
+  // and the final offset still exactly compensates the duplicate by account.
+  check(exactly(await readFleetOriginal(),originalFleet),'FLEET_HISTORICAL_MIRROR_MODIFIED');
+  const finalProjected=(await client.query("SELECT account_id,debit,credit,is_voided,source_type,source_id,period,ledger_date::text AS ledger_date FROM public.fleet_ledger_entries WHERE company_id=$1 AND source_ref=$2",[s.company_id,ref])).rows;
+  check(finalProjected.length===3&&finalProjected.every(r=>r.is_voided===false&&r.source_type==='historical_duplicate_reversal'&&Number(r.source_id)===33462&&r.period==='2026-09'&&r.ledger_date===day)&&exactly(pubLines(finalProjected),pubReverse),'FLEET_FINAL_PROJECTION_PARITY');
   await client.query('COMMIT');
   return {sportReversalId:a,publicReversalId:b,ownerManualBookingRequired:true,bookingPaymentId:null,canonicalVoidQa:true,taxReversalQa:true,scTaxReversalId:scTaxReverse,publicTaxReversalId:publicTaxReverse,currentMembershipPreserved:true};
  }catch(e){await client.query('ROLLBACK');throw e}

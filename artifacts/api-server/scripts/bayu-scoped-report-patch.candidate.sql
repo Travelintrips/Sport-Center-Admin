@@ -9,6 +9,10 @@ SET LOCAL search_path TO public,pg_catalog;
 DO $bayu_view_guard$
 DECLARE mismatches integer;
 BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_attribute
+   WHERE attrelid='public.accounting_entries'::regclass AND attname='source'
+     AND NOT attisdropped AND atttypid=to_regtype('public.accounting_entry_source'))
+ THEN RAISE EXCEPTION 'BAYU_REPORT_SOURCE_ENUM_MISMATCH'; END IF;
  SELECT count(*) INTO mismatches
  FROM (VALUES
  ('accounting_balance_sheet_v','53e541e065647ed575ddcc9402f49c3a'),

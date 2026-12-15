@@ -1,7 +1,8 @@
 -- Disposable setup only, copied baseline views from previous suite.
 DO $$ BEGIN IF current_database()<>'bayu_report_patch_ci' THEN RAISE EXCEPTION 'QA DB required'; END IF; END $$;
+CREATE TYPE public.accounting_entry_source AS ENUM ('sport_center_payment','historical_duplicate_reversal');
 ALTER TABLE public.accounting_entries ADD COLUMN journal_id integer,
- ADD COLUMN source text, ADD COLUMN source_id integer, ADD COLUMN previous_entry_id integer,
+ ADD COLUMN source public.accounting_entry_source, ADD COLUMN source_id integer, ADD COLUMN previous_entry_id integer,
  ADD COLUMN entry_status text DEFAULT 'POSTED', ADD COLUMN is_voided boolean DEFAULT false;
 UPDATE public.accounting_entries SET journal_id=8194,source='sport_center_payment',
  source_id=CASE id WHEN 33443 THEN 530 ELSE 540 END WHERE id IN(33443,33462);
@@ -11,6 +12,8 @@ UPDATE public.accounting_entry_lines SET id=CASE account_id WHEN 75590 THEN 1765
 ALTER VIEW public.accounting_trial_balance_v SET (security_invoker=true);
 ALTER VIEW public.accounting_balance_sheet_v SET (security_invoker=true);
 ALTER VIEW public.accounting_profit_loss_v SET (security_invoker=true);
+-- Minimal projection catalog used by the pre-posting restore guard.
+CREATE TABLE public.fleet_ledger_entries(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,company_id integer NOT NULL,source_type text NOT NULL,source_id integer);
 CREATE ROLE bayu_report_patch_reader NOLOGIN;
 CREATE ROLE bayu_report_patch_reader_c1 NOLOGIN;
 GRANT USAGE ON SCHEMA public TO bayu_report_patch_reader,bayu_report_patch_reader_c1;

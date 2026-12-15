@@ -2,7 +2,7 @@
 -- It cannot undo financial posting, and refuses once any linked offset exists.
 BEGIN;
 SET LOCAL search_path TO public,pg_catalog;
-LOCK TABLE public.accounting_entries IN SHARE MODE NOWAIT;
+LOCK TABLE public.accounting_entries, public.fleet_ledger_entries IN SHARE MODE NOWAIT;
 DO $bayu_restore_guard$
 DECLARE mismatches integer;
 BEGIN
@@ -12,11 +12,17 @@ BEGIN
    AND voided_at IS NULL AND void_entry_id IS NULL)
  OR EXISTS (SELECT 1 FROM public.accounting_entries WHERE
    previous_entry_id=33462 OR (source::text='historical_duplicate_reversal' AND source_id=33462))
+ OR EXISTS (SELECT 1 FROM public.fleet_ledger_entries WHERE company_id=1
+   AND source_type='historical_duplicate_reversal' AND source_id=33462)
  THEN RAISE EXCEPTION 'BAYU_REPORT_RESTORE_REFUSED_FINANCIAL_PAIR_EXISTS_OR_SOURCE_DRIFT'; END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_attribute
+   WHERE attrelid='public.accounting_entries'::regclass AND attname='source'
+     AND NOT attisdropped AND atttypid=to_regtype('public.accounting_entry_source'))
+ THEN RAISE EXCEPTION 'BAYU_REPORT_SOURCE_ENUM_MISMATCH'; END IF;
  SELECT count(*) INTO mismatches
- FROM (VALUES ('accounting_balance_sheet_v','f9593c3146b77fb31f21570673eb30f0'),
- ('accounting_profit_loss_v','2e84cd8913099890f6c32d52f30ec377'),
- ('accounting_trial_balance_v','45dc27f89ee2701ca19d81dc283eac9d')) v(name,expected)
+ FROM (VALUES ('accounting_balance_sheet_v','01daeaf06c8f4ab98d80669eac52d774'),
+ ('accounting_profit_loss_v','b7a69cad670f8bcbb4f74ed0e582912c'),
+ ('accounting_trial_balance_v','b57e4ff57b9309c8e3f61bb17e54cc6f')) v(name,expected)
  LEFT JOIN pg_views p ON p.schemaname='public' AND p.viewname=v.name
  LEFT JOIN pg_class c ON c.oid=to_regclass('public.'||v.name)
  WHERE p.definition IS NULL OR md5(p.definition)<>v.expected

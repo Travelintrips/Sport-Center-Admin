@@ -33,7 +33,7 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
    FROM sport_center.sport_membership_payments p JOIN sport_center.sport_bookings b ON b.membership_payment_id=p.id;
    INSERT INTO public.accounting_journals(id,code,name,type,company_id) VALUES(8194,'QA','QA','general',1);
    INSERT INTO public.chart_of_accounts(id,code,name,type,company_id) VALUES
-    (49109,'2-1020-CST','Tax','liability',1),(72354,'4-1017-CST','Revenue','revenue',1),(75590,'1-1024-CST','Clearing','asset',1);
+    (49098,'1-1020-CST','QA historical clearing','asset',1),(49109,'2-1020-CST','Tax','liability',1),(72354,'4-1017-CST','Revenue','revenue',1),(75590,'1-1024-CST','Clearing','asset',1);
    INSERT INTO public.financial_periods(company_id,month,year,is_closed,override_allowed) VALUES(1,9,2026,false,false);
    INSERT INTO sport_center.accounting_journals(id,booking_id,payment_id,company_id,order_number,journal_type,status,debit_amount,credit_revenue_amount,credit_ppn_amount,journal_date,is_reversal)
     VALUES(1128,791,540,1,'QA-MBP-51','payment','draft',300000,270270.27,29729.73,'2026-09-08',false);
@@ -92,6 +92,18 @@ test('actual-name ledger stage uses catalog guards, draft posting, projection re
    return;
   }
   const initial=await snapshot();
+  // Model the observed legacy account mapping ONLY in this disposable fixture.
+  // The live fleet rows must not be edited; this is pre-existing source evidence.
+  const shifted=await q("UPDATE public.fleet_ledger_entries SET account_id=49098,account_code='1-1020-CST',account_name='QA historical clearing' WHERE company_id=1 AND source_ref IN('QA46','QA51') AND account_id=75590");
+  assert.equal(shifted.rowCount,2);
+  const mismapped=await snapshot();
+  await assert.rejects(run(),/BAYU_SCHEMA_FLEET_HISTORICAL_ACCOUNT_MAPPING_REVIEW_REQUIRED/);
+  assert.deepEqual(await snapshot(),mismapped);
+  const restored=await q("UPDATE public.fleet_ledger_entries SET account_id=75590,account_code='1-1024-CST',account_name='Clearing' WHERE company_id=1 AND source_ref IN('QA46','QA51') AND account_id=49098");
+  assert.equal(restored.rowCount,2);
+  assert.deepEqual(await snapshot(),initial);
+  console.log('PASS_BAYU_FLEET_HISTORICAL_MAPPING_DRIFT_REFUSED_BEFORE_WRITE');
+
   await assert.rejects(q("UPDATE sport_center.sport_membership_payments SET period_start='2026-10-09',updated_at=now() WHERE id=75"),/QA_CANONICAL_BRIDGE_WOULD_FIRE/);
   assert.deepEqual(await snapshot(),initial);
   console.log('PASS_BAYU_CATALOG_TRIGGER_UNSAFE_UPDATED_AT_REFUSED');
