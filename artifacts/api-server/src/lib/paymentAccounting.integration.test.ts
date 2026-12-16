@@ -128,7 +128,7 @@ async function fakeQuery(text: string, values: unknown[] = []): Promise<{ rows: 
     const rows = state.bankEvidencePaymentIds.includes(sourcePaymentId) ? [{
       direction: "IN", originStatus: "approved", mutationKey: "fixture-bank-" + sourcePaymentId,
       sourceClassification: "bank_statement", canonicalKey: "fixture-proof-" + sourcePaymentId,
-      uatMarker: null, companyId: 1, bankAccountId: "mandiri",
+      uatMarker: null, officialSource: true, companyId: 1, bankAccountId: "mandiri",
       amount: String(amount), creditAmount: String(amount), debitAmount: "0",
       candidateType: "payment", candidateId: sourcePaymentId, status: "approved", matchScore: 100,
       amountMatch: true, dateMatch: true, statusValidMatch: true,

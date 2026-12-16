@@ -11,7 +11,7 @@ describe("bank matching rerun policy", () => {
 const genuine = {
   direction: "IN", status: "auto_matched", mutationKey: "20261201_300000_IN",
   sourceClassification: "bank_statement", canonicalKey: "test-bank-authoritative-reference",
-  uatMarker: null, companyId: 1, bankAccountId: "test-bank-account",
+  uatMarker: null, officialSource: true, companyId: 1, bankAccountId: "test-bank-account",
   amount: "300000.00", creditAmount: "300000.00", debitAmount: "0.00",
 };
 const matched = { candidateType: "payment", candidateId: 51, status: "candidate", matchScore: 100,
@@ -36,6 +36,8 @@ describe("existing bank income provenance and matching guard", () => {
     expect(incomingBankOriginBlock({ ...genuine, creditAmount: "299999.99" })).toBe("BANK_MUTATION_AMOUNT_INVALID");
     expect(incomingBankOriginBlock({ ...genuine, debitAmount: "1.00" })).toBe("BANK_MUTATION_AMOUNT_INVALID");
   });
+  it("requires the authoritative scoped central statement, not a self-declared label", () =>
+    expect(incomingBankOriginBlock({ ...genuine, officialSource: false })).toBe("BANK_OFFICIAL_SOURCE_NOT_VERIFIED"));
   it("does not replace independent outflow controls", () => expect(incomingBankOriginBlock({ ...genuine, direction: "OUT", sourceClassification: null })).toBeNull());
   it("requires a rule-qualified candidate and preserves verified group allocation", () => {
     expect(incomingBankMatchBlock(matched, "candidate")).toBeNull();

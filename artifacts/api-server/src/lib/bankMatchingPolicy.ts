@@ -15,6 +15,7 @@ export function isApplicationGeneratedBankMutation(mutationKey: unknown): boolea
 export type IncomingBankOrigin = {
   direction: unknown; status: unknown; mutationKey: unknown;
   sourceClassification: unknown; canonicalKey: unknown; uatMarker: unknown;
+  officialSource: unknown;
   companyId: unknown; bankAccountId: unknown;
   amount: unknown; creditAmount: unknown; debitAmount: unknown;
 };
@@ -42,6 +43,7 @@ export function incomingBankOriginBlock(row: IncomingBankOrigin | null): string 
   const amount = minorUnits(row.amount);
   if (amount == null || amount <= 0n || minorUnits(row.creditAmount) !== amount || minorUnits(row.debitAmount) !== 0n)
     return "BANK_MUTATION_AMOUNT_INVALID";
+  if (row.officialSource !== true) return "BANK_OFFICIAL_SOURCE_NOT_VERIFIED";
   return null;
 }
 

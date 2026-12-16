@@ -1,5 +1,6 @@
 import type pg from "pg";
 import { incomingBankOriginBlock, incomingBankMatchBlock } from "./bankMatchingPolicy";
+import { officialIncomingSourcePredicate } from "./bankOfficialSource";
 
 /** Cash and the existing Paylabs gateway/settlement contract are independent.
  * All other non-cash payments require actual bank evidence before new posting. */
@@ -22,6 +23,7 @@ export async function assertIncomingBankPostingEvidence(
       to_jsonb(m)->>'canonical_key' AS "canonicalKey", to_jsonb(m)->>'uat_marker' AS "uatMarker",
       m.company_id AS "companyId", m.bank_account_id AS "bankAccountId",
       m.amount::text AS amount, m.credit_amount::text AS "creditAmount", m.debit_amount::text AS "debitAmount",
+      ${officialIncomingSourcePredicate} AS "officialSource",
       r.candidate_type::text AS "candidateType", r.candidate_id AS "candidateId", r.status::text AS status,
       r.match_score AS "matchScore", r.amount_match AS "amountMatch", r.date_match AS "dateMatch",
       r.status_valid_match AS "statusValidMatch"

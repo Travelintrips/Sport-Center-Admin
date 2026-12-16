@@ -1,6 +1,7 @@
 import { db, bankMutationsTable, bankReconciliationMatchesTable } from "@workspace/db";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { incomingBankOriginBlock, incomingBankMatchBlock, type IncomingBankOrigin } from "./bankMatchingPolicy";
+import { officialIncomingSourcePredicate } from "./bankOfficialSource";
 
 // Read provenance from the database, never from approval request parameters.
 // to_jsonb uses existing metadata without adding a parallel registry or schema.
@@ -10,7 +11,8 @@ export async function bankOriginBlock(mutationId: number, executor: Pick<typeof 
       to_jsonb(m)->>'source_classification' AS "sourceClassification",
       to_jsonb(m)->>'canonical_key' AS "canonicalKey", to_jsonb(m)->>'uat_marker' AS "uatMarker",
       m.company_id AS "companyId", m.bank_account_id AS "bankAccountId",
-      m.amount::text AS amount, m.credit_amount::text AS "creditAmount", m.debit_amount::text AS "debitAmount"
+      m.amount::text AS amount, m.credit_amount::text AS "creditAmount", m.debit_amount::text AS "debitAmount",
+      ${sql.raw(officialIncomingSourcePredicate)} AS "officialSource"
     FROM sport_center.bank_mutations m WHERE m.id=${mutationId}
   `);
   return incomingBankOriginBlock((result.rows[0] as unknown as IncomingBankOrigin) ?? null);
