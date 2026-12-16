@@ -35,6 +35,7 @@ import { isWithinGymGracePeriod, resolveGymRenewalStart } from "../services/gymM
 import { x904PaymentConfirmedEventKey } from "../services/x904AutomationDecision";
 import { bayuFinanceReviewRequestEnabled, bayuProjectionReviewPreviewEnabled } from "../lib/bayuFinanceReviewRequestEnvironment";
 import { readBayuProjectionReviewPreview } from "../lib/bayuProjectionReviewPreview";
+import { readBayuLegacyPublicLineReview } from "../../scripts/bayu-legacy-public-line-read.candidate.mjs";
 import { recordBayuProjectionReview, validBayuProjectionRecordInput } from "../lib/bayuProjectionReviewRecords";
 import { verifyBayuDelegationProof } from "../lib/bayuFinanceDelegationProof";
 import { normalizeBayuReviewDevDsn } from "../lib/bayuDelegationDevDsn";
@@ -1420,6 +1421,47 @@ router.get("/memberships/:id/historical-correction-projection-review-preview", a
   } catch(err) {
     req.log.error({code:"BAYU_PROJECTION_PREVIEW_UNAVAILABLE"},"Projection review preview unavailable");
     res.status(503).json({code:"BAYU_PROJECTION_PREVIEW_UNAVAILABLE"});
+  }
+});
+
+// Separate legacy evidence classification. Default OFF and deliberately
+// NOT admitted by the staging ingress. Existing projection/Finance/OTP paths
+// cannot consume this classification. No credentials, roles or RLS changes.
+router.get("/memberships/:id/historical-correction-legacy-line-review-preview", adminMiddleware, async (req,res)=>{
+  res.setHeader("Cache-Control","no-store");
+  if(req.method!=="GET"||req.originalUrl.includes("?")||
+     process.env.BAYU_LEGACY_LINE_REVIEW_DEV_ENABLED!=="true"||!bayuProjectionReviewPreviewEnabled()){
+    res.status(404).json({code:"BAYU_LEGACY_LINE_REVIEW_DISABLED"});return;
+  }
+  const session=(req as any).user;
+  if(!["owner","admin"].includes(session?.role)||!Number.isSafeInteger(session.userId)||session.userId<=0){
+    res.status(403).json({code:"BAYU_LEGACY_LINE_REVIEW_OWNER_REQUIRED"});return;
+  }
+  if(req.params.id!=="80"){
+    res.status(404).json({code:"NO_APPROVED_HISTORICAL_CORRECTION_CASE"});return;
+  }
+  try{
+    const result=await bayuReviewTransaction(async(tx)=>{
+      await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+      const owners=await tx.execute(sql`
+        SELECT s.id FROM sport_center.users s JOIN public.users p ON lower(btrim(s.email))=lower(btrim(p.email))
+        WHERE s.id=${session.userId} AND s.role::text=${session.role} AND s.role::text IN ('owner','admin')
+          AND lower(coalesce(s.account_status,''))='active'
+          AND p.role='super_admin' AND p.system_role='super_admin' AND p.is_active IS TRUE
+          AND lower(coalesce(p.status,''))='active' AND p.company_id IS NULL LIMIT 2
+      `);
+      if(owners.rows.length!==1)return null;
+      // The module owns the fixed SELECT, not caller-supplied SQL. The
+      // dedicated pre-existing DEV transaction and all its RLS remain binding.
+      return readBayuLegacyPublicLineReview({query:statement=>tx.execute(sql.raw(statement))});
+    },true);
+    if(result===null){
+      res.status(403).json({code:"BAYU_LEGACY_LINE_REVIEW_LINKED_OWNER_REQUIRED"});return;
+    }
+    res.json(result);
+  }catch{
+    req.log.error({code:"BAYU_LEGACY_LINE_REVIEW_UNAVAILABLE"},"Legacy line review unavailable");
+    res.status(503).json({code:"BAYU_LEGACY_LINE_REVIEW_UNAVAILABLE"});
   }
 });
 
