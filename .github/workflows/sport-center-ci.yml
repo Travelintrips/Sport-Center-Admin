@@ -79,6 +79,9 @@ jobs:
       - name: Bayu executable dual-ledger correction on disposable PostgreSQL 17
         run: bash artifacts/api-server/scripts/run-bayu-dual-ledger-executor-realpg.sh
 
+      - name: Incoming bank evidence and concurrent claims on disposable PostgreSQL 17
+        run: bash artifacts/api-server/scripts/run-bank-incoming-realpg.sh
+
       - name: Bayu historical correction preflight real HTTP with synthetic ledger
         run: NODE_ENV=test NODE_OPTIONS=--experimental-vm-modules pnpm --filter @workspace/api-server exec jest --runInBand --runTestsByPath src/routes/__tests__/bayuHistoricalPreflightHttp.test.ts
 

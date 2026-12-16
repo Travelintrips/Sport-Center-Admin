@@ -71,6 +71,21 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     ]) {
       await makeTable(table);
     }
+    // Official bank provenance is synthetic fixture data in the disposable DB only.
+    await pool.query(`ALTER TABLE sport_center.bank_mutations ADD COLUMN source_classification text,
+      ADD COLUMN canonical_key text, ADD COLUMN source_id text, ADD COLUMN source_app text,
+      ADD COLUMN source_table text, ADD COLUMN uat_marker text;
+      CREATE TABLE public.company_bank_accounts(id integer PRIMARY KEY,company_id integer,account_number text,is_active boolean);
+      INSERT INTO public.company_bank_accounts VALUES (17,1,'fixture-bank',true);
+      CREATE TABLE public.bank_sheet_configs(id integer PRIMARY KEY,company_id integer,bank_account_id integer,is_active boolean,sheet_id text,tab_name text);
+      INSERT INTO public.bank_sheet_configs VALUES (1,1,17,true,'fixture-bank-sheet','bank');
+      CREATE TABLE sport_center.bank_import_source_mappings(source_type text,source_id text,worksheet_name text,company_id integer,bank_account_id text,is_active boolean);
+      INSERT INTO sport_center.bank_import_source_mappings VALUES ('google_sheet','fixture-bank-sheet','bank',1,'fixture-bank',true);
+      CREATE TABLE public.bank_mutations(id serial PRIMARY KEY,canonical_key text UNIQUE,source_classification text,source text,
+        direction text,suspected_duplicate boolean,company_id integer,bank_account_id text,sheet_config_id integer,
+        transaction_date text,amount numeric,credit_amount numeric,debit_amount numeric,accounting_posted boolean,
+        linked_transaction_id integer,journal_entry_id integer);
+      CREATE TABLE public.bank_reconciliation_matches(mutation_id integer,status text);`);
     await pool.query(`
       INSERT INTO sport_center.sport_facilities
         (id, name, category, price_per_hour, open_time, close_time, min_duration, booking_mode, is_active)
@@ -287,22 +302,27 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
   function groupSnapshot(groupRef: string) {
     return pool.query("SELECT id, group_ref, order_number, facility_id, booking_date, start_time, end_time, total_price, status FROM sport_center.sport_bookings WHERE group_ref=$1 ORDER BY id", [groupRef]);
   }
-  test("PR937: real payment reconciliation-sync fails on the old enum, succeeds after exact migration, and is replay-safe", async () => {
+  test("PR937: resync refuses app-generated receipts, retains real enum migration coverage, preserves official bank facts and is replay-safe", async () => {
     const f = await seedPaidRescheduleGroup();
     // Synthetic bank transfer: paid on 2 December, originally entered as 4 December.
     await pool.query(`UPDATE sport_center.sport_payments
       SET payment_method='Transfer Bank', provider_name='bank_transfer', company_id=1,
           paid_at='2026-12-04T05:00:00Z', confirmed_at='2026-12-04T05:00:00Z'
       WHERE id=$1`, [f.paymentId]);
+    const noImport = await request.post("/api/payments/" + f.paymentId + "/reconciliation-sync")
+      .set("Authorization", "Bearer " + rescheduleToken).send({});
+    expect(noImport.status).toBe(409);
+    expect(noImport.body.code).toBe("BANK_OFFICIAL_SOURCE_NOT_VERIFIED");
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.bank_mutations WHERE matched_payment_id=$1",[f.paymentId])).rows[0].n).toBe(0);
     const stableKey = "SC-PAY-" + f.paymentId;
     const mutation = (await pool.query(`INSERT INTO sport_center.bank_mutations
       (company_id,bank_account_id,transaction_date,description,credit_amount,debit_amount,amount,direction,mutation_key,status,matched_payment_id,matched_order_id)
       VALUES (1,'fixture-bank','2026-12-04','ISOLATED TEST ONLY',1200000,0,1200000,'IN',$1,'unmatched',$2,$3)
       RETURNING id`, [stableKey, f.paymentId, f.bookingId])).rows[0];
-    const mutationId = Number(mutation.id);
+    const legacyMutationId = Number(mutation.id);
     const rejected = (await pool.query(`INSERT INTO sport_center.bank_reconciliation_matches
       (mutation_id,candidate_type,candidate_id,match_score,status)
-      VALUES ($1,'payment',$2,50,'rejected') RETURNING *`, [mutationId, f.paymentId])).rows[0];
+      VALUES ($1,'payment',$2,50,'rejected') RETURNING *`, [legacyMutationId, f.paymentId])).rows[0];
     // The source correction is fixture data; this test exercises the actual HTTP resync handler.
     await pool.query(`UPDATE sport_center.sport_payments
       SET paid_at='2026-12-02T05:00:00Z',confirmed_at='2026-12-02T05:00:00Z'
@@ -313,6 +333,25 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     const sync = () => request.post("/api/payments/" + f.paymentId + "/reconciliation-sync")
       .set("Authorization", "Bearer " + rescheduleToken).send({});
     expect((await request.post("/api/payments/" + f.paymentId + "/reconciliation-sync").send({})).status).toBe(401);
+    const legacyBefore = (await pool.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1", [legacyMutationId])).rows;
+    // First prove a synthetic legacy row cannot create/refresh a bank receipt.
+    const refused = await sync();
+    expect(refused.status).toBe(409);
+    expect(refused.body.code).toBe("BANK_OFFICIAL_SOURCE_NOT_VERIFIED");
+    expect((await pool.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1", [legacyMutationId])).rows).toEqual(legacyBefore);
+    expect((await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches WHERE mutation_id=$1", [legacyMutationId])).rows).toEqual([rejected]);
+    // Now provide an independently imported bank receipt dated 2 December.
+    const canonical = `fixture-bank-canonical-${f.paymentId}`;
+    const central = (await pool.query(`INSERT INTO public.bank_mutations
+      (canonical_key,source_classification,source,direction,suspected_duplicate,company_id,bank_account_id,sheet_config_id,transaction_date,amount,credit_amount,debit_amount,accounting_posted)
+      VALUES ($1,'actual_bank_mutation','google_sheet','IN',false,1,'17',1,'2026-12-02',1200000,1200000,0,false) RETURNING id`, [canonical])).rows[0];
+    const official = (await pool.query(`INSERT INTO sport_center.bank_mutations
+      (company_id,bank_account_id,transaction_date,description,credit_amount,debit_amount,amount,direction,mutation_key,status,matched_payment_id,matched_order_id,source_classification,canonical_key,source_app,source_table,source_id)
+      VALUES (1,'fixture-bank','2026-12-02','ISOLATED INDEPENDENT BANK RECEIPT',1200000,0,1200000,'IN',$1,'unmatched',$2,$3,'bank_statement',$4,'bizportal','bank_mutations',$5) RETURNING id`,
+      [`bank-fixture-${f.paymentId}`, f.paymentId, f.bookingId,canonical,String(central.id)])).rows[0];
+    const mutationId = Number(official.id);
+    const officialFacts = async () => (await pool.query(`SELECT transaction_date,amount,credit_amount,debit_amount,description,canonical_key,source_id FROM sport_center.bank_mutations WHERE id=$1`, [mutationId])).rows;
+    const factsBefore = await officialFacts();
     const enumLabels = async () => (await pool.query(`SELECT e.enumlabel FROM pg_enum e
       JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace
       WHERE n.nspname='sport_center' AND t.typname='recon_candidate_type' ORDER BY e.enumsortorder`)).rows.map((row: any) => row.enumlabel);
@@ -321,7 +360,8 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     const failedAudit = (await pool.query(`SELECT "after" FROM sport_center.audit_logs
       WHERE action='PAYMENT_RECONCILIATION_RESYNC' AND entity_id=$1 ORDER BY id DESC LIMIT 1`, [f.paymentId])).rows[0];
     expect(JSON.stringify(failedAudit)).toContain("group_payment");
-    expect((await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches WHERE mutation_id=$1", [mutationId])).rows).toEqual([rejected]);
+    expect((await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches WHERE mutation_id=$1", [mutationId])).rows).toEqual([]);
+    expect(await officialFacts()).toEqual(factsBefore);
     const migration = readFileSync(new URL("../../../../../migrations/20261215_reconciliation_group_payment_candidate.sql", import.meta.url), "utf8");
     await pool.query(migration);
     expect(await enumLabels()).toEqual(["payment","order","invoice","expense","group_payment"]);
@@ -337,6 +377,8 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     const refreshed = await readMutation();
     expect(refreshed).toMatchObject({transaction_date:"2026-12-02",status:"auto_matched",matched_payment_id:f.paymentId,accounting_posted:false,journal_id:null});
     expect(Number(refreshed.amount)).toBe(1_200_000);
+    expect(await officialFacts()).toEqual(factsBefore);
+    expect((await pool.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1", [legacyMutationId])).rows).toEqual(legacyBefore);
     await pool.query(migration); // exact additive migration is idempotent
     expect((await sync()).status).toBe(200);
     expect(await candidates()).toEqual(first);
