@@ -66,6 +66,47 @@ describe("Mandiri QRIS email reconciliation guard", () => {
     expect(result.candidatePaymentIds).toEqual([10, 11]);
   });
 
+  it("requires review when two distinct payments reuse the same exact reference and amount", () => {
+    const result = matchMandiriQrisEmailToPayments(email, [
+      payment({ id: 10, providerReference: "630891709590" }),
+      payment({ id: 11, merchantTradeNo: "630891709590" }),
+    ]);
+    expect(result).toMatchObject({ decision: "AMBIGUOUS_REVIEW", reason: "DUPLICATE_REFERENCE_CANDIDATES", candidatePaymentIds: [10, 11], autoConfirmEligible: false });
+  });
+
+  it("does not elevate a duplicate reference when only one amount matches", () => {
+    const result = matchMandiriQrisEmailToPayments(email, [
+      payment({ id: 10, providerReference: "630891709590" }),
+      payment({ id: 11, amount: 250_000, providerTradeNo: " 630891709590 " }),
+    ]);
+    expect(result).toMatchObject({ decision: "AMBIGUOUS_REVIEW", reason: "DUPLICATE_REFERENCE_CANDIDATES", candidatePaymentIds: [10, 11], autoConfirmEligible: false });
+  });
+
+  it("keeps a confirmed reference out of high-confidence review for another payment", () => {
+    const result = matchMandiriQrisEmailToPayments(email, [
+      payment({ id: 10, status: "confirmed", providerReference: "630891709590" }),
+      payment({ id: 11, providerReference: "630891709590" }),
+    ]);
+    expect(result).toMatchObject({ decision: "AMBIGUOUS_REVIEW", reason: "DUPLICATE_REFERENCE_CANDIDATES", candidatePaymentIds: [10, 11], autoConfirmEligible: false });
+  });
+
+  it("recognizes a reference already confirmed even alongside an unrelated amount-only candidate", () => {
+    const result = matchMandiriQrisEmailToPayments(email, [
+      payment({ id: 10, status: "confirmed", providerReference: "630891709590" }),
+      payment({ id: 11 }),
+    ]);
+    expect(result).toMatchObject({ decision: "AMBIGUOUS_REVIEW", reason: "REFERENCE_ALREADY_CONFIRMED", candidatePaymentIds: [10], autoConfirmEligible: false });
+  });
+
+  it("does not treat a rejected or different provider reference as a consumed Mandiri payment", () => {
+    const result = matchMandiriQrisEmailToPayments(email, [
+      payment({ id: 10, status: "rejected", providerReference: "630891709590" }),
+      payment({ id: 11, paymentProvider: "paylabs", providerReference: "630891709590" }),
+      payment({ id: 12, providerReference: "630891709590" }),
+    ]);
+    expect(result).toMatchObject({ decision: "REFERENCE_MATCH_REVIEW", candidatePaymentIds: [12], autoConfirmEligible: false });
+  });
+
   it("rejects reference amount mismatch", () => {
     const result = matchMandiriQrisEmailToPayments(email, [
       payment({ amount: 250_000, providerReference: "630891709590" }),
