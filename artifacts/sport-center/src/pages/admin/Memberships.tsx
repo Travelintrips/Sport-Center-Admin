@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { HistoricalCorrectionReviewPanel } from "./HistoricalCorrectionReviewPanel";
+import { isSharedDevHistoricalCorrectionReviewOrigin } from "@/lib/historicalCorrectionPreviewVisibility";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useListMemberships, useUpdateMembership, useDeleteMembership, getListMembershipsQueryKey, type MembershipPayment } from "@workspace/api-client-react";
 import { Card, CardContent } from "@/components/ui/card";
@@ -979,7 +980,8 @@ export default function AdminMemberships() {
                 )}
               </div>
 
-              {import.meta.env.DEV && viewMember.id === 80 && (
+              {(import.meta.env.DEV || (import.meta.env.VITE_SC_HISTORICAL_CORRECTION_REVIEW === "true" &&
+                isSharedDevHistoricalCorrectionReviewOrigin(typeof window === "undefined" ? undefined : window.location.origin))) && viewMember.id === 80 && (
                 <HistoricalCorrectionReviewPanel key={viewMember.id} memberId={viewMember.id} apiBase={API} getAuthHeaders={authHeaders} />
               )}
 
