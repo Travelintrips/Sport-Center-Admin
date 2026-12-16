@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { HistoricalCorrectionReviewPanel } from "./HistoricalCorrectionReviewPanel";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useListMemberships, useUpdateMembership, useDeleteMembership, getListMembershipsQueryKey, type MembershipPayment } from "@workspace/api-client-react";
 import { Card, CardContent } from "@/components/ui/card";
@@ -977,6 +978,10 @@ export default function AdminMemberships() {
                   </div>
                 )}
               </div>
+
+              {import.meta.env.DEV && viewMember.id === 80 && (
+                <HistoricalCorrectionReviewPanel key={viewMember.id} memberId={viewMember.id} apiBase={API} getAuthHeaders={authHeaders} />
+              )}
 
               <div className="rounded-xl border border-border p-3 space-y-3">
                 <div className="flex items-center gap-2">
