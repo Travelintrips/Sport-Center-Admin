@@ -14,6 +14,7 @@ import { extractBookingDpp } from "./accountingMath";
 import { ensureCanonicalSportCenterBankMutation } from "./canonicalBankMutation";
 import { ensureCentralPaymentSettlement } from "./centralSettlement";
 import { resolvePublicPaymentAccount } from "./publicPaymentAccount";
+import { assertIncomingBankPostingEvidence, requiresIncomingBankEvidence } from "./bankPostingEvidence";
 
 export { extractBookingDpp } from "./accountingMath";
 
@@ -862,6 +863,17 @@ export async function postSportCenterBookingPayment(
         postingStatus: "posted",
         alreadyPosted: true,
       };
+    }
+
+    // Preserve idempotent historical reads above, but make all new direct
+    // non-cash entries fail closed at the shared posting boundary.
+    if (requiresIncomingBankEvidence(canonicalMethod, canonicalProvider)) {
+      if (!sourcePayment || sourcePaymentId == null || !sourcePayment.bank_account_id)
+        throw new Error("BANK_POSTING_EVIDENCE_REQUIRED");
+      await assertIncomingBankPostingEvidence(client, {
+        paymentId: Number(sourcePaymentId), bookingId: Number(sourcePayment.booking_id),
+        companyId, bankAccountId: sourcePayment.bank_account_id,
+      });
     }
 
     const grossAmount = Math.round(Number(input.grossAmount ?? requestedAmount));
