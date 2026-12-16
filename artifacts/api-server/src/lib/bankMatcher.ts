@@ -18,7 +18,7 @@ import {
   type QrisMutationInput,
 } from "./qrisCandidateEngine";
 import { getPaymentReconciliationMissingFields } from "./paymentReconciliationEligibility";
-import { REPLACEABLE_MATCH_STATUSES } from "./bankMatchingPolicy";
+import { REPLACEABLE_MATCH_STATUSES, isApplicationGeneratedBankMutation } from "./bankMatchingPolicy";
 
 const GOPAY_PATTERN = /DOMPET ANAK BANGSA|GOPAY|OVO|DANA|LINKAJA|SHOPEEPAY/i;
 const ORDER_ID_PATTERN = /\b(ID\d{15,25}[A-Z]{0,4}|TRX\d{10,}|INV-\d{8,})\b/i;
@@ -1161,6 +1161,15 @@ async function _runMatchingImpl(mutationIds?: number[]): Promise<{
   let duplicates = 0;
 
   for (const mutation of mutations) {
+    // Preserve legacy evidence, but never promote app-created money to an AI match.
+    if (mutation.direction === "IN" && isApplicationGeneratedBankMutation(mutation.mutationKey)) {
+      await db.update(bankMutationsTable)
+        .set({ status: "need_review", updatedAt: new Date() })
+        .where(and(eq(bankMutationsTable.id, mutation.id),
+          notInArray(bankMutationsTable.status, ["approved", "rejected"] as any[])));
+      needsReview++;
+      continue;
+    }
     const sameKey = keyCount.get(mutation.mutationKey) ?? [];
 
     // Tandai duplikat — mutation_key yang sama lebih dari satu

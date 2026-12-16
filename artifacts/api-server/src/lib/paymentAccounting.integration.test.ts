@@ -39,6 +39,7 @@ type FakeState = {
   nextMirrorId: number;
   nextEntrySequence: number;
   confirmedSourcePaymentIds: number[];
+  bankEvidencePaymentIds: number[];
 };
 
 const state: FakeState = {
@@ -51,6 +52,7 @@ const state: FakeState = {
   nextMirrorId: 1,
   nextEntrySequence: 1,
   confirmedSourcePaymentIds: [],
+  bankEvidencePaymentIds: [],
 };
 
 function resetState(): void {
@@ -63,6 +65,7 @@ function resetState(): void {
   state.nextMirrorId = 1;
   state.nextEntrySequence = 1;
   state.confirmedSourcePaymentIds = [];
+  state.bankEvidencePaymentIds = [];
 }
 
 function scalar(value: unknown): number {
@@ -117,6 +120,20 @@ async function fakeQuery(text: string, values: unknown[] = []): Promise<{ rows: 
       }] : [],
       rowCount: mirror ? 1 : 0,
     };
+  }
+
+  if (sql.includes("JOIN sport_center.bank_reconciliation_matches r") && sql.includes("FOR SHARE OF m,r")) {
+    const sourcePaymentId = scalar(values[0]);
+    const amount = sourcePaymentId === 43 ? 50_000 : sourcePaymentId === 44 ? 150_000 : 100_000;
+    const rows = state.bankEvidencePaymentIds.includes(sourcePaymentId) ? [{
+      direction: "IN", originStatus: "approved", mutationKey: "fixture-bank-" + sourcePaymentId,
+      sourceClassification: "bank_statement", canonicalKey: "fixture-proof-" + sourcePaymentId,
+      uatMarker: null, officialSource: true, companyId: 1, bankAccountId: "mandiri",
+      amount: String(amount), creditAmount: String(amount), debitAmount: "0",
+      candidateType: "payment", candidateId: sourcePaymentId, status: "approved", matchScore: 100,
+      amountMatch: true, dateMatch: true, statusValidMatch: true,
+    }] : [];
+    return { rows, rowCount: rows.length };
   }
 
   if (
@@ -526,6 +543,7 @@ describe("Sport Center payment accounting integration", () => {
     ["Transfer Bank", "pelunasan", 44, 150_000, 0],
   ])("posts %s %s by payment id with balanced GL", async (paymentMethod, paymentType, sourcePaymentId, amount, expectedPpn) => {
     const mirror = addMirror(`SCPAY-SC-${sourcePaymentId}`, amount);
+    state.bankEvidencePaymentIds.push(sourcePaymentId);
 
     const result = await postSportCenterBookingPayment({
       paymentNumber: mirror.paymentNumber,
@@ -600,6 +618,7 @@ describe("Sport Center payment accounting integration", () => {
       ppnRate: 11,
     } as const;
 
+    state.bankEvidencePaymentIds.push(sourcePaymentId);
     const first = await postSportCenterBookingPayment(input);
     const second = await postSportCenterBookingPayment(input);
 
@@ -607,6 +626,19 @@ describe("Sport Center payment accounting integration", () => {
     expect(state.entries).toHaveLength(1);
     expect(state.lines).toHaveLength(3);
     expect(state.taxRows).toHaveLength(1);
+  });
+
+  it("rejects new bank posting without approved bank evidence and creates no ledger or tax entries", async () => {
+    const sourcePaymentId = 49;
+    const mirror = addMirror(`SCPAY-SC-${sourcePaymentId}`, 100_000);
+    await expect(postSportCenterBookingPayment({
+      paymentNumber: mirror.paymentNumber, sourcePaymentId, bookingId: sourcePaymentId,
+      orderNumber: "SC-49", amount: 100_000, paymentMethod: "Transfer Bank",
+      paymentType: "full_payment", paidAt: PAYMENT_TIMESTAMP, ppnRate: 11,
+    })).rejects.toThrow("BANK_POSTING_EVIDENCE_REQUIRED");
+    expect(state.entries).toHaveLength(0);
+    expect(state.lines).toHaveLength(0);
+    expect(state.taxRows).toHaveLength(0);
   });
 
   it("counts missing, failed, and unposted mirrors as pending", async () => {

@@ -62,6 +62,8 @@ import {
   verifyProofOcrToken,
 } from "../lib/paymentProofOcr";
 import { readPaymentProofOcr } from "../lib/paymentOcr";
+import { bankOriginBlock } from "../lib/bankIncomingApproval";
+import { isApplicationGeneratedBankMutation } from "../lib/bankMatchingPolicy";
 
 type VisAutoReservation = { status: "reserved" | "needs_review"; cardCode?: string; code?: string };
 
@@ -1277,8 +1279,7 @@ router.post("/payments/:id/reconciliation-sync", adminMiddleware, async (req, re
 
   try {
     const prepared = await db.transaction(async (tx) => {
-      // Serialize resyncs for one payment so two admin clicks cannot create
-      // two stable bank mutations when the payment has no candidate yet.
+      // Serialize resyncs for one payment; never create a bank mutation from it.
       await tx.execute(sql`SELECT pg_advisory_xact_lock(917054, ${id})`);
       const [payment] = await tx
         .select()
@@ -1395,138 +1396,37 @@ router.post("/payments/:id/reconciliation-sync", adminMiddleware, async (req, re
         }
       }
 
-      const paymentDate =
-        payment.paidAt ??
-        payment.confirmedAt ??
-        payment.createdAt ??
-        new Date();
-      const transactionDate = paymentDate.toISOString().slice(0, 10);
-      const amount = String(payment.amount);
-      const paymentMethod = String(payment.paymentMethod ?? "Transfer Bank");
-      const providerName = payment.providerName ?? payment.paymentProvider ?? null;
-      const providerOrderId =
-        payment.providerOrderId ??
-        payment.merchantTradeNo ??
-        payment.providerReference ??
-        null;
-      const description = `SPORT CENTER | ${booking.orderNumber} | ${booking.customerName}`;
-      const normalizedDescription = description
-        .toLowerCase()
-        .replace(/[^a-z0-9\s]/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-
-      let mutationId: number;
-      let created = false;
-      const before = existing
-        ? {
-            id: existing.id,
-            mutationKey: existing.mutationKey,
-            transactionDate: existing.transactionDate,
-            amount: existing.amount,
-            status: existing.status,
-            matchedPaymentId: existing.matchedPaymentId,
-            matchedOrderId: existing.matchedOrderId,
-          }
-        : null;
-
-      if (existing) {
-        mutationId = existing.id;
-        // Candidate rows are disposable evidence. Rejected rows remain history,
-        // while the matcher will replace active candidates after this commit.
-        await tx
-          .delete(bankReconciliationMatchesTable)
-          .where(
-            and(
-              eq(bankReconciliationMatchesTable.mutationId, existing.id),
-              eq(bankReconciliationMatchesTable.status, "candidate"),
-            ),
-          );
-        const [updated] = await tx
-          .update(bankMutationsTable)
-          .set({
-            companyId: payment.companyId,
-            bankAccountId: payment.bankAccountId,
-            transactionDate,
-            description,
-            creditAmount: amount,
-            debitAmount: "0",
-            amount,
-            direction: "IN",
-            mutationKey: stableKey,
-            normalizedDescription,
-            providerName,
-            providerOrderId,
-            uploadedProofUrl: payment.proofUrl,
-            status: "unmatched",
-            matchedPaymentId: payment.id,
-            matchedOrderId: booking.id,
-            updatedAt: new Date(),
-          })
-          .where(eq(bankMutationsTable.id, existing.id))
-          .returning({ id: bankMutationsTable.id });
-        if (!updated) {
-          throw new ReconciliationSyncError(
-            "Mutation bank berubah bersamaan dengan sinkronisasi. Silakan coba lagi.",
-            409,
-            "RECONCILIATION_CONCURRENCY_CONFLICT",
-          );
-        }
-      } else if (linkedRows.length > 0) {
-        // A real imported bank mutation is already linked to this payment.
-        // Refresh its candidates below, but never rewrite the bank statement
-        // row with payment-side date, amount, or description.
-        mutationId = linkedRows[0]!.id;
-      } else {
-        const [inserted] = await tx
-          .insert(bankMutationsTable)
-          .values({
-            companyId: payment.companyId,
-            bankAccountId: payment.bankAccountId,
-            transactionDate,
-            description,
-            creditAmount: amount,
-            debitAmount: "0",
-            amount,
-            direction: "IN",
-            mutationKey: stableKey,
-            normalizedDescription,
-            providerName,
-            providerOrderId,
-            uploadedProofUrl: payment.proofUrl,
-            status: "unmatched",
-            matchedPaymentId: payment.id,
-            matchedOrderId: booking.id,
-          })
-          .returning({ id: bankMutationsTable.id });
-        if (!inserted) {
-          throw new ReconciliationSyncError(
-            "Mutation bank tidak dapat dibuat.",
-            409,
-            "RECONCILIATION_MUTATION_CREATE_FAILED",
-          );
-        }
-        mutationId = inserted.id;
-        created = true;
+      // Only refresh a genuinely imported, still-unclaimed receipt. Payment
+      // corrections must never create or rewrite bank statement facts. Legacy
+      // SC-PAY/SC-order rows remain historical and cannot be promoted.
+      const officialRows = [] as typeof linkedRows;
+      for (const row of linkedRows) {
+        if (row.direction !== "IN" || isApplicationGeneratedBankMutation(row.mutationKey) ||
+            row.companyId !== payment.companyId || row.bankAccountId !== payment.bankAccountId) continue;
+        if (await bankOriginBlock(row.id, tx) === null) officialRows.push(row);
       }
-
+      if (officialRows.length !== 1) {
+        const ambiguous = officialRows.length > 1;
+        throw new ReconciliationSyncError(
+          ambiguous ? "Lebih dari satu mutasi bank resmi terkait pembayaran; perlu review." :
+            "Belum ada mutasi bank resmi yang terverifikasi untuk pembayaran ini. Sinkronkan mutasi bank dan jalankan pencocokan terlebih dahulu.",
+          409, ambiguous ? "RECONCILIATION_AMBIGUOUS" : "BANK_OFFICIAL_SOURCE_NOT_VERIFIED",
+        );
+      }
+      const official = officialRows[0]!;
       return {
         payment,
         booking,
-        mutationId,
-        matchingMutationIds: [
-          ...new Set([mutationId, ...linkedRows.map((row) => row.id)]),
-        ],
-        created,
-        before,
-        after: {
-          mutationKey: stableKey,
-          transactionDate,
-          amount,
-          paymentMethod,
-          providerName,
-          settlementStatus: payment.settlementStatus,
-        },
+        mutationId: official.id,
+        matchingMutationIds: [official.id],
+        created: false,
+        before: { id: official.id, mutationKey: official.mutationKey, transactionDate: official.transactionDate,
+          amount: official.amount, status: official.status, matchedPaymentId: official.matchedPaymentId,
+          matchedOrderId: official.matchedOrderId },
+        after: { mutationKey: official.mutationKey, transactionDate: official.transactionDate,
+          amount: official.amount, paymentDate: (payment.paidAt ?? payment.confirmedAt ?? payment.createdAt)?.toISOString().slice(0, 10),
+          paymentMethod: payment.paymentMethod, providerName: payment.providerName ?? payment.paymentProvider,
+          settlementStatus: payment.settlementStatus },
       };
     });
 
@@ -1578,7 +1478,7 @@ router.post("/payments/:id/reconciliation-sync", adminMiddleware, async (req, re
       settlementStatus: prepared.payment.settlementStatus ?? "unsettled",
       matchingResult,
       message:
-        "Rekonsiliasi payment disinkronkan ulang menggunakan tanggal, nominal, dan metode pembayaran terbaru.",
+        "Kandidat rekonsiliasi diperbarui terhadap mutasi bank resmi tanpa mengubah tanggal atau nominal mutasi.",
     });
   } catch (err: any) {
     if (err instanceof ReconciliationSyncError) {

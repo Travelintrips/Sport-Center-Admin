@@ -1524,211 +1524,22 @@ export async function deleteBookingFromBizportal(orderNumber: string): Promise<v
   }
 }
 
-// ── Bank Mutation Push ──────────────────────────────────────────────────────
-// Saat booking payment dikonfirmasi, otomatis buat entry bank_mutations
-// dengan bankAccountId = nomor rekening dari settings (Mandiri CST).
-// Idempotent: mutationKey 'SC-{orderNumber}' dicek sebelum insert.
+// Internal booking, membership and invoice confirmations are not bank statement
+// evidence. Keep the compatibility entrypoints for existing callers, but never
+// insert synthetic IN rows into bank_mutations. The existing bank feed and
+// reconciliation remain the authoritative cash movement path.
 export async function pushConfirmedPaymentAsBankMutation(
-  booking: Booking,
-  confirmedAt?: Date | null,
-): Promise<void> {
-  if (!shouldRunLegacyFinanceWrites()) return;
-  const pool = getProdPool();
-  if (!pool) return;
+  _booking: Booking, _confirmedAt?: Date | null,
+): Promise<void> {}
 
-  const amount =
-    booking.grandTotal != null && Number(booking.grandTotal) > 0
-      ? Math.round(Number(booking.grandTotal))
-      : Math.round(Number(booking.totalPrice));
-  if (amount <= 0) return;
-
-  const mutationKey = `SC-${booking.orderNumber}`;
-  const transactionDate = confirmedAt
-    ? confirmedAt.toISOString().split("T")[0]!
-    : new Date().toISOString().split("T")[0]!;
-  const description = `SPORT CENTER | ${booking.orderNumber} | ${booking.customerName}`;
-  const normalizedDescription = description
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  try {
-    // Ambil bankAccountId (nomor rekening Mandiri CST) dari settings
-    let bankAccountId: string | null = null;
-    try {
-      const { rows } = await pool.query(
-        `SELECT bank_account FROM sport_center.settings LIMIT 1`,
-      );
-      if (rows[0]?.bank_account) bankAccountId = String(rows[0].bank_account);
-    } catch {
-      // non-fatal — lanjut tanpa bankAccountId
-    }
-
-    await withRetry(async () => {
-      await pool.query(
-        `INSERT INTO sport_center.bank_mutations
-           (bank_account_id, transaction_date, description, credit_amount, debit_amount,
-            amount, direction, mutation_key, normalized_description, provider_order_id,
-            status, matched_order_id, created_at, updated_at)
-         SELECT $1,$2,$3,$4,'0',$4,'IN',$5,$6,$7,'auto_matched',$8,NOW(),NOW()
-         WHERE NOT EXISTS (
-           SELECT 1 FROM sport_center.bank_mutations WHERE mutation_key = $5
-         )`,
-        [
-          bankAccountId,
-          transactionDate,
-          description,
-          String(amount),
-          mutationKey,
-          normalizedDescription,
-          booking.orderNumber,
-          booking.id,
-        ],
-      );
-    }, `pushBankMutation:${booking.orderNumber}`);
-
-    console.info(`[bizportalSync] ✓ Bank mutation created: ${booking.orderNumber} → Rp ${amount.toLocaleString("id-ID")}`);
-  } catch (err: any) {
-    console.error(`[bizportalSync] ✗ Bank mutation push failed: ${booking.orderNumber} — ${err?.message}`);
-  }
-}
-
-async function getBankAccountId(pool: pg.Pool): Promise<string | null> {
-  try {
-    const { rows } = await pool.query(
-      `SELECT bank_account FROM sport_center.settings LIMIT 1`,
-    );
-    return rows[0]?.bank_account ? String(rows[0].bank_account) : null;
-  } catch {
-    return null;
-  }
-}
-
-// ── Membership Bank Mutation Push ───────────────────────────────────────────
-// Saat membership gym berstatus "active" (lunas), otomatis buat entry
-// bank_mutations dengan bankAccountId = nomor rekening dari settings (Mandiri CST).
-// Idempotent: mutationKey 'SC-MB-{id}' dicek sebelum insert.
 export async function pushMembershipPaymentAsBankMutation(
-  membership: GymMembership,
-  payment: MembershipPayment,
-  confirmedAt?: Date | null,
-  booking?: Pick<Booking, "id" | "orderNumber">,
-): Promise<void> {
-  const pool = getProdPool();
-  if (!pool) return;
+  _membership: GymMembership, _payment: MembershipPayment,
+  _confirmedAt?: Date | null, _booking?: Pick<Booking, "id" | "orderNumber">,
+): Promise<void> {}
 
-  const amount = Math.round(Number(payment.amount));
-  if (amount <= 0) return;
-
-  const mutationKey = `SC-MBP-${payment.id}`;
-  const transactionDate = payment.paymentDate
-    ?? (confirmedAt ? confirmedAt.toISOString().split("T")[0]! : new Date().toISOString().split("T")[0]!);
-   const description = [
-     "SPORT CENTER MEMBER GYM",
-     `MB-${membership.id}`,
-     `PAYMENT-${payment.id}`,
-     booking?.orderNumber ? `ORDER-${booking.orderNumber}` : "",
-     membership.name,
-   ].filter(Boolean).join(" | ");
-  const normalizedDescription = description
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  try {
-    const bankAccountId = await getBankAccountId(pool);
-
-    await withRetry(async () => {
-      await pool.query(
-        `INSERT INTO sport_center.bank_mutations
-           (bank_account_id, transaction_date, description, credit_amount, debit_amount,
-            amount, direction, mutation_key, normalized_description, provider_order_id,
-            status, matched_order_id, created_at, updated_at)
-         SELECT $1,$2,$3,$4,'0',$4,'IN',$5,$6,$7,'auto_matched',$8,NOW(),NOW()
-         WHERE NOT EXISTS (
-           SELECT 1 FROM sport_center.bank_mutations WHERE mutation_key = $5
-         )`,
-        [
-          bankAccountId,
-          transactionDate,
-          description,
-          String(amount),
-          mutationKey,
-          normalizedDescription,
-          mutationKey,
-           booking?.id ?? null,
-        ],
-      );
-    }, `pushMembershipMutation:${membership.id}`);
-
-    console.info(`[bizportalSync] ✓ Bank mutation created (membership): MB-${membership.id} → Rp ${amount.toLocaleString("id-ID")}`);
-  } catch (err: any) {
-    console.error(`[bizportalSync] ✗ Bank mutation push failed (membership): MB-${membership.id} — ${err?.message}`);
-  }
-}
-
-// ── Company Invoice Bank Mutation Push ──────────────────────────────────────
-// Saat invoice perusahaan ditandai "paid" (lunas), otomatis buat entry
-// bank_mutations dengan bankAccountId = nomor rekening dari settings (Mandiri CST).
-// Idempotent: mutationKey 'SC-INV-{invoiceNumber}' dicek sebelum insert.
 export async function pushInvoicePaymentAsBankMutation(
-  invoice: CompanyInvoice,
-  companyName?: string | null,
-  confirmedAt?: Date | null,
-): Promise<void> {
-  const pool = getProdPool();
-  if (!pool) return;
-
-  const amount =
-    invoice.grandTotal != null && Number(invoice.grandTotal) > 0
-      ? Math.round(Number(invoice.grandTotal))
-      : Math.round(Number(invoice.totalAmount));
-  if (amount <= 0) return;
-
-  const mutationKey = `SC-INV-${invoice.invoiceNumber}`;
-  const transactionDate = confirmedAt
-    ? confirmedAt.toISOString().split("T")[0]!
-    : new Date().toISOString().split("T")[0]!;
-  const description = `SPORT CENTER INVOICE PERUSAHAAN | ${invoice.invoiceNumber} | ${companyName || ""}`.trim();
-  const normalizedDescription = description
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  try {
-    const bankAccountId = await getBankAccountId(pool);
-
-    await withRetry(async () => {
-      await pool.query(
-        `INSERT INTO sport_center.bank_mutations
-           (bank_account_id, transaction_date, description, credit_amount, debit_amount,
-            amount, direction, mutation_key, normalized_description, provider_order_id,
-            status, matched_order_id, created_at, updated_at)
-         SELECT $1,$2,$3,$4,'0',$4,'IN',$5,$6,$7,'auto_matched',$8,NOW(),NOW()
-         WHERE NOT EXISTS (
-           SELECT 1 FROM sport_center.bank_mutations WHERE mutation_key = $5
-         )`,
-        [
-          bankAccountId,
-          transactionDate,
-          description,
-          String(amount),
-          mutationKey,
-          normalizedDescription,
-          mutationKey,
-          null,
-        ],
-      );
-    }, `pushInvoiceMutation:${invoice.invoiceNumber}`);
-
-    console.info(`[bizportalSync] ✓ Bank mutation created (invoice): ${invoice.invoiceNumber} → Rp ${amount.toLocaleString("id-ID")}`);
-  } catch (err: any) {
-    console.error(`[bizportalSync] ✗ Bank mutation push failed (invoice): ${invoice.invoiceNumber} — ${err?.message}`);
-  }
-}
+  _invoice: CompanyInvoice, _companyName?: string | null, _confirmedAt?: Date | null,
+): Promise<void> {}
 
 // ── Bulk Payment Push ────────────────────────────────────────────────────────
 // Push semua payment confirmed dari Sport Center ke public.sport_payments BizPortal.

@@ -121,10 +121,25 @@ export function matchMandiriQrisEmailToPayments(
 
   const candidates = payments.filter(eligiblePayment);
   const reference = normalized(transaction.reference);
-  const referenced = candidates.filter((payment) =>
+  const referenced = payments.filter((payment) =>
+    normalized(payment.paymentMethod) === "QRIS" &&
+    normalized(payment.paymentProvider) === "MANDIRI_DIRECT" &&
+    normalized(payment.status) !== "REJECTED" &&
     [payment.providerReference, payment.merchantTradeNo, payment.providerTradeNo]
       .some((value) => normalized(value) === reference),
   );
+
+  // A reference cannot identify exactly one payment if it already occurs on
+  // multiple non-rejected payments, even when only one amount matches.
+  if (referenced.length > 1 || referenced.some((payment) => normalized(payment.status) === "CONFIRMED")) {
+    return {
+      ...base,
+      decision: "AMBIGUOUS_REVIEW",
+      reason: referenced.length > 1 ? "DUPLICATE_REFERENCE_CANDIDATES" : "REFERENCE_ALREADY_CONFIRMED",
+      candidatePaymentIds: referenced.map((payment) => payment.id),
+      confidence: "LOW",
+    };
+  }
 
   const referencedExactAmount = referenced.filter(
     (payment) => Math.abs(Number(payment.amount) - transaction.total!) < 0.005,
