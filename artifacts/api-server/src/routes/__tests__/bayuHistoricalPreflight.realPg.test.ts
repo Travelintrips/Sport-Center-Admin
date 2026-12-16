@@ -1091,3 +1091,103 @@ test("DEV projection preview uses scoped source and actual trigger definitions; 
     DROP FUNCTION IF EXISTS public.fn_sync_entry_line_to_ledger(); DROP FUNCTION IF EXISTS public.sync_sport_payment_to_accounting()`);
  }
 },50000);
+
+// Local-only acceptance harness: explicitly supplied minimized evidence, actual
+// application admin middleware, synthetic fixture identity, no real Owner token.
+// Never a production route, alternate login method, grant or deployment.
+const legacyCapturePath=process.env.BAYU_LEGACY_REAL_SOURCE_QA_CAPTURE;
+(legacyCapturePath?test:test.skip)("legacy bridge: isolated HTTP acceptance with actual middleware and minimized source",async()=>{
+ const {createHash}=await import("node:crypto");
+ const raw=readFileSync(legacyCapturePath!);
+ expect(createHash("sha256").update(raw).digest("hex")).toBe("571da3e329512514661616293e35696d6168a5684261066eb97820f6a74324b7");
+ const captured=JSON.parse(raw.toString("utf8"));
+ expect(captured.source.prod_marker).toBe(true);
+ expect(captured.source.case_id).toBe(80);
+ const data=captured.source.data;
+ expect(data.membership_payments).toHaveLength(5);
+ expect(data.public_lines).toHaveLength(6);
+ expect(data.public_lines.every((r:any)=>r.company_id===null)).toBe(true);
+ // Imports are confined to the earlier localhost-only disposable test guard.
+ const loadClient=await pool.connect();
+ try{
+  await loadClient.query("BEGIN");
+  await loadClient.query("DELETE FROM public.fleet_ledger_entries; DELETE FROM public.accounting_entry_lines; DELETE FROM public.accounting_entries");
+  await loadClient.query(`INSERT INTO public.accounting_entries(id,company_id,journal_id,source_id,source,status,date,entry_number,previous_entry_id,void_entry_id,is_reversed,is_voided,voided_at,total_debit,total_credit)
+    SELECT id,company_id,journal_id,source_id,source,status,date,entry_number,previous_entry_id,void_entry_id,is_reversed,is_voided,voided_at,total_debit,total_credit
+    FROM jsonb_to_recordset($1::jsonb) e(id int,company_id int,journal_id int,source_id int,source text,status text,date date,entry_number text,previous_entry_id int,void_entry_id int,is_reversed boolean,is_voided boolean,voided_at timestamptz,total_debit numeric,total_credit numeric)`,[JSON.stringify(data.entries)]);
+  await loadClient.query(`INSERT INTO public.accounting_entry_lines(id,entry_id,company_id,account_id,debit,credit)
+    SELECT id,entry_id,company_id,account_id,debit,credit FROM jsonb_to_recordset($1::jsonb) l(id int,entry_id int,company_id int,account_id int,debit numeric,credit numeric)`,[JSON.stringify(data.public_lines)]);
+  await loadClient.query(`INSERT INTO public.fleet_ledger_entries(id,company_id,source_id,source_type,source_ref,account_id,debit,credit,ledger_date,period,is_voided)
+    SELECT id,company_id,source_id,source_type,source_ref,account_id,debit,credit,ledger_date,period,is_voided FROM jsonb_to_recordset($1::jsonb) f(id bigint,company_id int,source_id int,source_type text,source_ref text,account_id int,debit numeric,credit numeric,ledger_date date,period text,is_voided boolean)`,[JSON.stringify(data.fleet_lines)]);
+  await loadClient.query("COMMIT");
+ }catch(e){await loadClient.query("ROLLBACK");throw e}finally{loadClient.release()}
+ const state=async()=> (await pool.query(`SELECT jsonb_build_object(
+   'entries',(SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM public.accounting_entries e),
+   'lines',(SELECT jsonb_agg(to_jsonb(l) ORDER BY id) FROM public.accounting_entry_lines l),
+   'fleet',(SELECT jsonb_agg(to_jsonb(f) ORDER BY id) FROM public.fleet_ledger_entries f),
+   'payments',(SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM sport_center.sport_payments p),
+   'memberships',(SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM sport_center.sport_membership_payments m),
+   'approvals',(SELECT count(*) FROM public.approval_requests),'otp',(SELECT count(*) FROM public.bizportal_email_otp_codes)) AS snapshot`)).rows[0].snapshot;
+ const before=await state();
+ const {readBayuLegacyPublicLineReview:readBridge}=await import("../../../scripts/bayu-legacy-public-line-read.candidate.mjs");
+ const qa=express();
+ const url="/qa/legacy-review/80";
+ let enabled=false,restricted=false,reads=0;
+ qa.use((req,res,next)=>{
+   if(!enabled||req.method!=="GET"||req.originalUrl!==url){res.status(404).json({code:"QA_LEGACY_PREVIEW_DISABLED_OR_OUT_OF_SCOPE"});return}
+   next();
+ });
+ qa.get(url,fixtureAuth.adminMiddleware,async(req,res)=>{
+   res.setHeader("Cache-Control","no-store");
+   const user=(req as any).user;
+   if(user?.role!=="owner"||!Number.isSafeInteger(user.userId)){res.status(403).json({code:"QA_LINKED_OWNER_REQUIRED"});return}
+   const client=await pool.connect();
+   try{
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const identity=await client.query(`SELECT s.id FROM sport_center.users s JOIN public.users p ON lower(btrim(s.email))=lower(btrim(p.email)) WHERE s.id=$1 AND s.role='owner' AND lower(s.account_status)='active' AND p.role='super_admin' AND p.system_role='super_admin' AND p.is_active IS TRUE AND lower(p.status)='active' AND p.company_id IS NULL LIMIT 2`,[user.userId]);
+    if(identity.rows.length!==1){res.status(403).json({code:"QA_LINKED_OWNER_REQUIRED"});return}
+    // Use only a synthetic fixture role to exercise continued RLS refusal.
+    // No request parameter selects roles and no real role is changed.
+    if(restricted)await client.query("SET LOCAL ROLE bayu_source_read_qa");
+    const report=await readBridge({query:async (statement:string)=>{reads++;return client.query(statement)}});
+    res.json(report);
+   }catch{res.status(503).json({code:"QA_READ_UNAVAILABLE"})}
+   finally{await client.query("ROLLBACK");client.release()}
+ });
+ const token=fixtureAuth.createToken(9001,"owner");
+ const authorized=()=>request(qa).get(url).set("Authorization","Bearer "+token);
+ expect((await authorized()).status).toBe(404);expect(reads).toBe(0);
+ enabled=true;
+ expect((await request(qa).get(url)).status).toBe(401);
+ expect((await request(qa).get(url).set("Authorization","Bearer invalid-fixture-token")).status).toBe(401);
+ expect((await request(qa).post(url).set("Authorization","Bearer "+token)).status).toBe(404);
+ expect((await request(qa).get(url+"?extra=1").set("Authorization","Bearer "+token)).status).toBe(404);
+ expect((await request(qa).get("/qa/legacy-review/81").set("Authorization","Bearer "+token)).status).toBe(404);
+ expect(reads).toBe(0);
+ const positive=await authorized();
+ expect(positive.status).toBe(200);
+ expect(positive.body.status).toBe("LEGACY_PARENT_ASSOCIATION_VERIFIED_REVIEW_ONLY");
+ expect(positive.body.rawNullCompanyCount).toBe(6);
+ expect(positive.headers["cache-control"]).toBe("no-store");
+ for(const k of ["executionAllowed","postingAuthorized","accessAuthorized","ownerOtpIssuanceEnabled","financeDecisionVerified"])expect(positive.body[k]).toBe(false);
+ expect(positive.body.draft).toBeNull();expect(positive.body.decision).toBe("NO_GO");
+ expect(Object.hasOwn(positive.body,"publicLines")).toBe(false);
+ expect(Object.hasOwn(positive.body,"entries")).toBe(false);
+ restricted=true;
+ const limited=await authorized();
+ expect(limited.status).toBe(200);
+ expect(limited.body.evidenceDigest).toBeNull();
+ expect(limited.body.executionAllowed).toBe(false);
+ restricted=false;
+ await pool.query("UPDATE public.users SET is_active=false WHERE id=9002");
+ try{expect((await authorized()).status).toBe(403)}finally{await pool.query("UPDATE public.users SET is_active=true WHERE id=9002")}
+ await pool.query("UPDATE sport_center.users SET account_status='inactive' WHERE id=9001");
+ try{expect([401,403]).toContain((await authorized()).status)}finally{await pool.query("UPDATE sport_center.users SET account_status='active' WHERE id=9001")}
+ expect(reads).toBe(2);
+ expect(await state()).toEqual(before);
+ console.log("LEGACY_ACTUAL_HTTP_MIDDLEWARE_SYNTHETIC_OWNER=PASS");
+ console.log("LEGACY_ACTUAL_HTTP_MINIMIZED_SOURCE_READ_ONLY=PASS");
+ console.log("LEGACY_ACTUAL_HTTP_RLS_ACCESS_AND_SCOPE_REFUSAL=PASS");
+ console.log("LEGACY_ACTUAL_HTTP_NO_RAW_EVIDENCE_OR_MUTATION=PASS");
+ console.log("LEGACY_REAL_OWNER_SESSION_NOT_TESTED");
+},60000);
