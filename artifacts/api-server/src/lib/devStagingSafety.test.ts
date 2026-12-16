@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@jest/globals";
+import { bayuFinanceReviewRequestEnabled, bayuProjectionReviewPreviewEnabled } from "./bayuFinanceReviewRequestEnvironment";
 import {
   assertDevStagingEnvironment,
   DEV_DISABLED_FLAGS,
@@ -143,5 +144,65 @@ describe("DEV request boundary", () => {
     ["GET", "//iclock/getrequest"],
   ])("blocks %s %s before business or device handlers", (method, path) => {
     expect(isAllowedDevStagingRequest(method, path)).toBe(false);
+  });
+});
+
+describe("Bayu review submission only", () => {
+  it("is disabled by default and does not relax the existing booking staging boundary", () => {
+    expect(bayuFinanceReviewRequestEnabled(environment())).toBe(false);
+    const enabled={...environment(),BAYU_FINANCE_REVIEW_REQUEST_DEV_ENABLED:"true"};
+    expect(bayuFinanceReviewRequestEnabled(enabled)).toBe(true);
+    expect(isAllowedDevStagingRequest("POST","/api/memberships/80/historical-correction-review-request")).toBe(false);
+    expect(isAllowedDevStagingRequest("POST","/api/memberships/80/historical-correction-finance-assessment")).toBe(false);
+    expect(isAllowedDevStagingRequest("GET","/api/memberships/80/historical-correction-authorization-readiness")).toBe(false);
+    expect(isAllowedDevStagingRequest("POST","/api/memberships/80/historical-correction-delegation-proposal")).toBe(false);
+    expect(bayuFinanceReviewRequestEnabled({...enabled,NODE_ENV:"production"})).toBe(false);
+    expect(bayuFinanceReviewRequestEnabled({...enabled,APP_ENV:"production"})).toBe(false);
+    expect(bayuFinanceReviewRequestEnabled({...enabled,SUPABASE_DATABASE_URL:"postgresql://prod.invalid/postgres"})).toBe(false);
+    expect(bayuFinanceReviewRequestEnabled({...enabled,SUPABASE_DATABASE_URL_DEV:"postgresql://qa:qa@wrong.invalid/postgres"})).toBe(false);
+    expect(bayuFinanceReviewRequestEnabled({...enabled,ALLOW_DEV_ON_PROD_DB:"true"})).toBe(false);
+  });
+});
+
+
+describe("Bayu read-only projection review preview",()=>{
+  it("requires both explicit DEV options and still cannot cross the staging boundary",()=>{
+    const env=environment();
+    expect(bayuProjectionReviewPreviewEnabled(env)).toBe(false);
+    expect(bayuProjectionReviewPreviewEnabled({...env,BAYU_PROJECTION_REVIEW_PREVIEW_DEV_ENABLED:"true"})).toBe(false);
+    const enabled={...env,BAYU_PROJECTION_REVIEW_PREVIEW_DEV_ENABLED:"true",BAYU_FINANCE_REVIEW_REQUEST_DEV_ENABLED:"true"};
+    expect(bayuProjectionReviewPreviewEnabled(enabled)).toBe(true);
+    expect(bayuProjectionReviewPreviewEnabled({...enabled,NODE_ENV:"production"})).toBe(false);
+    expect(bayuProjectionReviewPreviewEnabled({...enabled,APP_ENV:"production"})).toBe(false);
+    expect(bayuProjectionReviewPreviewEnabled({...enabled,SUPABASE_DATABASE_URL:"postgresql://prod.invalid/postgres"})).toBe(false);
+    expect(isAllowedDevStagingRequest("GET","/api/memberships/80/historical-correction-projection-review-preview")).toBe(false);
+  });
+});
+
+
+describe("separate loopback ingress for the Bayu projection preview",()=>{
+  const path="/api/memberships/80/historical-correction-projection-review-preview";
+  const ready=()=>({...environment(),BAYU_FINANCE_REVIEW_REQUEST_DEV_ENABLED:"true",BAYU_PROJECTION_REVIEW_PREVIEW_DEV_ENABLED:"true",BAYU_PROJECTION_REVIEW_PREVIEW_INGRESS_DEV_ENABLED:"true",BAYU_PROJECTION_REVIEW_RECORD_DEV_ENABLED:"true",BAYU_PROJECTION_DELEGATION_PROPOSAL_DEV_ENABLED:"true",BAYU_REVIEW_DATABASE_URL_DEV:"postgresql://sc_bayu_review_login_dev:fixture-only@db.xssrfshdrtdfupgqwfdw.supabase.co:5432/postgres"});
+  it("admits only the exact GET for a valid explicit DEV environment",()=>{
+    expect(isAllowedDevStagingRequest("GET",path)).toBe(false);
+    expect(isAllowedDevStagingRequest("GET",path,ready())).toBe(true);
+    for (const method of ["HEAD","POST","PUT","PATCH","DELETE","OPTIONS"]) expect(isAllowedDevStagingRequest(method,path,ready())).toBe(false);
+    for (const url of [path+"?anything=1",path+"/",path+"/extra",path.replace("/80/","/81/"),path.replace("/80/","/%38%30/"),"/api/memberships/80/historical-correction-review-request","/api/memberships/80/historical-correction-finance-assessment","/api/memberships/80/historical-correction-authorization-readiness","/api/memberships/80/historical-correction-delegation-proposal","/api/memberships/80/historical-correction-projection-review-request","/api/memberships/80/historical-correction-projection-review-assessment","/api/memberships/80/historical-correction-projection-review-delegation-proposal"]) {
+      expect(isAllowedDevStagingRequest("GET",url,ready())).toBe(false);
+      expect(isAllowedDevStagingRequest("POST",url,ready())).toBe(false);
+    }
+  });
+  it.each(["BAYU_FINANCE_REVIEW_REQUEST_DEV_ENABLED","BAYU_PROJECTION_REVIEW_PREVIEW_DEV_ENABLED","BAYU_PROJECTION_REVIEW_PREVIEW_INGRESS_DEV_ENABLED"])("requires explicit %s",flag=>{
+    expect(isAllowedDevStagingRequest("GET",path,{...ready(),[flag]:"false"})).toBe(false);
+  });
+  it.each([
+    ["NODE_ENV","production"],["APP_ENV","production"],["HOST","0.0.0.0"],["ALLOW_DEV_ON_PROD_DB","true"],
+    ["SUPABASE_DATABASE_URL","postgresql://prod.invalid/postgres"],
+    ["BAYU_REVIEW_DATABASE_URL_DEV",""],
+    ["BAYU_REVIEW_DATABASE_URL_DEV","postgresql://sc_bayu_otp_login_dev:fixture-only@db.xssrfshdrtdfupgqwfdw.supabase.co:5432/postgres"],
+    ["BAYU_REVIEW_DATABASE_URL_DEV","postgresql://sc_bayu_review_login_dev:fixture-only@db.nzdweipzckfszczzqtuw.supabase.co:5432/postgres"],
+    ["BAYU_REVIEW_DATABASE_URL_DEV","postgresql://sc_bayu_review_login_dev:fixture-only@db.xssrfshdrtdfupgqwfdw.supabase.co:5432/postgres?host=prod.invalid"],
+  ])("rejects unsafe environment %s",(key,value)=>{
+    expect(isAllowedDevStagingRequest("GET",path,{...ready(),[key]:value})).toBe(false);
   });
 });
