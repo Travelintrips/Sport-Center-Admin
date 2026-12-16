@@ -138,6 +138,35 @@ if (url && !isolated) throw new Error("BANK_INCOME_QA_REQUIRES_EXACT_DISPOSABLE_
       expect((await database.pool.query("SELECT status FROM sport_center.bank_mutations WHERE id=$1",[m])).rows[0].status).toBe("auto_matched");
     }
   });
+  test("central receipt claim holding the existing row lock wins and SC approval rechecks", async () => {
+    const key = "BANK-CROSS-APP-LOCK";
+    const {m,ids} = await fixture(key);
+    const owner = await database.pool.connect();
+    let claim: Promise<unknown> | undefined;
+    try {
+      await owner.query("BEGIN");
+      await owner.query("SELECT id FROM public.bank_mutations WHERE canonical_key=$1 FOR UPDATE",[`fixture-${key}`]);
+      // Catch immediately to avoid an unhandled rejection and verify after release.
+      claim = approval.claimIncomingBankMatch(m,{matchId:ids[0]},"fixture-sc-reviewer").then(
+        () => ({unexpectedApproval:true}), error => ({code:error.code}));
+      let waited = false;
+      for (let poll=0;poll<50;poll++) {
+        await owner.query("SELECT pg_stat_clear_snapshot()");
+        const locks = await owner.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))");
+        if (locks.rows[0].n>0) { waited=true; break; }
+        await new Promise(resolve => setTimeout(resolve,20));
+      }
+      expect(waited).toBe(true);
+      await owner.query("UPDATE public.bank_mutations SET accounting_posted=true,journal_entry_id=987 WHERE canonical_key=$1",[`fixture-${key}`]);
+      await owner.query("COMMIT");
+      await expect(claim).resolves.toEqual({code:"BANK_OFFICIAL_SOURCE_NOT_VERIFIED"});
+      expect((await database.pool.query("SELECT status FROM sport_center.bank_mutations WHERE id=$1",[m])).rows[0].status).toBe("auto_matched");
+    } finally {
+      await owner.query("ROLLBACK").catch(()=>{});
+      owner.release();
+      await claim;
+    }
+  });
   test("rejects a low-score or missing actual rule candidate", async () => {
     const {m,ids} = await fixture("BANK-LOW-SCORE","bank_statement",50);
     await expect(approval.claimIncomingBankMatch(m,{matchId:ids[0]},"fixture-reviewer")).rejects.toHaveProperty("code","BANK_MATCH_RULE_REQUIRED");

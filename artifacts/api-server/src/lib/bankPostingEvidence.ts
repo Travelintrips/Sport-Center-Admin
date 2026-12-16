@@ -30,6 +30,11 @@ export async function assertIncomingBankPostingEvidence(
       FROM sport_center.sport_payments p
       JOIN sport_center.bank_mutations m ON m.company_id=$3 AND m.bank_account_id=$4
       JOIN sport_center.bank_reconciliation_matches r ON r.mutation_id=m.id AND r.status='approved'
+      JOIN public.bank_mutations central ON central.id::text=to_jsonb(m)->>'source_id'
+        AND central.canonical_key=to_jsonb(m)->>'canonical_key'
+        AND NOT COALESCE(central.accounting_posted,false)
+        AND central.linked_transaction_id IS NULL AND central.journal_entry_id IS NULL
+        AND central.suspected_duplicate IS FALSE
       WHERE p.id=$1 AND p.booking_id=$2 AND p.status='confirmed'
         AND m.direction='IN' AND m.status='approved' AND m.approved_at IS NOT NULL
         AND (m.amount=p.amount OR
@@ -50,7 +55,7 @@ export async function assertIncomingBankPostingEvidence(
               JOIN sport_center.sport_payments q ON q.id=b.payment_id AND q.status<>'rejected'
               WHERE a.payment_id=p.id))
         )
-      FOR SHARE OF m,r`,
+      FOR SHARE OF m,r FOR UPDATE OF central`,
     [input.paymentId, input.bookingId, input.companyId, input.bankAccountId],
   );
   // Multiple candidate receipts are ambiguous even if each individually looks valid.

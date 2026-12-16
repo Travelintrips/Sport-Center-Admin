@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@jest/globals";
-import { isReplaceableMatchOnRerun, incomingBankOriginBlock, incomingBankMatchBlock, isApplicationGeneratedBankMutation } from "./bankMatchingPolicy.js";
+import { isReplaceableMatchOnRerun, incomingBankOriginBlock, incomingBankMatchBlock, isApplicationGeneratedBankMutation, legacyBankJournalAllowed } from "./bankMatchingPolicy.js";
 
 describe("bank matching rerun policy", () => {
   it("replaces only active candidates", () => {
@@ -58,4 +58,10 @@ it("uses the bank gate for direct QRIS and transfer; preserves existing independ
   expect(requiresIncomingBankEvidence("QRIS", "mandiri_direct")).toBe(true);
   expect(requiresIncomingBankEvidence("Cash", "unknown")).toBe(false);
   expect(requiresIncomingBankEvidence("QRIS", "paylabs")).toBe(false);
+});
+
+it("never creates a legacy income journal for central reconciliation; preserves outgoing flows", () => {
+  expect(legacyBankJournalAllowed("IN")).toBe(false);
+  expect(legacyBankJournalAllowed("OUT")).toBe(true);
+  expect(legacyBankJournalAllowed("unknown")).toBe(false);
 });

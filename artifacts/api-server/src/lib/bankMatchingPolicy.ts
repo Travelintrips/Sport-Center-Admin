@@ -64,3 +64,9 @@ export function incomingBankMatchBlock(match: IncomingBankMatch | null, expected
   }
   return null;
 }
+
+/** Incoming official receipts use the central payment/settlement owner, not
+ * the legacy Sport Center bank journal whose fallback credits revenue again. */
+export function legacyBankJournalAllowed(direction: string): boolean {
+  return direction === "OUT";
+}

@@ -32,7 +32,7 @@ import { readPaymentProofOcr } from "../lib/paymentOcr";
 import { getClientInfo, getUserFromReq, logAudit } from "../lib/auditLog";
 import { getPaymentReconciliationMissingFields } from "../lib/paymentReconciliationEligibility";
 import { assessVendorDirectionRecovery } from "../lib/vendorDirectionRecovery";
-import { incomingBankMatchBlock } from "../lib/bankMatchingPolicy";
+import { legacyBankJournalAllowed } from "../lib/bankMatchingPolicy";
 import { bankOriginBlock, claimIncomingBankMatch, bankMutationResetAllowed, IncomingBankApprovalError } from "../lib/bankIncomingApproval";
 
 const router = Router();
@@ -395,18 +395,8 @@ async function postAccountingJournal(
   const originBlock = await bankOriginBlock(locked.id, tx);
   if (originBlock) throw new Error(originBlock);
   mutation = locked;
-  if (locked.direction === "IN") {
-    const approved = await tx.select().from(bankReconciliationMatchesTable)
-      .where(and(eq(bankReconciliationMatchesTable.mutationId, locked.id), eq(bankReconciliationMatchesTable.status, "approved")))
-      .for("update").limit(2);
-    if (approved.length !== 1 || incomingBankMatchBlock(approved[0] ?? null, "approved")) throw new Error("BANK_MATCH_RULE_REQUIRED");
-    const selected = approved[0];
-    if (selected.candidateType === "payment" && locked.matchedPaymentId !== selected.candidateId ||
-        (selected.candidateType === "order" || selected.candidateType === "group_payment") && locked.matchedOrderId !== selected.candidateId)
-      throw new Error("BANK_MATCH_LINK_MISMATCH");
-    candidateType = selected.candidateType;
-    candidateId = selected.candidateId;
-  }
+  if (!legacyBankJournalAllowed(locked.direction))
+    throw new Error("BANK_INCOMING_CENTRAL_POSTING_REQUIRED");
 
   const amount = parseFloat(mutation.amount ?? "0");
   if (amount <= 0) return null;
@@ -1416,7 +1406,7 @@ router.post("/bank-reconciliation/:mutationId/approve", adminMiddleware, async (
     // Post jurnal akuntansi (fire-and-forget, idempotent)
     const [freshMutation] = await db.select().from(bankMutationsTable).where(eq(bankMutationsTable.id, mutationId)).limit(1);
     if (freshMutation) {
-      postAccountingJournal(freshMutation, approvedCandidateType, approvedCandidateId, approvedByStr)
+      if (legacyBankJournalAllowed(freshMutation.direction)) postAccountingJournal(freshMutation, approvedCandidateType, approvedCandidateId, approvedByStr)
         .catch((err: any) => req.log.warn({ err }, "Journal posting gagal (non-fatal)"));
       // Phase 3: update bank balance ledger
       if (freshMutation.bankAccountId) {
@@ -2127,7 +2117,7 @@ router.post("/bank-reconciliation/mutations/:id/approve-candidate", adminMiddlew
     // Post jurnal akuntansi (fire-and-forget, idempotent)
     const [freshMutation2] = await db.select().from(bankMutationsTable).where(eq(bankMutationsTable.id, mutationId)).limit(1);
     if (freshMutation2) {
-      postAccountingJournal(freshMutation2, candidateType, candidateId, approvedByStr2)
+      if (legacyBankJournalAllowed(freshMutation2.direction)) postAccountingJournal(freshMutation2, candidateType, candidateId, approvedByStr2)
         .catch((err: any) => req.log.warn({ err }, "Journal posting gagal (non-fatal)"));
       // Phase 3: update bank balance ledger
       if (freshMutation2.bankAccountId) {
@@ -2248,6 +2238,10 @@ router.post("/bank-reconciliation/mutations/post-journal-bulk", financeMiddlewar
 
     for (const mut of unposted) {
       try {
+        if (!legacyBankJournalAllowed(mut.direction)) {
+          results.push({ id: mut.id, journalId: null, skipped: true, error: "BANK_INCOMING_CENTRAL_POSTING_REQUIRED" });
+          continue;
+        }
         // Skip jika periode locked
         if (await isPeriodLocked(mut.transactionDate, mut.bankAccountId)) {
           results.push({ id: mut.id, journalId: null, skipped: true });
@@ -2313,6 +2307,10 @@ router.post("/bank-reconciliation/mutations/:id/post-journal", financeMiddleware
 
     const originBlock = await bankOriginBlock(mutationId);
     if (originBlock) { res.status(409).json({ code: originBlock, error: "Mutasi masuk belum memenuhi bukti bank resmi." }); return; }
+
+    if (!legacyBankJournalAllowed(mutation.direction)) {
+      res.status(409).json({ code: "BANK_INCOMING_CENTRAL_POSTING_REQUIRED", error: "Penerimaan resmi diposting melalui Finance/settlement pusat, bukan jurnal bank lokal." }); return;
+    }
 
     // Ambil kandidat yang disetujui untuk menentukan akun jurnal yang tepat
     const [approvedMatch] = await db.select().from(bankReconciliationMatchesTable).where(

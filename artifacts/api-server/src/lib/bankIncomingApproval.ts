@@ -33,6 +33,18 @@ export async function claimIncomingBankMatch(mutationId: number, selection: { ma
       throw new IncomingBankApprovalError("BANK_MUTATION_ALREADY_APPROVED");
     const originBlock = await bankOriginBlock(mutationId, tx);
     if (originBlock) throw new IncomingBankApprovalError(originBlock);
+    // Share the existing BizPortal receipt row lock; never reserve a synthetic
+    // row or overwrite central approval. Re-read after acquiring the lock so
+    // a central claim that committed first takes precedence.
+    const central = await tx.execute(sql`
+      SELECT bm.id FROM sport_center.bank_mutations m
+      JOIN public.bank_mutations bm ON bm.id::text=to_jsonb(m)->>'source_id'
+        AND bm.canonical_key=to_jsonb(m)->>'canonical_key'
+      WHERE m.id=${mutationId} AND ${sql.raw(officialIncomingSourcePredicate)}
+      FOR UPDATE OF bm
+    `);
+    if (central.rows.length !== 1 || await bankOriginBlock(mutationId, tx))
+      throw new IncomingBankApprovalError("BANK_OFFICIAL_SOURCE_NOT_VERIFIED");
     const approved = await tx.select({ id: bankReconciliationMatchesTable.id }).from(bankReconciliationMatchesTable)
       .where(and(eq(bankReconciliationMatchesTable.mutationId, mutationId), eq(bankReconciliationMatchesTable.status, "approved"))).limit(1);
     if (approved.length) throw new IncomingBankApprovalError("BANK_MUTATION_ALREADY_APPROVED");
