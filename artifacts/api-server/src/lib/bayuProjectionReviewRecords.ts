@@ -1,8 +1,8 @@
 import { sql, type SQL } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
-import { createHash } from "node:crypto";
 import type { readBayuProjectionReviewPreview } from "./bayuProjectionReviewPreview";
 import { bayuProjectionReviewResponseBinding } from "./bayuProjectionReviewResponseBinding";
+import { bayuProjectionDelegationContext } from "./bayuProjectionDelegationContext";
 
 type Tx={execute(statement:SQL):PromiseLike<{rows:Record<string,unknown>[]}>};
 type Candidate=Awaited<ReturnType<typeof readBayuProjectionReviewPreview>>;
@@ -107,7 +107,9 @@ export async function recordBayuProjectionReview(tx:Tx,actor:Actor,kind:RecordKi
   if(owner.rows.length!==1||reviewer.rows.length!==1||!isId(String(delegate?.sc_id))||!isBayuProjectionGlobalIdentity(delegate?.global_id))return result(409,"BAYU_PROJECTION_DELEGATION_LINKED_PRINCIPALS_REQUIRED");
   const assessed=await tx.execute(sql`SELECT id FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type=${ASSESSMENT} AND doc_id=80 LIMIT 1`);
   if(assessed.rows.length)return result(409,"BAYU_PROJECTION_RECORD_ASSESSMENT_EXISTS");
-  const contextDigest=createHash("sha256").update(JSON.stringify([PROPOSAL_PURPOSE,CASE,revision,input.requestId,input.candidateDigest,candidate.parentSnapshotDigest,normalizedEmail(email),String(actor.userId),ownerGlobalId,String(delegate.sc_id),String(delegate.global_id),target,"DEV_CASE_80_ONLY","PROJECTION_DRAFT_ASSESSMENT_ONLY",1800])).digest("hex");
+  const context=bayuProjectionDelegationContext({revision,requestId:input.requestId,candidateDigest:input.candidateDigest,parentSnapshotDigest:candidate.parentSnapshotDigest,ownerEmail:normalizedEmail(email),ownerSportCenterId:String(actor.userId),ownerGlobalId,delegateSportCenterId:String(delegate.sc_id),delegateGlobalId:delegate.global_id,delegateEmail:target});
+  if(!context)return result(409,"BAYU_PROJECTION_DELEGATION_CONTEXT_INVALID");
+  const contextDigest=context.contextDigest;
   const proposal={purpose:PROPOSAL_PURPOSE,proposalOnly:true,version:"v10-candidate",caseId:CASE,companyId:1,membershipId:80,requestId:input.requestId,candidateDigest:input.candidateDigest,parentSnapshotDigest:candidate.parentSnapshotDigest,revision,delegateSportCenterId:String(delegate.sc_id),delegateGlobalId:String(delegate.global_id),scope:"DEV_CASE_80_ONLY",permission:"PROJECTION_DRAFT_ASSESSMENT_ONLY",maxGrantSeconds:1800,contextDigest,grantActive:false,otpIssuanceAllowed:false,...flags};
   const rows=await tx.execute(sql`SELECT id,status,requested_by,metadata,approver_role,approval_type,doc_number,approved_by,approved_at,decided_by,decided_at FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type=${PROPOSAL} AND doc_id=80 ORDER BY id LIMIT 2`);
   const existing=rows.rows[0];
