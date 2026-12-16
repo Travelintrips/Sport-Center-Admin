@@ -49,7 +49,14 @@ export async function ingestMandiriQrisGmailMessage(
     };
   }
 
-  const reference = transaction.reference ?? "";
+  const reference = (transaction.reference ?? "").trim().toUpperCase();
+  // Keep exact-reference witnesses (including already confirmed payments) ahead
+  // of amount-only candidates so the bounded review query cannot hide reuse.
+  const exactReference = sql`(
+    upper(btrim(provider_reference)) = ${reference}
+    OR upper(btrim(merchant_trade_no)) = ${reference}
+    OR upper(btrim(provider_trade_no)) = ${reference}
+  )`;
   const candidateResult = await db.execute(sql`
     SELECT
       id,
@@ -63,14 +70,12 @@ export async function ingestMandiriQrisGmailMessage(
     FROM sport_center.sport_payments
     WHERE payment_method = 'QRIS'
       AND payment_provider::text = 'mandiri_direct'
-      AND status::text NOT IN ('confirmed','rejected')
+      AND status::text <> 'rejected'
       AND (
-        ABS(amount::numeric - ${transaction.total}::numeric) < 0.005
-        OR provider_reference = ${reference}
-        OR merchant_trade_no = ${reference}
-        OR provider_trade_no = ${reference}
+        ${exactReference}
+        OR (status::text <> 'confirmed' AND ABS(amount::numeric - ${transaction.total}::numeric) < 0.005)
       )
-    ORDER BY id DESC
+    ORDER BY CASE WHEN ${exactReference} THEN 0 ELSE 1 END, id DESC
     LIMIT 25
   `);
   const candidates = rows<MandiriQrisEmailPaymentCandidate>(candidateResult).map((row) => ({

@@ -16,6 +16,7 @@ import {
 } from "../lib/bankMatcher";
 import { normalizePaymentProvider } from "../lib/paymentProvider";
 import { resolveBankImportSource } from "../lib/paymentEnrichment";
+import { importOfficialIncomingProjections } from "../lib/bankOfficialProjection";
 
 const router = Router();
 
@@ -53,13 +54,20 @@ router.post("/bank-reconciliation/sheets/pull", adminMiddleware, async (req, res
       return;
     }
 
-    let importedCount = 0;
+    // Incoming receipts are copied only from the existing scoped central feed.
+    // The raw Sheet remains an unverified candidate source, not bank evidence.
+    const officialIncomingCount = sourceMapping && typeof resolvedSheetName === "string" && resolvedSheetName
+      ? await importOfficialIncomingProjections({ sheetId, worksheetName: resolvedSheetName, ...sourceMapping })
+      : 0;
+    let importedCount = officialIncomingCount;
     let skippedCount = 0;
+    let heldIncomingCount = 0;
 
     for (const row of rows) {
       const creditAmount = Number(row.creditAmount) || 0;
       const debitAmount = Number(row.debitAmount) || 0;
       const direction: "IN" | "OUT" = creditAmount > 0 ? "IN" : "OUT";
+      if (direction === "IN") { heldIncomingCount++; continue; }
       const amount = Math.max(creditAmount, debitAmount);
       if (amount <= 0) { skippedCount++; continue; }
 
@@ -120,7 +128,7 @@ router.post("/bank-reconciliation/sheets/pull", adminMiddleware, async (req, res
       }
     }
 
-    res.json({ ok: true, importedCount, skippedCount });
+    res.json({ ok: true, importedCount, skippedCount, officialIncomingCount, rawIncomingRowsNotImported: heldIncomingCount });
   } catch (err: any) {
     req.log.error({ err }, "Bank recon sheets pull error");
     res.status(400).json({ error: err?.message ?? "Gagal membaca mutasi dari Google Sheet" });

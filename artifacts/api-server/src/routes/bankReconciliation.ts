@@ -32,6 +32,8 @@ import { readPaymentProofOcr } from "../lib/paymentOcr";
 import { getClientInfo, getUserFromReq, logAudit } from "../lib/auditLog";
 import { getPaymentReconciliationMissingFields } from "../lib/paymentReconciliationEligibility";
 import { assessVendorDirectionRecovery } from "../lib/vendorDirectionRecovery";
+import { legacyBankJournalAllowed } from "../lib/bankMatchingPolicy";
+import { bankOriginBlock, claimIncomingBankMatch, bankMutationResetAllowed, IncomingBankApprovalError } from "../lib/bankIncomingApproval";
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
@@ -384,7 +386,17 @@ async function postAccountingJournal(
   candidateId: number | undefined,
   postedBy?: string,
 ): Promise<string | null> {
-  if (mutation.accountingPosted) return null;
+  return db.transaction(async (tx) => {
+  const [locked] = await tx.select().from(bankMutationsTable)
+    .where(eq(bankMutationsTable.id, mutation.id)).for("update").limit(1);
+  if (!locked) throw new Error("BANK_MUTATION_NOT_FOUND");
+  if (locked.accountingPosted) return null;
+  if (locked.status !== "approved") throw new Error("BANK_MUTATION_NOT_APPROVED");
+  const originBlock = await bankOriginBlock(locked.id, tx);
+  if (originBlock) throw new Error(originBlock);
+  mutation = locked;
+  if (!legacyBankJournalAllowed(locked.direction))
+    throw new Error("BANK_INCOMING_CENTRAL_POSTING_REQUIRED");
 
   const amount = parseFloat(mutation.amount ?? "0");
   if (amount <= 0) return null;
@@ -395,7 +407,7 @@ async function postAccountingJournal(
     mutation.matchedPaymentId ??
     (candidateType === "payment" ? candidateId ?? null : null);
   const [paymentSnapshot] = paymentId
-    ? await db.select({
+    ? await tx.select({
         id: paymentsTable.id,
         paymentMethod: paymentsTable.paymentMethod,
         paymentProvider: paymentsTable.paymentProvider,
@@ -430,12 +442,12 @@ async function postAccountingJournal(
   if (mutation.bankAccountId) {
     ruleConditions.push(eq(bankReconciliationAccountRulesTable.bankAccountId, mutation.bankAccountId));
   }
-  const [specificRule] = await db.select().from(bankReconciliationAccountRulesTable)
+  const [specificRule] = await tx.select().from(bankReconciliationAccountRulesTable)
     .where(and(...ruleConditions)).orderBy(desc(bankReconciliationAccountRulesTable.id)).limit(1);
 
   let rule = specificRule;
   if (!rule && mutation.bankAccountId) {
-    const [generalRule] = await db.select().from(bankReconciliationAccountRulesTable)
+    const [generalRule] = await tx.select().from(bankReconciliationAccountRulesTable)
       .where(and(
         eq(bankReconciliationAccountRulesTable.direction, mutation.direction),
         eq(bankReconciliationAccountRulesTable.transactionType, lookupType),
@@ -482,7 +494,7 @@ async function postAccountingJournal(
     }
   }
 
-  await db.insert(bankJournalEntriesTable).values({
+  await tx.insert(bankJournalEntriesTable).values({
     journalId,
     mutationId: mutation.id,
     companyId: mutation.companyId ?? paymentSnapshot?.companyId ?? null,
@@ -514,13 +526,14 @@ async function postAccountingJournal(
     postedBy: postedBy ?? null,
   });
 
-  await db.update(bankMutationsTable).set({
+  await tx.update(bankMutationsTable).set({
     accountingPosted: true,
     journalId,
     updatedAt: new Date(),
   }).where(eq(bankMutationsTable.id, mutation.id));
 
   return journalId;
+  });
 }
 
 function parseRows(rows: any[]): Array<{
@@ -1249,6 +1262,9 @@ router.post("/bank-reconciliation/:mutationId/approve", adminMiddleware, async (
       // Boleh approve mutasi yang sudah rejected (admin koreksi) — lanjutkan
     }
 
+    const originBlock = await bankOriginBlock(mutationId);
+    if (originBlock) { res.status(409).json({ code: originBlock, error: "Mutasi masuk belum memenuhi bukti bank resmi." }); return; }
+
     const adminUser = (req as any).user;
     const auditCtx = { userId: adminUser?.userId, userRole: adminUser?.role, ipAddress: req.ip, userAgent: req.headers["user-agent"] as string };
     let approvedCandidateType: string | undefined;
@@ -1300,6 +1316,13 @@ router.post("/bank-reconciliation/:mutationId/approve", adminMiddleware, async (
       }
     }
 
+    if (mutation.direction === "IN") {
+      const actor = adminUser?.email ?? (adminUser?.userId ? `user:${adminUser.userId}` : "admin");
+      const claimed = await claimIncomingBankMatch(mutationId, { matchId, candidateType, candidateId }, actor);
+      approvedCandidateType = claimed.candidateType;
+      approvedCandidateId = claimed.candidateId;
+      await propagateApproval(approvedCandidateType, approvedCandidateId, auditCtx);
+    } else {
     await db
       .update(bankReconciliationMatchesTable)
       .set({ status: "rejected" })
@@ -1370,9 +1393,11 @@ router.post("/bank-reconciliation/:mutationId/approve", adminMiddleware, async (
         .where(eq(bankMutationsTable.id, mutationId));
     }
 
+    }
+
     // Set approved_by + approved_at
     const approvedByStr = adminUser?.email ?? (adminUser?.userId ? `user:${adminUser.userId}` : "admin");
-    await db.update(bankMutationsTable).set({
+    if (mutation.direction !== "IN") await db.update(bankMutationsTable).set({
       approvedBy: approvedByStr,
       approvedAt: new Date(),
       updatedAt: new Date(),
@@ -1381,7 +1406,7 @@ router.post("/bank-reconciliation/:mutationId/approve", adminMiddleware, async (
     // Post jurnal akuntansi (fire-and-forget, idempotent)
     const [freshMutation] = await db.select().from(bankMutationsTable).where(eq(bankMutationsTable.id, mutationId)).limit(1);
     if (freshMutation) {
-      postAccountingJournal(freshMutation, approvedCandidateType, approvedCandidateId, approvedByStr)
+      if (legacyBankJournalAllowed(freshMutation.direction)) postAccountingJournal(freshMutation, approvedCandidateType, approvedCandidateId, approvedByStr)
         .catch((err: any) => req.log.warn({ err }, "Journal posting gagal (non-fatal)"));
       // Phase 3: update bank balance ledger
       if (freshMutation.bankAccountId) {
@@ -1431,6 +1456,7 @@ router.post("/bank-reconciliation/:mutationId/approve", adminMiddleware, async (
 
     res.json({ ok: true });
   } catch (err: any) {
+    if (err instanceof IncomingBankApprovalError) { res.status(409).json({ code: err.code, error: "Mutasi atau kandidat tidak memenuhi pemeriksaan bank." }); return; }
     req.log.error({ err }, "Bank reconciliation approve error");
     res.status(500).json({ error: err?.message ?? "Gagal approve" });
   }
@@ -1464,10 +1490,11 @@ router.post("/bank-reconciliation/:mutationId/reject", adminMiddleware, async (r
 
     const rejUser = (req as any).user;
     const rejectedByStr = rejUser?.email ?? (rejUser?.userId ? `user:${rejUser.userId}` : "admin");
-    await db
+    const changed = await db
       .update(bankMutationsTable)
       .set({ status: "rejected", rejectedBy: rejectedByStr, rejectedAt: new Date(), updatedAt: new Date() })
-      .where(eq(bankMutationsTable.id, mutationId));
+      .where(bankMutationResetAllowed(mutationId)).returning({ id: bankMutationsTable.id });
+    if (!changed.length) { res.status(409).json({ code: "BANK_MUTATION_ALREADY_APPROVED", error: "Mutasi masuk yang telah digunakan memerlukan koreksi resmi." }); return; }
 
     await db
       .update(bankReconciliationMatchesTable)
@@ -2025,6 +2052,18 @@ router.post("/bank-reconciliation/mutations/:id/approve-candidate", adminMiddlew
     const [mutation] = await db.select().from(bankMutationsTable).where(eq(bankMutationsTable.id, mutationId)).limit(1);
     if (!mutation) { res.status(404).json({ error: "Mutasi tidak ditemukan" }); return; }
 
+    const originBlock = await bankOriginBlock(mutationId);
+    if (originBlock) { res.status(409).json({ code: originBlock, error: "Mutasi masuk belum memenuhi bukti bank resmi." }); return; }
+    if (mutation.status === "approved" || mutation.accountingPosted) {
+      res.status(409).json({ code: "BANK_MUTATION_ALREADY_APPROVED", error: "Mutasi sudah digunakan; tidak dapat dialihkan ke pembayaran lain." }); return;
+    }
+
+    const adminUser2 = (req as any).user;
+    const auditCtx2 = { userId: adminUser2?.userId, userRole: adminUser2?.role, ipAddress: req.ip, userAgent: req.headers["user-agent"] as string };
+    const approvedByStr2 = adminUser2?.email ?? (adminUser2?.userId ? `user:${adminUser2.userId}` : "admin");
+    if (mutation.direction === "IN") {
+      await claimIncomingBankMatch(mutationId, { candidateType, candidateId }, approvedByStr2);
+    } else {
     await db.update(bankReconciliationMatchesTable).set({ status: "rejected" }).where(eq(bankReconciliationMatchesTable.mutationId, mutationId));
 
     const [existing] = await db.select().from(bankReconciliationMatchesTable).where(and(
@@ -2056,9 +2095,6 @@ router.post("/bank-reconciliation/mutations/:id/approve-candidate", adminMiddlew
       });
     }
 
-    const adminUser2 = (req as any).user;
-    const auditCtx2 = { userId: adminUser2?.userId, userRole: adminUser2?.role, ipAddress: req.ip, userAgent: req.headers["user-agent"] as string };
-
     await db.update(bankMutationsTable).set({
       status: "approved",
       matchedPaymentId: candidateType === "payment" ? candidateId : null,
@@ -2066,12 +2102,13 @@ router.post("/bank-reconciliation/mutations/:id/approve-candidate", adminMiddlew
       updatedAt: new Date(),
     }).where(eq(bankMutationsTable.id, mutationId));
 
+    }
+
     // Propagate ke booking/payment + audit log
     await propagateApproval(candidateType, candidateId, auditCtx2);
 
     // Set approved_by + approved_at
-    const approvedByStr2 = adminUser2?.email ?? (adminUser2?.userId ? `user:${adminUser2.userId}` : "admin");
-    await db.update(bankMutationsTable).set({
+    if (mutation.direction !== "IN") await db.update(bankMutationsTable).set({
       approvedBy: approvedByStr2,
       approvedAt: new Date(),
       updatedAt: new Date(),
@@ -2080,7 +2117,7 @@ router.post("/bank-reconciliation/mutations/:id/approve-candidate", adminMiddlew
     // Post jurnal akuntansi (fire-and-forget, idempotent)
     const [freshMutation2] = await db.select().from(bankMutationsTable).where(eq(bankMutationsTable.id, mutationId)).limit(1);
     if (freshMutation2) {
-      postAccountingJournal(freshMutation2, candidateType, candidateId, approvedByStr2)
+      if (legacyBankJournalAllowed(freshMutation2.direction)) postAccountingJournal(freshMutation2, candidateType, candidateId, approvedByStr2)
         .catch((err: any) => req.log.warn({ err }, "Journal posting gagal (non-fatal)"));
       // Phase 3: update bank balance ledger
       if (freshMutation2.bankAccountId) {
@@ -2102,6 +2139,7 @@ router.post("/bank-reconciliation/mutations/:id/approve-candidate", adminMiddlew
 
     res.json({ ok: true });
   } catch (err: any) {
+    if (err instanceof IncomingBankApprovalError) { res.status(409).json({ code: err.code, error: "Mutasi atau kandidat tidak memenuhi pemeriksaan bank." }); return; }
     req.log.error({ err }, "Bank reconciliation approve-candidate error");
     res.status(500).json({ error: err?.message ?? "Gagal approve kandidat" });
   }
@@ -2122,12 +2160,13 @@ router.post("/bank-reconciliation/mutations/:id/mark-unmatched", adminMiddleware
       return;
     }
 
-    await db.update(bankMutationsTable).set({
+    const changed = await db.update(bankMutationsTable).set({
       status: "unmatched",
       matchedPaymentId: null,
       matchedOrderId: null,
       updatedAt: new Date(),
-    }).where(eq(bankMutationsTable.id, mutationId));
+    }).where(bankMutationResetAllowed(mutationId)).returning({ id: bankMutationsTable.id });
+    if (!changed.length) { res.status(409).json({ code: "BANK_MUTATION_ALREADY_APPROVED", error: "Mutasi masuk yang telah digunakan memerlukan koreksi resmi." }); return; }
     await db.update(bankReconciliationMatchesTable).set({ status: "rejected" }).where(eq(bankReconciliationMatchesTable.mutationId, mutationId));
 
     const user = (req as any).user;
@@ -2163,7 +2202,8 @@ router.post("/bank-reconciliation/mutations/:id/mark-duplicate", adminMiddleware
       return;
     }
 
-    await db.update(bankMutationsTable).set({ status: "duplicate_need_review", updatedAt: new Date() }).where(eq(bankMutationsTable.id, mutationId));
+    const changed = await db.update(bankMutationsTable).set({ status: "duplicate_need_review", updatedAt: new Date() }).where(bankMutationResetAllowed(mutationId)).returning({ id: bankMutationsTable.id });
+    if (!changed.length) { res.status(409).json({ code: "BANK_MUTATION_ALREADY_APPROVED", error: "Mutasi masuk yang telah digunakan memerlukan koreksi resmi." }); return; }
 
     const user = (req as any).user;
     await db.insert(auditLogsTable).values({
@@ -2198,6 +2238,10 @@ router.post("/bank-reconciliation/mutations/post-journal-bulk", financeMiddlewar
 
     for (const mut of unposted) {
       try {
+        if (!legacyBankJournalAllowed(mut.direction)) {
+          results.push({ id: mut.id, journalId: null, skipped: true, error: "BANK_INCOMING_CENTRAL_POSTING_REQUIRED" });
+          continue;
+        }
         // Skip jika periode locked
         if (await isPeriodLocked(mut.transactionDate, mut.bankAccountId)) {
           results.push({ id: mut.id, journalId: null, skipped: true });
@@ -2259,6 +2303,13 @@ router.post("/bank-reconciliation/mutations/:id/post-journal", financeMiddleware
     // Idempotency — sudah diposting
     if (mutation.accountingPosted) {
       res.json({ ok: true, skipped: true, journalId: mutation.journalId }); return;
+    }
+
+    const originBlock = await bankOriginBlock(mutationId);
+    if (originBlock) { res.status(409).json({ code: originBlock, error: "Mutasi masuk belum memenuhi bukti bank resmi." }); return; }
+
+    if (!legacyBankJournalAllowed(mutation.direction)) {
+      res.status(409).json({ code: "BANK_INCOMING_CENTRAL_POSTING_REQUIRED", error: "Penerimaan resmi diposting melalui Finance/settlement pusat, bukan jurnal bank lokal." }); return;
     }
 
     // Ambil kandidat yang disetujui untuk menentukan akun jurnal yang tepat

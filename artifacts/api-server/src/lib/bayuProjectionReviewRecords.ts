@@ -2,6 +2,7 @@ import { sql, type SQL } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import type { readBayuProjectionReviewPreview } from "./bayuProjectionReviewPreview";
+import { bayuProjectionReviewResponseBinding } from "./bayuProjectionReviewResponseBinding";
 
 type Tx={execute(statement:SQL):PromiseLike<{rows:Record<string,unknown>[]}>};
 type Candidate=Awaited<ReturnType<typeof readBayuProjectionReviewPreview>>;
@@ -71,7 +72,7 @@ export async function recordBayuProjectionReview(tx:Tx,actor:Actor,kind:RecordKi
  const prior=requests.rows[0];
  const pending=requests.rows.length===1&&prior.status==="pending"&&prior.approver_role==="finance_approver"&&prior.approval_type===REQUEST&&prior.doc_number===CASE&&
   isId(String(prior.id))&&normalizedEmail(prior.requested_by)!==""&&prior.approved_by===null&&prior.approved_at===null&&prior.decided_by===null&&prior.decided_at===null&&isDeepStrictEqual(prior.metadata,metadata);
- const response=(id:string,reused:boolean)=>({requestId:id,status:"pending",reused,version:"v10-candidate",candidateDigest:input.candidateDigest,reviewDecisionStatus:"NOT_VERIFIED",...flags});
+ const response=(id:string,reused:boolean)=>({...bayuProjectionReviewResponseBinding(candidate,id),status:"pending",reused,reviewDecisionStatus:"NOT_VERIFIED",...flags});
  if(kind==="request"){
   if(requests.rows.length){
    if(pending&&normalizedEmail(prior.requested_by)===normalizedEmail(email))return {status:200,body:response(String(prior.id),true)};
@@ -110,7 +111,7 @@ export async function recordBayuProjectionReview(tx:Tx,actor:Actor,kind:RecordKi
   const proposal={purpose:PROPOSAL_PURPOSE,proposalOnly:true,version:"v10-candidate",caseId:CASE,companyId:1,membershipId:80,requestId:input.requestId,candidateDigest:input.candidateDigest,parentSnapshotDigest:candidate.parentSnapshotDigest,revision,delegateSportCenterId:String(delegate.sc_id),delegateGlobalId:String(delegate.global_id),scope:"DEV_CASE_80_ONLY",permission:"PROJECTION_DRAFT_ASSESSMENT_ONLY",maxGrantSeconds:1800,contextDigest,grantActive:false,otpIssuanceAllowed:false,...flags};
   const rows=await tx.execute(sql`SELECT id,status,requested_by,metadata,approver_role,approval_type,doc_number,approved_by,approved_at,decided_by,decided_at FROM public.approval_requests WHERE company_id=1 AND module='sport_center' AND doc_type=${PROPOSAL} AND doc_id=80 ORDER BY id LIMIT 2`);
   const existing=rows.rows[0];
-  const respond=(id:string,reused:boolean)=>({proposalId:id,status:"pending",reused,version:"v10-candidate",contextDigest,scope:proposal.scope,permission:proposal.permission,grantActive:false,otpIssuanceAllowed:false,...flags});
+  const respond=(id:string,reused:boolean)=>({...bayuProjectionReviewResponseBinding(candidate,input.requestId),proposalId:id,status:"pending",reused,contextDigest,scope:proposal.scope,permission:proposal.permission,grantActive:false,otpIssuanceAllowed:false,...flags});
   if(rows.rows.length){
    if(rows.rows.length===1&&isId(String(existing.id))&&existing.status==="pending"&&normalizedEmail(existing.requested_by)===normalizedEmail(email)&&existing.approver_role==="owner"&&existing.approval_type===PROPOSAL&&existing.doc_number===CASE&&existing.approved_by===null&&existing.approved_at===null&&existing.decided_by===null&&existing.decided_at===null&&isDeepStrictEqual(existing.metadata,proposal))return {status:200,body:respond(String(existing.id),true)};
    return result(409,"BAYU_PROJECTION_DELEGATION_PROPOSAL_EXISTS");
@@ -128,5 +129,5 @@ export async function recordBayuProjectionReview(tx:Tx,actor:Actor,kind:RecordKi
  const created=await tx.execute(sql`INSERT INTO public.approval_requests(company_id,module,doc_type,doc_id,doc_number,requested_by,status,approver_role,approval_type,metadata,decided_by,decided_at)
   VALUES(1,'sport_center',${ASSESSMENT},80,${CASE},${prior.requested_by},'reviewed','finance_approver',${ASSESSMENT},${JSON.stringify(assessed)}::jsonb,${email},CURRENT_TIMESTAMP) RETURNING id`);
  const id=String(created.rows[0]?.id??"");if(created.rows.length!==1||!isId(id))throw Error("BAYU_PROJECTION_ASSESSMENT_PERSIST_FAILED");
- return {status:201,body:{assessmentId:id,requestId:input.requestId,status:"reviewed",version:"v10-candidate",reviewDecisionStatus:"PROJECTION_DRAFT_ASSESSED_ONLY",decision:input.decision,...flags}};
+ return {status:201,body:{...bayuProjectionReviewResponseBinding(candidate,input.requestId),assessmentId:id,status:"reviewed",reviewDecisionStatus:"PROJECTION_DRAFT_ASSESSED_ONLY",decision:input.decision,...flags}};
 }

@@ -49,7 +49,7 @@ function normalizeTimestamp(value: unknown): string | null {
 }
 
 function isDeterministicConfigError(message: string): boolean {
-  return /COMPANY_|PROVIDER_MISSING|PAYMENT_METHOD_MISSING|CONFIG_|TAX_|COA_|AMBIGUOUS|INACTIVE/.test(message);
+  return /COMPANY_|PROVIDER_MISSING|PAYMENT_METHOD_MISSING|BANK_POSTING_|CONFIG_|TAX_|COA_|AMBIGUOUS|INACTIVE/.test(message);
 }
 
 async function resolveConfig(pool: pg.Pool | pg.PoolClient, event: FinanceEvent): Promise<ConfigResult> {
