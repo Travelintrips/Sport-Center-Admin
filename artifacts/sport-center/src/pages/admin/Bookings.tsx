@@ -4925,6 +4925,9 @@ export default function AdminBookings() {
         : current,
     );
     setSelectedBooking(data);
+    // The date PATCH is already committed. Refresh every paginated/filtered
+    // list even if the separate reconciliation request is locked or fails.
+    await queryClient.invalidateQueries({ queryKey: getListBookingsQueryKey() });
     if (paymentAffectedByDateChange) {
       const paymentId = Number(paymentAffectedByDateChange.id);
       setPaymentDateChangedIds((current) => {

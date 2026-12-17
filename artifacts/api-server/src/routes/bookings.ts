@@ -557,6 +557,16 @@ router.get("/bookings", adminMiddleware, async (req, res) => {
           SELECT 1 FROM sport_center.sport_membership_payments mp
           WHERE mp.id = ${bookingsTable.membershipPaymentId}
             AND mp.status = 'confirmed'
+            -- A confirmed canonical mirror is the same receipt, not an
+            -- additional payment on the legacy membership date. The fallback
+            -- is only for memberships without a dated confirmed mirror.
+            AND NOT EXISTS (
+              SELECT 1 FROM sport_center.sport_payments membership_mirror
+              WHERE membership_mirror.source_membership_payment_id = mp.id
+                AND membership_mirror.booking_id = ${bookingsTable.id}
+                AND membership_mirror.status = 'confirmed'
+                AND COALESCE(membership_mirror.paid_at, membership_mirror.confirmed_at) IS NOT NULL
+            )
             AND ${dateWithinRange(membershipTimestamp)}
         )
       )`);
@@ -5266,10 +5276,13 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
           })
           .where(eq(paymentsTable.id, payment.id));
       }
-      if (linkedMembershipPayment && paymentTimestamp) {
+      if (linkedMembershipPayment && paymentTimestamp && paymentDate !== undefined) {
         await tx
           .update(membershipPaymentsTable)
           .set({
+            // Membership history and legacy-only date filtering also use this
+            // explicit date. Keep it aligned in the same transaction.
+            paymentDate,
             ...(membershipPaymentDateField === "confirmedAt"
               ? { confirmedAt: paymentTimestamp }
               : { submittedAt: paymentTimestamp }),
@@ -5328,6 +5341,7 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
           paymentTimestamp && linkedMembershipPayment
             ? {
                 ...linkedMembershipPayment,
+                paymentDate: paymentDate ?? linkedMembershipPayment.paymentDate,
                 ...(membershipPaymentDateField === "confirmedAt"
                   ? { confirmedAt: paymentTimestamp }
                   : { submittedAt: paymentTimestamp }),
@@ -5346,6 +5360,7 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
         bookingDate: before.bookingDate,
         paymentDate: before.paidAt ?? membershipPayment?.confirmedAt ?? membershipPayment?.submittedAt,
         paymentConfirmedAt: before.paidAt ?? membershipPayment?.confirmedAt,
+        membershipPaymentDate: membershipPayment?.paymentDate ?? null,
         startTime: before.startTime,
         endTime: before.endTime,
       },
@@ -5357,6 +5372,7 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
           updated.membershipPayment?.submittedAt ??
           before.paidAt,
         paymentConfirmedAt: updated.payment?.confirmedAt ?? updated.membershipPayment?.confirmedAt ?? before.paidAt,
+        membershipPaymentDate: updated.membershipPayment?.paymentDate ?? null,
         startTime: updated.booking.startTime,
         endTime: updated.booking.endTime,
       },
