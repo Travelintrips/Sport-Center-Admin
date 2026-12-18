@@ -7,7 +7,7 @@ import {
   bookingGroupsTable, blockedSchedulesTable, paymentsTable,
   paymentAllocationsTable, companyInvoiceItemsTable, companyInvoicesTable,
   usersTable, rescheduleRequestsTable, auditLogsTable,
-  bankMutationsTable, bankReconciliationMatchesTable,
+  bankMutationsTable, bankReconciliationMatchesTable, membershipPaymentsTable,
 } from "@workspace/db";
 
 // Actual admin HTTP route and Drizzle/PostgreSQL transaction, disposable CI DB only.
@@ -68,9 +68,14 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       blockedSchedulesTable, paymentsTable, paymentAllocationsTable,
       companyInvoicesTable, companyInvoiceItemsTable, usersTable,
       rescheduleRequestsTable, auditLogsTable, bankMutationsTable, bankReconciliationMatchesTable,
+      membershipPaymentsTable,
     ]) {
       await makeTable(table);
     }
+    // Minimal settlement tables for the resync finality guard. No accounting
+    // posting or live settlement worker is invoked by this disposable fixture.
+    await pool.query(`CREATE TABLE sport_center.payment_settlement_batches (id serial PRIMARY KEY, status text NOT NULL)`);
+    await pool.query(`CREATE TABLE sport_center.payment_settlement_items (id serial PRIMARY KEY, settlement_id integer NOT NULL, payment_id integer NOT NULL, item_status text NOT NULL)`);
     await pool.query(`
       INSERT INTO sport_center.sport_facilities
         (id, name, category, price_per_hour, open_time, close_time, min_duration, booking_mode, is_active)
@@ -132,7 +137,7 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     const app = express();
     app.use(express.json());
     app.use((req: any, _res: any, next: any) => {
-      req.log = { info: () => undefined, error: () => undefined };
+      req.log = { info: () => undefined, warn: () => undefined, error: () => undefined };
       next();
     });
     app.use("/api", rescheduleRouter);
@@ -146,7 +151,7 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
   });
 
   beforeEach(async () => {
-    await pool.query("TRUNCATE sport_center.bank_reconciliation_matches, sport_center.bank_mutations, sport_center.reschedule_requests, sport_center.audit_logs, sport_center.company_invoice_items, sport_center.company_invoices, sport_center.sport_payment_allocations, sport_center.sport_payments, sport_center.booking_history, sport_center.booking_groups, sport_center.sport_bookings, sport_center.blocked_schedules");
+    await pool.query("TRUNCATE sport_center.sport_membership_payments, sport_center.payment_settlement_items, sport_center.payment_settlement_batches, sport_center.bank_reconciliation_matches, sport_center.bank_mutations, sport_center.reschedule_requests, sport_center.audit_logs, sport_center.company_invoice_items, sport_center.company_invoices, sport_center.sport_payment_allocations, sport_center.sport_payments, sport_center.booking_history, sport_center.booking_groups, sport_center.sport_bookings, sport_center.blocked_schedules");
   });
 
   const dates = ["2026-12-04", "2026-12-11", "2026-12-18"];
@@ -287,6 +292,159 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
   function groupSnapshot(groupRef: string) {
     return pool.query("SELECT id, group_ref, order_number, facility_id, booking_date, start_time, end_time, total_price, status FROM sport_center.sport_bookings WHERE group_ref=$1 ORDER BY id", [groupRef]);
   }
+  test("payment-date filter ignores stale membership mirror date and date PATCH aligns future corrections", async () => {
+    const membership = (await pool.query(`INSERT INTO sport_center.sport_membership_payments
+      (membership_id,period_start,period_end,months,amount,status,payment_method,payment_date,confirmed_at)
+      VALUES (80,'2026-12-11','2027-01-11',1,300000,'confirmed','qris','2026-12-15','2026-12-07T05:00:00Z') RETURNING id`)).rows[0];
+    const booking = (await pool.query(`INSERT INTO sport_center.sport_bookings
+      (order_number,customer_name,customer_email,customer_phone,facility_id,booking_date,start_time,end_time,duration_hours,total_price,grand_total,status,billing_status,source,membership_id,membership_payment_id,paid_at)
+      VALUES ('ISOLATED-SC-DATE','ISOLATED FIXTURE','','628111222333',5,'2026-12-11','00:00','01:00',1,300000,300000,'confirmed','paid','gym_membership_payment',80,$1,'2026-12-07T05:00:00Z') RETURNING id`, [membership.id])).rows[0];
+    const payment = (await pool.query(`INSERT INTO sport_center.sport_payments
+      (booking_id,source_membership_payment_id,amount,provider_id,provider_order_id,bank_account_id,status,payment_type,paid_at,confirmed_at)
+      VALUES ($1,$2,300000,'fixture-provider','fixture-order','fixture-bank','confirmed','full_payment','2026-12-07T05:00:00Z','2026-12-07T05:00:00Z') RETURNING id`, [booking.id,membership.id])).rows[0];
+    const filter = async (day: string) => {
+      const result = await request.get("/api/bookings").query({ page: 1, pageSize: 25, paidDateFrom: day, paidDateTo: day })
+        .set("Authorization", "Bearer " + rescheduleToken);
+      expect(result.status).toBe(200);
+      return result;
+    };
+    expect((await filter("2026-12-15")).body).toEqual([]);
+    const corrected = await filter("2026-12-07");
+    expect(corrected.body.map((row: any) => row.id)).toEqual([booking.id]);
+    expect(corrected.headers["x-payment-period-amount"]).toBe("300000");
+    const patch = await request.patch("/api/bookings/" + booking.id + "/dates")
+      .set("Authorization", "Bearer " + rescheduleToken).send({ paymentDate: "2026-12-08", paymentDateOnly: true });
+    expect(patch.status).toBe(200);
+    expect(patch.body.dateCorrectionPaymentId).toBe(payment.id);
+    const snapshot = (await pool.query(`SELECT p.status::text,p.amount::text,
+      (p.paid_at AT TIME ZONE 'Asia/Jakarta')::date::text AS canonical_date,
+      m.payment_date,(m.confirmed_at AT TIME ZONE 'Asia/Jakarta')::date::text AS membership_date
+      FROM sport_center.sport_payments p JOIN sport_center.sport_membership_payments m ON m.id=p.source_membership_payment_id
+      WHERE p.id=$1`, [payment.id])).rows[0];
+    expect(snapshot).toMatchObject({status:"confirmed", amount:"300000.00", canonical_date:"2026-12-08", payment_date:"2026-12-08", membership_date:"2026-12-08"});
+    expect((await filter("2026-12-07")).body).toEqual([]);
+    expect((await filter("2026-12-08")).body.map((row: any) => row.id)).toEqual([booking.id]);
+  });
+
+  // More than one renewal can belong to a member. Never infer a receipt
+  // from insertion order, even when a later payment is attached to the booking.
+  async function seedMembershipDateReceipt(periodStart: string, periodEnd: string, paymentDay: string) {
+    return (await pool.query(`INSERT INTO sport_center.sport_membership_payments
+      (membership_id,period_start,period_end,months,amount,status,payment_method,payment_date,confirmed_at)
+      VALUES (80,$1,$2,1,300000,'confirmed','qris',$3,$4) RETURNING id`,
+      [periodStart, periodEnd, paymentDay, paymentDay + "T05:00:00Z"])).rows[0];
+  }
+
+  async function seedMembershipDateBooking(membershipPaymentId: number | null, order: string) {
+    return (await pool.query(`INSERT INTO sport_center.sport_bookings
+      (order_number,customer_name,customer_email,customer_phone,facility_id,booking_date,start_time,end_time,duration_hours,total_price,grand_total,status,billing_status,source,membership_id,membership_payment_id,paid_at)
+      VALUES ($1,'ISOLATED FIXTURE','','628111222333',5,'2026-12-11','00:00','01:00',1,300000,300000,'confirmed','paid','gym_membership_payment',80,$2,'2026-12-07T05:00:00Z') RETURNING id`,
+      [order, membershipPaymentId])).rows[0];
+  }
+
+  async function seedMembershipDateMirror(bookingId: number, membershipPaymentId: number, paymentDay: string, ref: string) {
+    return (await pool.query(`INSERT INTO sport_center.sport_payments
+      (booking_id,source_membership_payment_id,amount,provider_id,provider_order_id,bank_account_id,status,payment_type,paid_at,confirmed_at,created_at)
+      VALUES ($1,$2,300000,'fixture-provider',$3,'fixture-bank','confirmed','full_payment',$4,$4,$4) RETURNING id`,
+      [bookingId, membershipPaymentId, ref, paymentDay + "T05:00:00Z"])).rows[0];
+  }
+
+  async function correctMembershipDate(bookingId: number) {
+    return request.patch("/api/bookings/" + bookingId + "/dates")
+      .set("Authorization", "Bearer " + rescheduleToken)
+      .send({ paymentDate: "2026-12-08", paymentDateOnly: true });
+  }
+
+  test("date correction and resync identify only the linked renewal when a newer receipt exists", async () => {
+    const first = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    const renewal = await seedMembershipDateReceipt("2027-01-11", "2027-02-11", "2027-01-10");
+    const booking = await seedMembershipDateBooking(first.id, "ISOLATED-SC-LINKED-RENEWAL");
+    const exact = await seedMembershipDateMirror(booking.id, first.id, "2026-12-07", "fixture-first");
+    const other = await seedMembershipDateMirror(booking.id, renewal.id, "2027-01-10", "fixture-renewal");
+    const unrelatedSnapshot = async () => ({
+      payment: (await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [other.id])).rows,
+      membership: (await pool.query("SELECT * FROM sport_center.sport_membership_payments WHERE id=$1", [renewal.id])).rows,
+    });
+    const unrelatedBefore = await unrelatedSnapshot();
+
+    const response = await correctMembershipDate(booking.id);
+    expect(response.status).toBe(200);
+    expect(response.body.dateCorrectionPaymentId).toBe(exact.id);
+    const corrected = (await pool.query(`SELECT
+      (p.paid_at AT TIME ZONE 'Asia/Jakarta')::date::text AS canonical_date,
+      (p.confirmed_at AT TIME ZONE 'Asia/Jakarta')::date::text AS canonical_confirmed_date,
+      m.payment_date
+      FROM sport_center.sport_payments p
+      JOIN sport_center.sport_membership_payments m ON m.id=p.source_membership_payment_id
+      WHERE p.id=$1`, [exact.id])).rows[0];
+    expect(corrected).toMatchObject({
+      canonical_date: "2026-12-08", canonical_confirmed_date: "2026-12-08", payment_date: "2026-12-08",
+    });
+    expect(await unrelatedSnapshot()).toEqual(unrelatedBefore);
+  });
+
+  test("missing membership receipt identity fails before writing either renewal or booking", async () => {
+    await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    await seedMembershipDateReceipt("2027-01-11", "2027-02-11", "2027-01-10");
+    const booking = await seedMembershipDateBooking(null, "ISOLATED-SC-MISSING-RECEIPT");
+    const snapshot = async () => ({
+      booking: (await pool.query("SELECT * FROM sport_center.sport_bookings WHERE id=$1", [booking.id])).rows,
+      memberships: (await pool.query("SELECT * FROM sport_center.sport_membership_payments ORDER BY id")).rows,
+      payments: (await pool.query("SELECT * FROM sport_center.sport_payments ORDER BY id")).rows,
+    });
+    const before = await snapshot();
+    const response = await correctMembershipDate(booking.id);
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe("MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS");
+    expect(await snapshot()).toEqual(before);
+  });
+
+  test("membership mirror on another booking fails closed without changing either receipt", async () => {
+    const first = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    const other = await seedMembershipDateReceipt("2027-01-11", "2027-02-11", "2027-01-10");
+    const booking = await seedMembershipDateBooking(first.id, "ISOLATED-SC-WRONG-MIRROR");
+    const otherBooking = await seedMembershipDateBooking(other.id, "ISOLATED-SC-OTHER-BOOKING");
+    await seedMembershipDateMirror(otherBooking.id, first.id, "2026-12-07", "fixture-cross-booking");
+    const snapshot = async () => ({
+      bookings: (await pool.query("SELECT * FROM sport_center.sport_bookings ORDER BY id")).rows,
+      memberships: (await pool.query("SELECT * FROM sport_center.sport_membership_payments ORDER BY id")).rows,
+      payments: (await pool.query("SELECT * FROM sport_center.sport_payments ORDER BY id")).rows,
+    });
+    const before = await snapshot();
+    const response = await correctMembershipDate(booking.id);
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe("MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS");
+    expect(await snapshot()).toEqual(before);
+  });
+
+  test("explicit legacy-only membership can be corrected without inventing a sport receipt", async () => {
+    const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    const booking = await seedMembershipDateBooking(membership.id, "ISOLATED-SC-LEGACY-ONLY");
+    const response = await correctMembershipDate(booking.id);
+    expect(response.status).toBe(200);
+    expect(response.body.dateCorrectionPaymentId).toBeNull();
+    const current = (await pool.query(`SELECT payment_date,
+      (confirmed_at AT TIME ZONE 'Asia/Jakarta')::date::text AS confirmed_date
+      FROM sport_center.sport_membership_payments WHERE id=$1`, [membership.id])).rows[0];
+    expect(current).toMatchObject({ payment_date: "2026-12-08", confirmed_date: "2026-12-08" });
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.sport_payments")).rows[0].n).toBe(0);
+  });
+
+  test("blocks resync for an active posted settlement even when the payment status is stale", async () => {
+    const f = await seedPaidRescheduleGroup();
+    const batch = (await pool.query("INSERT INTO sport_center.payment_settlement_batches (status) VALUES ('posted') RETURNING id")).rows[0];
+    await pool.query("INSERT INTO sport_center.payment_settlement_items (settlement_id,payment_id,item_status) VALUES ($1,$2,'active')", [batch.id, f.paymentId]);
+    const snapshot = () => pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [f.paymentId]);
+    const before = (await snapshot()).rows;
+    expect(before[0].settlement_status).toBe("unsettled");
+    const response = await request.post("/api/payments/" + f.paymentId + "/reconciliation-sync")
+      .set("Authorization", "Bearer " + rescheduleToken).send({});
+    expect(response.status).toBe(423);
+    expect(response.body.code).toBe("RECONCILIATION_LOCKED");
+    expect((await snapshot()).rows).toEqual(before);
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.bank_mutations WHERE matched_payment_id=$1", [f.paymentId])).rows[0].n).toBe(0);
+  });
+
   test("PR937: real payment reconciliation-sync fails on the old enum, succeeds after exact migration, and is replay-safe", async () => {
     const f = await seedPaidRescheduleGroup();
     // Synthetic bank transfer: paid on 2 December, originally entered as 4 December.

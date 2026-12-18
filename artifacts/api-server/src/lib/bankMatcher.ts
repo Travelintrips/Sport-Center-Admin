@@ -249,8 +249,10 @@ async function computeStrictQrisCandidate(mutation: BankMutation): Promise<Match
           OR p.company_id IS NULL
         )
         AND (
-          b.booking_date BETWEEN (${mutation.transactionDate}::date - INTERVAL '7 days')
-                              AND (${mutation.transactionDate}::date + INTERVAL '7 days')
+          -- booking_date is ISO date text, not a DATE column. Compare it
+          -- to ISO text bounds to avoid a PostgreSQL text/timestamp mismatch.
+          b.booking_date BETWEEN to_char(${mutation.transactionDate}::date - INTERVAL '7 days', 'YYYY-MM-DD')
+                              AND to_char(${mutation.transactionDate}::date + INTERVAL '7 days', 'YYYY-MM-DD')
           OR p.created_at::date BETWEEN (${mutation.transactionDate}::date - INTERVAL '7 days')
                                     AND (${mutation.transactionDate}::date + INTERVAL '7 days')
           OR p.confirmed_at::date BETWEEN (${mutation.transactionDate}::date - INTERVAL '7 days')

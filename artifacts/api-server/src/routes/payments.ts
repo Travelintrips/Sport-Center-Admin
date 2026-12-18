@@ -1306,6 +1306,26 @@ router.post("/payments/:id/reconciliation-sync", adminMiddleware, async (req, re
         );
       }
 
+      // A stale payment-level settlement status must not bypass the posted
+      // batch's finality. Do not create or refresh a bank candidate for an
+      // active receipt in a posted/reconciled settlement batch.
+      const finalBatch = await tx.execute(sql`
+        SELECT b.id
+        FROM sport_center.payment_settlement_items i
+        JOIN sport_center.payment_settlement_batches b ON b.id = i.settlement_id
+        WHERE i.payment_id = ${id}
+          AND i.item_status = 'active'
+          AND b.status IN ('posted', 'reconciled')
+        LIMIT 1
+      `);
+      if (finalBatch.rows.length > 0) {
+        throw new ReconciliationSyncError(
+          "Rekonsiliasi terkunci: pembayaran sudah termasuk batch settlement yang diposting atau direkonsiliasi. Gunakan prosedur koreksi settlement resmi.",
+          423,
+          "RECONCILIATION_LOCKED",
+        );
+      }
+
       const stableKey = `SC-PAY-${payment.id}`;
       const legacyKey = `SC-${booking.orderNumber}`;
       const linkedRows = await tx

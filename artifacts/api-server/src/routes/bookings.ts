@@ -557,6 +557,16 @@ router.get("/bookings", adminMiddleware, async (req, res) => {
           SELECT 1 FROM sport_center.sport_membership_payments mp
           WHERE mp.id = ${bookingsTable.membershipPaymentId}
             AND mp.status = 'confirmed'
+            -- A confirmed canonical mirror is the same receipt, not an
+            -- additional payment on the legacy membership date. The fallback
+            -- is only for memberships without a dated confirmed mirror.
+            AND NOT EXISTS (
+              SELECT 1 FROM sport_center.sport_payments membership_mirror
+              WHERE membership_mirror.source_membership_payment_id = mp.id
+                AND membership_mirror.booking_id = ${bookingsTable.id}
+                AND membership_mirror.status = 'confirmed'
+                AND COALESCE(membership_mirror.paid_at, membership_mirror.confirmed_at) IS NOT NULL
+            )
             AND ${dateWithinRange(membershipTimestamp)}
         )
       )`);
@@ -5177,20 +5187,50 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
           : undefined;
       // Do not mutate a stray booking payment when the booking is settled by
       // an invoice; the invoice remains the single accounting payment event.
-      const payment = companyInvoicePayment ? undefined : bookingPayment;
+      let payment = companyInvoicePayment ? undefined : bookingPayment;
+      let linkedMembershipPayment = membershipPayment;
 
-      const linkedMembershipPayment =
-        membershipPayment ??
-        (isMembershipPaymentBooking && before.membershipId != null
-          ? (
-              await tx
-                .select()
-                .from(membershipPaymentsTable)
-                .where(eq(membershipPaymentsTable.membershipId, before.membershipId))
-                .orderBy(desc(membershipPaymentsTable.id))
-                .limit(1)
-            )[0]
-          : undefined);
+      if (paymentDate !== undefined && isMembershipPaymentBooking) {
+        // Identity must come from this booking, not the member's latest
+        // renewal or the newest arbitrary sport payment on the booking.
+        if (before.membershipPaymentId == null || companyInvoicePayment) {
+          throw new Error("MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS");
+        }
+
+        const [exactMembershipPayment] = await tx
+          .select()
+          .from(membershipPaymentsTable)
+          .where(eq(membershipPaymentsTable.id, before.membershipPaymentId))
+          .for("update");
+        if (
+          !exactMembershipPayment ||
+          (before.membershipId != null &&
+            exactMembershipPayment.membershipId !== before.membershipId)
+        ) {
+          throw new Error("MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS");
+        }
+        linkedMembershipPayment = exactMembershipPayment;
+
+        // Look up the canonical receipt by source first so a mirror on a
+        // different booking or duplicate mirrors cannot be silently ignored.
+        const mirrors = await tx
+          .select()
+          .from(paymentsTable)
+          .where(eq(paymentsTable.sourceMembershipPaymentId, exactMembershipPayment.id))
+          .limit(2)
+          .for("update");
+        const mirror = mirrors[0];
+        if (
+          mirrors.length > 1 ||
+          (mirror && mirror.bookingId !== id) ||
+          (!mirror && bookingPayment)
+        ) {
+          throw new Error("MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS");
+        }
+        // An explicitly linked legacy-only membership may have no mirror.
+        // Never fall back to an unrelated booking payment.
+        payment = mirror;
+      }
 
       if (paymentDate !== undefined && !payment && !linkedMembershipPayment && !companyInvoicePayment) {
         throw new Error("PAYMENT_NOT_FOUND");
@@ -5266,10 +5306,13 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
           })
           .where(eq(paymentsTable.id, payment.id));
       }
-      if (linkedMembershipPayment && paymentTimestamp) {
+      if (linkedMembershipPayment && paymentTimestamp && paymentDate !== undefined) {
         await tx
           .update(membershipPaymentsTable)
           .set({
+            // Membership history and legacy-only date filtering also use this
+            // explicit date. Keep it aligned in the same transaction.
+            paymentDate,
             ...(membershipPaymentDateField === "confirmedAt"
               ? { confirmedAt: paymentTimestamp }
               : { submittedAt: paymentTimestamp }),
@@ -5328,12 +5371,20 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
           paymentTimestamp && linkedMembershipPayment
             ? {
                 ...linkedMembershipPayment,
+                paymentDate: paymentDate ?? linkedMembershipPayment.paymentDate,
                 ...(membershipPaymentDateField === "confirmedAt"
                   ? { confirmedAt: paymentTimestamp }
                   : { submittedAt: paymentTimestamp }),
               }
             : linkedMembershipPayment,
         paymentDate: paymentTimestamp ?? before.paidAt ?? companyInvoicePayment?.paidAt ?? null,
+        // The UI must resync only the real sport receipt modified here.
+        // A legacy-only membership or invoice cannot be resynced by this endpoint.
+        dateCorrectionPaymentId:
+          paymentTimestamp && payment &&
+          (payment.status === "confirmed" || payment.status === "pending")
+            ? payment.id
+            : null,
       };
     });
 
@@ -5346,6 +5397,7 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
         bookingDate: before.bookingDate,
         paymentDate: before.paidAt ?? membershipPayment?.confirmedAt ?? membershipPayment?.submittedAt,
         paymentConfirmedAt: before.paidAt ?? membershipPayment?.confirmedAt,
+        membershipPaymentDate: membershipPayment?.paymentDate ?? null,
         startTime: before.startTime,
         endTime: before.endTime,
       },
@@ -5357,6 +5409,7 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
           updated.membershipPayment?.submittedAt ??
           before.paidAt,
         paymentConfirmedAt: updated.payment?.confirmedAt ?? updated.membershipPayment?.confirmedAt ?? before.paidAt,
+        membershipPaymentDate: updated.membershipPayment?.paymentDate ?? null,
         startTime: updated.booking.startTime,
         endTime: updated.booking.endTime,
       },
@@ -5364,8 +5417,15 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
     });
 
     const result = await getBookingWithPayment(id);
-    res.json(result);
+    res.json({ ...result, dateCorrectionPaymentId: updated.dateCorrectionPaymentId });
   } catch (err: any) {
+    if (String(err?.message) === "MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS") {
+      res.status(409).json({
+        code: "MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS",
+        error: "Tanggal pembayaran tidak diubah: transaksi membership yang terhubung ke booking tidak dapat dipastikan. Periksa keterkaitan pembayaran terlebih dahulu.",
+      });
+      return;
+    }
     if (String(err?.message) === "PAYMENT_NOT_FOUND") {
       res.status(400).json({ error: "Booking ini belum memiliki pembayaran yang dapat dikoreksi" });
       return;
