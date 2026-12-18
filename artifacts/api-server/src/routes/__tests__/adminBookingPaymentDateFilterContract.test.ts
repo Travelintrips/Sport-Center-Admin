@@ -29,12 +29,29 @@ describe("admin payment date correction (membership mirror and settlement bounda
     expect(correction).toContain("membershipPaymentDate: updated.membershipPayment?.paymentDate ?? null");
   });
 
+  test("membership date corrections bind the explicit receipt before writes and reject ambiguous identity", () => {
+    const correction = route.split('router.patch("/bookings/:id/dates", adminMiddleware')[1]?.split('// POST /bookings/:id/fix-gym-people')[0] ?? "";
+    expect(correction).toContain("before.membershipPaymentId == null || companyInvoicePayment");
+    expect(correction).toContain("eq(membershipPaymentsTable.id, before.membershipPaymentId)");
+    expect(correction).toContain("eq(paymentsTable.sourceMembershipPaymentId, exactMembershipPayment.id)");
+    expect(correction).toContain("mirror.bookingId !== id");
+    expect(correction).toContain("mirrors.length > 1");
+    expect(correction).toContain("(!mirror && bookingPayment)");
+    expect(correction).toContain("payment = mirror;");
+    expect(correction).toContain('code: "MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS"');
+    expect(correction.indexOf("payment = mirror;")).toBeLessThan(correction.indexOf(".update(bookingsTable)"));
+    expect(correction).not.toContain(".orderBy(desc(membershipPaymentsTable.id))");
+    expect(correction).toContain("dateCorrectionPaymentId: updated.dateCorrectionPaymentId");
+  });
+
   test("refreshes paginated booking data immediately after the PATCH, independently of resync", () => {
     const update = ui.split("const updateDates = async (")[1]?.split("const syncReconciliationMutation =")[0] ?? "";
     const refresh = update.indexOf("await queryClient.invalidateQueries({ queryKey: getListBookingsQueryKey() });");
     const sync = update.indexOf("syncReconciliationMutation.mutate(paymentId)");
     expect(refresh).toBeGreaterThan(update.indexOf("setSelectedBooking(data)"));
     expect(sync).toBeGreaterThan(refresh);
+    expect(update).toContain("const paymentId = data.dateCorrectionPaymentId");
+    expect(update).not.toContain("getBookingPayments(selectedBooking)");
   });
 
   test("QRIS legacy lookup compares text dates against ISO text bounds and stays review-only", () => {

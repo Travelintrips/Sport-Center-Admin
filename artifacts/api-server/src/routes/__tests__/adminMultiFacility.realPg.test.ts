@@ -315,6 +315,7 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     const patch = await request.patch("/api/bookings/" + booking.id + "/dates")
       .set("Authorization", "Bearer " + rescheduleToken).send({ paymentDate: "2026-12-08", paymentDateOnly: true });
     expect(patch.status).toBe(200);
+    expect(patch.body.dateCorrectionPaymentId).toBe(payment.id);
     const snapshot = (await pool.query(`SELECT p.status::text,p.amount::text,
       (p.paid_at AT TIME ZONE 'Asia/Jakarta')::date::text AS canonical_date,
       m.payment_date,(m.confirmed_at AT TIME ZONE 'Asia/Jakarta')::date::text AS membership_date
@@ -323,6 +324,110 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     expect(snapshot).toMatchObject({status:"confirmed", amount:"300000.00", canonical_date:"2026-12-08", payment_date:"2026-12-08", membership_date:"2026-12-08"});
     expect((await filter("2026-12-07")).body).toEqual([]);
     expect((await filter("2026-12-08")).body.map((row: any) => row.id)).toEqual([booking.id]);
+  });
+
+  // More than one renewal can belong to a member. Never infer a receipt
+  // from insertion order, even when a later payment is attached to the booking.
+  async function seedMembershipDateReceipt(periodStart: string, periodEnd: string, paymentDay: string) {
+    return (await pool.query(`INSERT INTO sport_center.sport_membership_payments
+      (membership_id,period_start,period_end,months,amount,status,payment_method,payment_date,confirmed_at)
+      VALUES (80,$1,$2,1,300000,'confirmed','qris',$3,$4) RETURNING id`,
+      [periodStart, periodEnd, paymentDay, paymentDay + "T05:00:00Z"])).rows[0];
+  }
+
+  async function seedMembershipDateBooking(membershipPaymentId: number | null, order: string) {
+    return (await pool.query(`INSERT INTO sport_center.sport_bookings
+      (order_number,customer_name,customer_email,customer_phone,facility_id,booking_date,start_time,end_time,duration_hours,total_price,grand_total,status,billing_status,source,membership_id,membership_payment_id,paid_at)
+      VALUES ($1,'ISOLATED FIXTURE','','628111222333',5,'2026-12-11','00:00','01:00',1,300000,300000,'confirmed','paid','gym_membership_payment',80,$2,'2026-12-07T05:00:00Z') RETURNING id`,
+      [order, membershipPaymentId])).rows[0];
+  }
+
+  async function seedMembershipDateMirror(bookingId: number, membershipPaymentId: number, paymentDay: string, ref: string) {
+    return (await pool.query(`INSERT INTO sport_center.sport_payments
+      (booking_id,source_membership_payment_id,amount,provider_id,provider_order_id,bank_account_id,status,payment_type,paid_at,confirmed_at,created_at)
+      VALUES ($1,$2,300000,'fixture-provider',$3,'fixture-bank','confirmed','full_payment',$4,$4,$4) RETURNING id`,
+      [bookingId, membershipPaymentId, ref, paymentDay + "T05:00:00Z"])).rows[0];
+  }
+
+  async function correctMembershipDate(bookingId: number) {
+    return request.patch("/api/bookings/" + bookingId + "/dates")
+      .set("Authorization", "Bearer " + rescheduleToken)
+      .send({ paymentDate: "2026-12-08", paymentDateOnly: true });
+  }
+
+  test("date correction and resync identify only the linked renewal when a newer receipt exists", async () => {
+    const first = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    const renewal = await seedMembershipDateReceipt("2027-01-11", "2027-02-11", "2027-01-10");
+    const booking = await seedMembershipDateBooking(first.id, "ISOLATED-SC-LINKED-RENEWAL");
+    const exact = await seedMembershipDateMirror(booking.id, first.id, "2026-12-07", "fixture-first");
+    const other = await seedMembershipDateMirror(booking.id, renewal.id, "2027-01-10", "fixture-renewal");
+    const unrelatedSnapshot = async () => ({
+      payment: (await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [other.id])).rows,
+      membership: (await pool.query("SELECT * FROM sport_center.sport_membership_payments WHERE id=$1", [renewal.id])).rows,
+    });
+    const unrelatedBefore = await unrelatedSnapshot();
+
+    const response = await correctMembershipDate(booking.id);
+    expect(response.status).toBe(200);
+    expect(response.body.dateCorrectionPaymentId).toBe(exact.id);
+    const corrected = (await pool.query(`SELECT
+      (p.paid_at AT TIME ZONE 'Asia/Jakarta')::date::text AS canonical_date,
+      (p.confirmed_at AT TIME ZONE 'Asia/Jakarta')::date::text AS canonical_confirmed_date,
+      m.payment_date
+      FROM sport_center.sport_payments p
+      JOIN sport_center.sport_membership_payments m ON m.id=p.source_membership_payment_id
+      WHERE p.id=$1`, [exact.id])).rows[0];
+    expect(corrected).toMatchObject({
+      canonical_date: "2026-12-08", canonical_confirmed_date: "2026-12-08", payment_date: "2026-12-08",
+    });
+    expect(await unrelatedSnapshot()).toEqual(unrelatedBefore);
+  });
+
+  test("missing membership receipt identity fails before writing either renewal or booking", async () => {
+    await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    await seedMembershipDateReceipt("2027-01-11", "2027-02-11", "2027-01-10");
+    const booking = await seedMembershipDateBooking(null, "ISOLATED-SC-MISSING-RECEIPT");
+    const snapshot = async () => ({
+      booking: (await pool.query("SELECT * FROM sport_center.sport_bookings WHERE id=$1", [booking.id])).rows,
+      memberships: (await pool.query("SELECT * FROM sport_center.sport_membership_payments ORDER BY id")).rows,
+      payments: (await pool.query("SELECT * FROM sport_center.sport_payments ORDER BY id")).rows,
+    });
+    const before = await snapshot();
+    const response = await correctMembershipDate(booking.id);
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe("MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS");
+    expect(await snapshot()).toEqual(before);
+  });
+
+  test("membership mirror on another booking fails closed without changing either receipt", async () => {
+    const first = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    const other = await seedMembershipDateReceipt("2027-01-11", "2027-02-11", "2027-01-10");
+    const booking = await seedMembershipDateBooking(first.id, "ISOLATED-SC-WRONG-MIRROR");
+    const otherBooking = await seedMembershipDateBooking(other.id, "ISOLATED-SC-OTHER-BOOKING");
+    await seedMembershipDateMirror(otherBooking.id, first.id, "2026-12-07", "fixture-cross-booking");
+    const snapshot = async () => ({
+      bookings: (await pool.query("SELECT * FROM sport_center.sport_bookings ORDER BY id")).rows,
+      memberships: (await pool.query("SELECT * FROM sport_center.sport_membership_payments ORDER BY id")).rows,
+      payments: (await pool.query("SELECT * FROM sport_center.sport_payments ORDER BY id")).rows,
+    });
+    const before = await snapshot();
+    const response = await correctMembershipDate(booking.id);
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe("MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS");
+    expect(await snapshot()).toEqual(before);
+  });
+
+  test("explicit legacy-only membership can be corrected without inventing a sport receipt", async () => {
+    const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    const booking = await seedMembershipDateBooking(membership.id, "ISOLATED-SC-LEGACY-ONLY");
+    const response = await correctMembershipDate(booking.id);
+    expect(response.status).toBe(200);
+    expect(response.body.dateCorrectionPaymentId).toBeNull();
+    const current = (await pool.query(`SELECT payment_date,
+      (confirmed_at AT TIME ZONE 'Asia/Jakarta')::date::text AS confirmed_date
+      FROM sport_center.sport_membership_payments WHERE id=$1`, [membership.id])).rows[0];
+    expect(current).toMatchObject({ payment_date: "2026-12-08", confirmed_date: "2026-12-08" });
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.sport_payments")).rows[0].n).toBe(0);
   });
 
   test("blocks resync for an active posted settlement even when the payment status is stale", async () => {

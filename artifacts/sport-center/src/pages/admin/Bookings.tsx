@@ -4880,21 +4880,6 @@ export default function AdminBookings() {
     startTime?: string,
     endTime?: string,
   ) => {
-    const paymentAffectedByDateChange =
-      paymentDate !== undefined
-        ? [...getBookingPayments(selectedBooking)]
-            .filter(
-              (payment) =>
-                !payment.isMembershipPayment &&
-                !payment.isCompanyInvoicePayment &&
-                Number.isInteger(Number(payment.id)),
-            )
-            .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
-            .find(
-              (payment) =>
-                payment.status === "pending" || payment.status === "confirmed",
-            )
-        : undefined;
     const response = await fetch(`${API_BASE}/bookings/${bookingId}/dates`, {
       method: "PATCH",
       headers: {
@@ -4928,8 +4913,10 @@ export default function AdminBookings() {
     // The date PATCH is already committed. Refresh every paginated/filtered
     // list even if the separate reconciliation request is locked or fails.
     await queryClient.invalidateQueries({ queryKey: getListBookingsQueryKey() });
-    if (paymentAffectedByDateChange) {
-      const paymentId = Number(paymentAffectedByDateChange.id);
+    // The PATCH returns the exact sport receipt changed by the server.
+    // Never choose a different receipt from the drawer's payment ordering.
+    const paymentId = data.dateCorrectionPaymentId;
+    if (typeof paymentId === "number" && Number.isInteger(paymentId) && paymentId > 0) {
       setPaymentDateChangedIds((current) => {
         const next = new Set(current);
         next.add(paymentId);
