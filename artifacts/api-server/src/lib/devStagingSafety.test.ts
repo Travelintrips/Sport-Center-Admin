@@ -4,6 +4,9 @@ import {
   assertDevStagingEnvironment,
   DEV_DISABLED_FLAGS,
   isAllowedDevStagingRequest,
+  devDateCorrectionQaEnabled,
+  isDevDateCorrectionQaBooking,
+  isDevDateCorrectionQaBody,
 } from "./devStagingSafety";
 
 function environment(): NodeJS.ProcessEnv {
@@ -204,5 +207,56 @@ describe("separate loopback ingress for the Bayu projection preview",()=>{
     ["BAYU_REVIEW_DATABASE_URL_DEV","postgresql://sc_bayu_review_login_dev:fixture-only@db.xssrfshdrtdfupgqwfdw.supabase.co:5432/postgres?host=prod.invalid"],
   ])("rejects unsafe environment %s",(key,value)=>{
     expect(isAllowedDevStagingRequest("GET",path,{...ready(),[key]:value})).toBe(false);
+  });
+});
+
+describe("SC-1854 exact DEV date-correction fixture ingress", () => {
+  const path = "/api/bookings/161/dates";
+  const enabled = () => ({ ...environment(), SC_DEV_DATE_CORRECTION_QA_ENABLED: "true" });
+  const fixture = {
+    id: 161, orderNumber: "SC-0278", customerName: "E2E-DEV-fixture",
+    source: "gym_membership_payment", membershipId: 644, membershipPaymentId: 3,
+    groupRef: null, companyInvoiceId: null, status: "confirmed",
+  };
+  it("requires explicit opt-in and admits only the exact PATCH on the web DEV port", () => {
+    expect(isAllowedDevStagingRequest("PATCH", path)).toBe(false);
+    expect(isAllowedDevStagingRequest("PATCH", path, environment())).toBe(false);
+    expect(isAllowedDevStagingRequest("PATCH", path, enabled())).toBe(true);
+    for (const method of ["GET", "HEAD", "POST", "DELETE", "PUT"]) {
+      expect(isAllowedDevStagingRequest(method, path, enabled())).toBe(false);
+    }
+    for (const url of [path + "?x=1", path + "/", path.replace("/161/", "/162/"),
+      path.replace("/161/", "/%31%36%31/"), "/api/bookings/161/dates/extra",
+      "/api/payments/20/reconciliation-sync"]) {
+      expect(isAllowedDevStagingRequest("PATCH", url, enabled())).toBe(false);
+    }
+    expect(isAllowedDevStagingRequest("POST", "/api/payments/20/reconciliation-sync", enabled())).toBe(false);
+  });
+  it.each([
+    ["NODE_ENV", "production"], ["APP_ENV", "production"], ["PORT", "3218"],
+    ["SUPABASE_DATABASE_URL_DEV", "postgresql://postgres@db.nzdweipzckfszczzqtuw.supabase.co/postgres"],
+    ["ALLOW_DEV_ON_PROD_DB", "true"], ["WA_DRY_RUN", "false"], ["HOST", "0.0.0.0"],
+  ])("refuses unsafe setting %s even when opted in", (key, value) => {
+    const env = { ...enabled(), [key]: value };
+    expect(devDateCorrectionQaEnabled(env)).toBe(false);
+    expect(isAllowedDevStagingRequest("PATCH", path, env)).toBe(false);
+  });
+  it("requires exact persisted synthetic booking identity", () => {
+    expect(isDevDateCorrectionQaBooking(fixture)).toBe(true);
+    for (const bad of [{ id: 162 }, { orderNumber: "SC-1854" }, { customerName: "Not a fixture" },
+      { source: "admin" }, { membershipId: 645 }, { membershipPaymentId: 4 },
+      { groupRef: "group" }, { companyInvoiceId: 3 }, { status: "cancelled" }]) {
+      expect(isDevDateCorrectionQaBooking({ ...fixture, ...bad })).toBe(false);
+    }
+  });
+  it("accepts only payment-only correction and exact round-trip test dates", () => {
+    for (const paymentDate of ["2026-10-29", "2026-11-29"]) {
+      expect(isDevDateCorrectionQaBody({ paymentDate, paymentDateOnly: true })).toBe(true);
+    }
+    expect(isDevDateCorrectionQaBody({ paymentDate: "2026-12-07", paymentDateOnly: true })).toBe(false);
+    expect(isDevDateCorrectionQaBody({ paymentDate: "2026-11-29", paymentDateOnly: false })).toBe(false);
+    for (const extra of [{ bookingDate: "2026-11-01" }, { startTime: "00:00" }, { endTime: "01:00" }, { amount: 1 }]) {
+      expect(isDevDateCorrectionQaBody({ paymentDate: "2026-11-29", paymentDateOnly: true, ...extra })).toBe(false);
+    }
   });
 });

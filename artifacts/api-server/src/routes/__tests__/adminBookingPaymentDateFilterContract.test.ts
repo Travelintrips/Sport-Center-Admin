@@ -73,3 +73,24 @@ describe("admin payment date correction (membership mirror and settlement bounda
     expect(sync.indexOf(".insert(bankMutationsTable)")).toBeGreaterThan(guard);
   });
 });
+
+describe("DEV-only fixture correction contract", () => {
+  test("keeps normal admin middleware and locks/rechecks exact DEV scope before any date writes", () => {
+    const correction = route.split('router.patch("/bookings/:id/dates", adminMiddleware')[1]?.split('// POST /bookings/:id/fix-gym-people')[0] ?? "";
+    expect(correction).toContain("SC_DEV_DATE_CORRECTION_QA_ENABLED");
+    expect(correction).toContain("devDateCorrectionQaEnabled(process.env)");
+    expect(correction).toContain("isDevDateCorrectionQaBody(req.body)");
+    expect(correction).toContain("isDevDateCorrectionQaBooking(lockedQaBooking)");
+    expect(correction).toContain("DEV_DATE_CORRECTION_QA.paymentId");
+    expect(correction).toContain("payment.settlementStatus !== \"unsettled\"");
+    expect(correction.indexOf("activeQaSettlement.rows.length")).toBeGreaterThan(-1);
+    expect(correction.indexOf("activeQaSettlement.rows.length")).toBeLessThan(correction.indexOf(".update(bookingsTable)"));
+    expect(correction).toContain("devDateCorrectionQaOnly: true");
+  });
+  test("the server's explicit DEV-only QA response skips reconciliation after list refresh", () => {
+    const update = ui.split("const updateDates = async (")[1]?.split("const syncReconciliationMutation =")[0] ?? "";
+    expect(update.indexOf("data.devDateCorrectionQaOnly === true")).toBeGreaterThan(update.indexOf("await queryClient.invalidateQueries"));
+    expect(update.indexOf("data.devDateCorrectionQaOnly === true")).toBeLessThan(update.indexOf("syncReconciliationMutation.mutate(paymentId)"));
+    expect(update).toContain("QA DEV: tanggal tersimpan; rekonsiliasi tidak dijalankan.");
+  });
+});

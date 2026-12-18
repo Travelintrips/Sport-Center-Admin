@@ -7,6 +7,7 @@ import { getConfirmedGymAccessOutcome } from "../services/x904PaidGymAccessOutco
 import { db, auditLogsTable, bookingsTable, bookingCancellationsTable, facilitiesTable, blockedSchedulesTable, paymentsTable, membershipPaymentsTable, paymentAllocationsTable, promosTable, discountSettingsTable, apMembersTable, bookingHistoryTable, usersTable, verificationLogsTable, companyUsersTable, bookingGroupsTable, settingsTable, waActionTokensTable, waNotifLogsTable, paylabsSettingsTable, bankMutationsTable, companyInvoicesTable, companyInvoiceItemsTable } from "@workspace/db";
 import { eq, and, sql, or, ilike, desc, inArray, gte } from "drizzle-orm";
 import { adminMiddleware, authMiddleware, verifyToken } from "../lib/auth";
+import { DEV_DATE_CORRECTION_QA, devDateCorrectionQaEnabled, isDevDateCorrectionQaBooking, isDevDateCorrectionQaBody } from "../lib/devStagingSafety";
 import { isSessionCurrent } from "../lib/roleAuthorization";
 import { broadcastAvailabilityChange } from "../lib/supabase";
 import { checkSlotAvailable, closeTimeToMinutes, getEffectiveCloseTime } from "../lib/availability";
@@ -5030,6 +5031,13 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
       return;
     }
 
+    const qaDateCorrection = process.env.SC_DEV_DATE_CORRECTION_QA_ENABLED === "true";
+    if (qaDateCorrection && (!devDateCorrectionQaEnabled(process.env) ||
+        id !== DEV_DATE_CORRECTION_QA.bookingId || !isDevDateCorrectionQaBody(req.body))) {
+      res.status(403).json({ code: "DEV_DATE_CORRECTION_QA_SCOPE", error: "Koreksi QA DEV hanya untuk tanggal pembayaran fixture yang ditentukan." });
+      return;
+    }
+
     const paymentDateOnly =
       req.body?.paymentDateOnly === true ||
       String(req.body?.paymentDateOnly ?? "").toLowerCase() === "true";
@@ -5092,6 +5100,10 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
       res.status(404).json({ error: "Booking tidak ditemukan" });
       return;
     }
+    if (qaDateCorrection && !isDevDateCorrectionQaBooking(before)) {
+      res.status(403).json({ code: "DEV_DATE_CORRECTION_QA_SCOPE", error: "Identitas booking QA DEV tidak sesuai." });
+      return;
+    }
     const [membershipPayment] =
       before.membershipPaymentId != null
         ? await db
@@ -5143,6 +5155,14 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
     // bertepatan dengan booking lain karena slot tersebut bukan booking baru.
 
     const updated = await db.transaction(async (tx) => {
+      if (qaDateCorrection) {
+        // Recheck and lock the exact persisted fixture before any writes.
+        const [lockedQaBooking] = await tx.select().from(bookingsTable)
+          .where(eq(bookingsTable.id, id)).for("update");
+        if (!isDevDateCorrectionQaBooking(lockedQaBooking)) {
+          throw new Error("DEV_DATE_CORRECTION_QA_SCOPE");
+        }
+      }
       const [bookingPayment] = await tx
         .select()
         .from(paymentsTable)
@@ -5230,6 +5250,24 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
         // An explicitly linked legacy-only membership may have no mirror.
         // Never fall back to an unrelated booking payment.
         payment = mirror;
+      }
+
+      if (qaDateCorrection) {
+        // Never touch an invoice, unrelated receipt, or a receipt allocated to a
+        // settlement batch, including an active unposted batch.
+        if (companyInvoiceId != null ||
+            linkedMembershipPayment?.id !== DEV_DATE_CORRECTION_QA.membershipPaymentId ||
+            linkedMembershipPayment.status !== "confirmed" ||
+            payment?.id !== DEV_DATE_CORRECTION_QA.paymentId ||
+            payment.status !== "confirmed" || payment.settlementStatus !== "unsettled") {
+          throw new Error("DEV_DATE_CORRECTION_QA_SCOPE");
+        }
+        const activeQaSettlement = await tx.execute(sql`
+          SELECT 1 FROM sport_center.payment_settlement_items
+          WHERE payment_id = ${payment.id} AND item_status = 'active'
+          LIMIT 1
+        `);
+        if (activeQaSettlement.rows.length > 0) throw new Error("DEV_DATE_CORRECTION_QA_SCOPE");
       }
 
       if (paymentDate !== undefined && !payment && !linkedMembershipPayment && !companyInvoicePayment) {
@@ -5417,8 +5455,16 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
     });
 
     const result = await getBookingWithPayment(id);
-    res.json({ ...result, dateCorrectionPaymentId: updated.dateCorrectionPaymentId });
+    res.json({ ...result, dateCorrectionPaymentId: updated.dateCorrectionPaymentId,
+      ...(qaDateCorrection ? { devDateCorrectionQaOnly: true } : {}) });
   } catch (err: any) {
+    if (String(err?.message) === "DEV_DATE_CORRECTION_QA_SCOPE") {
+      res.status(403).json({
+        code: "DEV_DATE_CORRECTION_QA_SCOPE",
+        error: "Koreksi QA DEV ditolak: identitas fixture atau status settlement tidak sesuai.",
+      });
+      return;
+    }
     if (String(err?.message) === "MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS") {
       res.status(409).json({
         code: "MEMBERSHIP_PAYMENT_IDENTITY_AMBIGUOUS",

@@ -75,8 +75,54 @@ export function assertDevStagingEnvironment(env: NodeJS.ProcessEnv): {
   return { port, revision };
 }
 
+// Temporary, explicitly opted-in QA scope for the SC-1854 regression.
+// These are synthetic CST-DEV fixture identities, not production identifiers.
+export const DEV_DATE_CORRECTION_QA = {
+  bookingId: 161, orderNumber: "SC-0278", membershipId: 644,
+  membershipPaymentId: 3, paymentId: 20,
+} as const;
+
+export function devDateCorrectionQaEnabled(env: NodeJS.ProcessEnv): boolean {
+  if (env.SC_DEV_DATE_CORRECTION_QA_ENABLED !== "true") return false;
+  try {
+    return assertDevStagingEnvironment(env).port === 3219;
+  } catch {
+    return false;
+  }
+}
+
+export function isDevDateCorrectionQaBooking(booking?: {
+  id: unknown; orderNumber: unknown; customerName: unknown; source: unknown;
+  membershipId: unknown; membershipPaymentId: unknown; groupRef: unknown;
+  companyInvoiceId: unknown; status: unknown;
+} | null): boolean {
+  return Boolean(booking &&
+    booking.id === DEV_DATE_CORRECTION_QA.bookingId &&
+    booking.orderNumber === DEV_DATE_CORRECTION_QA.orderNumber &&
+    typeof booking.customerName === "string" && booking.customerName.startsWith("E2E-DEV-") &&
+    booking.source === "gym_membership_payment" &&
+    booking.membershipId === DEV_DATE_CORRECTION_QA.membershipId &&
+    booking.membershipPaymentId === DEV_DATE_CORRECTION_QA.membershipPaymentId &&
+    booking.groupRef === null && booking.companyInvoiceId === null &&
+    booking.status === "confirmed");
+}
+
+export function isDevDateCorrectionQaBody(body: unknown): boolean {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const value = body as Record<string, unknown>;
+  return Object.keys(value).length === 2 &&
+    value.paymentDateOnly === true &&
+    (value.paymentDate === "2026-10-29" || value.paymentDate === "2026-11-29") &&
+    Object.keys(value).every(key => key === "paymentDateOnly" || key === "paymentDate");
+}
+
 /** Booking QA and persisted LAN reads only; existing application authorization still applies. */
 export function isAllowedDevStagingRequest(method: string, rawUrl: string, env?: NodeJS.ProcessEnv): boolean {
+  // The single synthetic date-correction path is disabled by default.
+  // No other booking ID, query string, method, or reconciliation route is admitted.
+  if (rawUrl === `/api/bookings/${DEV_DATE_CORRECTION_QA.bookingId}/dates`) {
+    return method === "PATCH" && !!env && devDateCorrectionQaEnabled(env);
+  }
   // Separate opt-in for the exact linked-Owner, read-only case preview.
   // An omitted env preserves the original staging boundary. No broad
   // memberships pattern, HEAD, query, or decision/OTP endpoint is admitted.
