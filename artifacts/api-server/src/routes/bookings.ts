@@ -5268,6 +5268,10 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
           LIMIT 1
         `);
         if (activeQaSettlement.rows.length > 0) throw new Error("DEV_DATE_CORRECTION_QA_SCOPE");
+        // Only the explicitly gated synthetic round-trip can use the reviewed
+        // DEV trigger path. The transaction-local marker is not authorization;
+        // the database revalidates exact fixture, dates, and receipt identity.
+        await tx.execute(sql`SELECT set_config('sport_center.sc0278_date_correction_qa', 'on', true)`);
       }
 
       if (paymentDate !== undefined && !payment && !linkedMembershipPayment && !companyInvoicePayment) {
