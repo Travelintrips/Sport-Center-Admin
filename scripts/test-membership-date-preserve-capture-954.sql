@@ -57,6 +57,36 @@ INSERT INTO sport_center.accounting_journals VALUES
  (1,1,'payment_confirmed',false,'posted','transfer','fixture_provider','Fixture provider','fixture-id',
  'synthetic-bank','2026-01-28','unsettled',0.003,0,NULL,NULL,NULL,NULL,1,'2026-01-27',10000,10000);
 INSERT INTO sport_center.fixture_journal_lines VALUES(1,1,10000,0),(2,1,0,10000);
+-- Optional QRIS fixtures use synthetic amounts and valid historical fee
+-- evidence. Both effective schedule versions use the same approved fee.
+\if :{?sc954_qris}
+UPDATE sport_center.payment_settlement_configs SET
+ provider_code='mandiri_direct', mdr_rate=0.007,
+ effective_until=CASE WHEN id=1 THEN DATE '2026-01-31' ELSE effective_until END
+ WHERE id IN (1,2);
+UPDATE sport_center.sport_membership_payments SET payment_method='qris',amount=200000 WHERE id=1;
+UPDATE sport_center.sport_payments SET payment_method='qris',payment_provider='mandiri_direct',
+ provider_name='Mandiri fixture',amount=200000,mdr_rate=0.007,mdr_amount=1400,net_amount=198600 WHERE id=1;
+UPDATE sport_center.accounting_journals SET payment_method='qris',payment_provider='mandiri_direct',
+ provider_name='Mandiri fixture',mdr_rate=0.007,mdr_amount=1400,total_debit=200000,total_credit=200000 WHERE id=1;
+UPDATE sport_center.fixture_journal_lines SET debit=CASE WHEN id=1 THEN 200000 ELSE 0 END,
+ credit=CASE WHEN id=2 THEN 200000 ELSE 0 END;
+\if :{?sc954_qris_small}
+UPDATE sport_center.sport_membership_payments SET amount=80000 WHERE id=1;
+UPDATE sport_center.sport_payments SET amount=80000,mdr_amount=0,net_amount=80000 WHERE id=1;
+UPDATE sport_center.accounting_journals SET mdr_amount=0,total_debit=80000,total_credit=80000 WHERE id=1;
+UPDATE sport_center.fixture_journal_lines SET debit=CASE WHEN id=1 THEN 80000 ELSE 0 END,
+ credit=CASE WHEN id=2 THEN 80000 ELSE 0 END;
+\endif
+-- Synthetic reproduction of the existing source-MDR threshold predicate.
+-- This is a compatibility assertion, not an execution of the batch worker.
+DO $qris$ BEGIN
+ IF EXISTS (SELECT 1 FROM sport_center.sport_payments WHERE id=1 AND (
+    mdr_amount IS DISTINCT FROM CASE WHEN amount<=100000 THEN 0::numeric ELSE round(amount*0.007,2) END
+    OR net_amount IS DISTINCT FROM amount-mdr_amount))
+ THEN RAISE EXCEPTION 'QRIS_SYNTHETIC_SOURCE_MDR_INVALID'; END IF;
+END $qris$;
+\endif
 \ir patch_posted_accounting_metadata_correction.sql
 CREATE TRIGGER fixture_posted_guard BEFORE UPDATE OR DELETE ON sport_center.accounting_journals
  FOR EACH ROW EXECUTE FUNCTION sport_center.guard_posted_accounting_journal();
@@ -104,6 +134,9 @@ BEGIN
    OR NOT EXISTS (SELECT 1 FROM sport_center.accounting_journals j JOIN sport_center.sport_payments p ON p.id=j.payment_id WHERE j.id=1 AND j.expected_settlement_date=p.expected_settlement_date)
    OR (SELECT jsonb_agg(to_jsonb(l) ORDER BY id) FROM sport_center.fixture_journal_lines l) IS DISTINCT FROM lines_original
   THEN RAISE EXCEPTION 'POSTED_JOURNAL_OR_LINES_CHANGED'; END IF;
+  IF EXISTS (SELECT 1 FROM sport_center.sport_payments WHERE id=1 AND payment_method='qris' AND
+     (mdr_amount IS DISTINCT FROM CASE WHEN amount<=100000 THEN 0::numeric ELSE round(amount*0.007,2) END OR net_amount IS DISTINCT FROM amount-mdr_amount))
+   THEN RAISE EXCEPTION 'QRIS_CAPTURE_OR_SOURCE_MDR_CHANGED'; END IF;
  END LOOP;
  SELECT to_jsonb(p) INTO snap FROM sport_center.sport_payments p WHERE id=1;
  SELECT to_jsonb(m) INTO member_snap FROM sport_center.sport_membership_payments m WHERE id=1;
@@ -153,3 +186,6 @@ BEGIN
 END $tests$;
 ROLLBACK;
 \echo SC954_ISOLATED_MEMBERSHIP_CAPTURE_REGRESSION=PASS
+\if :{?sc954_qris}
+\echo SC954_ISOLATED_QRIS_CAPTURE_REGRESSION=PASS
+\endif
