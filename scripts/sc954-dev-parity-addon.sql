@@ -8,8 +8,7 @@ ALTER TABLE sport_center.sport_bookings ADD COLUMN ppn_rate numeric DEFAULT 0,
  ADD COLUMN order_number text DEFAULT 'SYNTHETIC', ADD COLUMN updated_at timestamptz;
 ALTER TABLE sport_center.sport_payments ADD COLUMN payment_type text DEFAULT 'full_payment',
  ADD COLUMN updated_at timestamptz;
-ALTER TABLE sport_center.sport_payments ALTER COLUMN expected_settlement_date TYPE text;
-ALTER TABLE sport_center.accounting_journals ALTER COLUMN expected_settlement_date TYPE text;
+-- Both expected_settlement_date columns are created as text by the parity runner.
 \if :{?sc954_qris_small}
 ALTER TABLE sport_center.accounting_journals ADD COLUMN gross_amount numeric DEFAULT 80000;
 \else
