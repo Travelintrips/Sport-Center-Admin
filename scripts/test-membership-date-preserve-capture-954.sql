@@ -42,6 +42,25 @@ INSERT INTO sport_center.sport_payments VALUES
  (1,1,1,1,'confirmed','unsettled','fixture_provider','fixture-id','Fixture provider','synthetic-bank',10000,'transfer',
  '2026-01-27 12:00+07','2026-01-27 12:00+07','2026-01-27 12:00+07',0.003,0,10000,'fixture-old','2026-01-28',
  '{"settlement_config_id":1,"capture_marker":"unchanged"}');
+-- Actual checked-in internal journal sync and posted-journal guard.
+ALTER TABLE sport_center.sport_payments ADD COLUMN provider_reference text,
+ ADD COLUMN provider_order_id text, ADD COLUMN merchant_trade_no text, ADD COLUMN provider_trade_no text;
+CREATE TABLE sport_center.accounting_journals (
+ id integer PRIMARY KEY, payment_id integer, journal_type text, is_reversal boolean,
+ status text, payment_method text, payment_provider text, provider_name text, provider_id text,
+ bank_account_id text, expected_settlement_date date, settlement_status text, mdr_rate numeric,
+ mdr_amount numeric, provider_reference text, provider_order_id text, merchant_trade_no text,
+ provider_trade_no text, company_id integer, journal_date date, total_debit numeric, total_credit numeric
+);
+CREATE TABLE sport_center.fixture_journal_lines (id integer PRIMARY KEY,journal_id integer,debit numeric,credit numeric);
+INSERT INTO sport_center.accounting_journals VALUES
+ (1,1,'payment_confirmed',false,'posted','transfer','fixture_provider','Fixture provider','fixture-id',
+ 'synthetic-bank','2026-01-28','unsettled',0.003,0,NULL,NULL,NULL,NULL,1,'2026-01-27',10000,10000);
+INSERT INTO sport_center.fixture_journal_lines VALUES(1,1,10000,0),(2,1,0,10000);
+\ir patch_posted_accounting_metadata_correction.sql
+CREATE TRIGGER fixture_posted_guard BEFORE UPDATE OR DELETE ON sport_center.accounting_journals
+ FOR EACH ROW EXECUTE FUNCTION sport_center.guard_posted_accounting_journal();
+\ir patch_internal_payment_journal_metadata_sync.sql
 -- This extracted baseline is already checked into the repository as a fixture.
 \ir .sc954-membership-baseline.sql
 \ir patch_resolve_function.sql
@@ -64,11 +83,14 @@ CREATE TRIGGER fixture_membership AFTER UPDATE ON sport_center.sport_membership_
  FOR EACH ROW EXECUTE FUNCTION sport_center.sync_membership_payment_to_canonical();
 
 DO $tests$
-DECLARE target date; original jsonb; snap jsonb; member_snap jsonb; booking_snap jsonb;
+DECLARE target date; original jsonb; snap jsonb; member_snap jsonb; booking_snap jsonb; journal_original jsonb; journal_snap jsonb; lines_original jsonb;
 BEGIN
  SELECT to_jsonb(p)-ARRAY['paid_at','confirmed_at','settlement_rule_version','expected_settlement_date','provider_metadata']
  INTO original FROM sport_center.sport_payments p WHERE id=1;
+ SELECT to_jsonb(j)-'expected_settlement_date' INTO journal_original FROM sport_center.accounting_journals j WHERE id=1;
+ SELECT jsonb_agg(to_jsonb(l) ORDER BY id) INTO lines_original FROM sport_center.fixture_journal_lines l;
  PERFORM set_config('sport_center.allow_posted_payment_metadata_correction','on',true);
+ PERFORM set_config('sport_center.allow_posted_accounting_metadata_correction','on',true);
  FOREACH target IN ARRAY ARRAY[DATE '2026-02-03',DATE '2026-02-03',DATE '2026-01-27'] LOOP
   UPDATE sport_center.sport_bookings SET paid_at=(target::text||' 12:00+07')::timestamptz WHERE id=1;
   UPDATE sport_center.sport_payments SET paid_at=(target::text||' 12:00+07')::timestamptz,confirmed_at=(target::text||' 12:00+07')::timestamptz WHERE id=1;
@@ -78,10 +100,21 @@ BEGIN
      AND p.provider_metadata-'settlement_schedule'='{"settlement_config_id":1,"capture_marker":"unchanged"}'::jsonb
      AND p.provider_metadata->'settlement_schedule'->>'config_id'=CASE WHEN target>=DATE '2026-02-01' THEN '2' ELSE '1' END)
    OR (SELECT count(*) FROM sport_center.sport_payments)<>1 THEN RAISE EXCEPTION 'MEMBERSHIP_CAPTURE_CHANGED'; END IF;
+  IF (SELECT to_jsonb(j)-'expected_settlement_date' FROM sport_center.accounting_journals j WHERE id=1) IS DISTINCT FROM journal_original
+   OR NOT EXISTS (SELECT 1 FROM sport_center.accounting_journals j JOIN sport_center.sport_payments p ON p.id=j.payment_id WHERE j.id=1 AND j.expected_settlement_date=p.expected_settlement_date)
+   OR (SELECT jsonb_agg(to_jsonb(l) ORDER BY id) FROM sport_center.fixture_journal_lines l) IS DISTINCT FROM lines_original
+  THEN RAISE EXCEPTION 'POSTED_JOURNAL_OR_LINES_CHANGED'; END IF;
  END LOOP;
  SELECT to_jsonb(p) INTO snap FROM sport_center.sport_payments p WHERE id=1;
  SELECT to_jsonb(m) INTO member_snap FROM sport_center.sport_membership_payments m WHERE id=1;
  SELECT to_jsonb(b) INTO booking_snap FROM sport_center.sport_bookings b WHERE id=1;
+ SELECT to_jsonb(j) INTO journal_snap FROM sport_center.accounting_journals j WHERE id=1;
+ BEGIN
+  UPDATE sport_center.accounting_journals SET total_debit=42 WHERE id=1;
+  RAISE EXCEPTION 'UNEXPECTED_POSTED_FINANCIAL_CHANGE';
+ EXCEPTION WHEN raise_exception THEN
+  IF SQLERRM NOT LIKE 'POSTED_ACCOUNTING_JOURNAL_FINANCIAL_FIELDS_IMMUTABLE:%' THEN RAISE; END IF;
+ END;
 
  BEGIN
   UPDATE sport_center.sport_membership_payments SET amount=20000 WHERE id=1;
@@ -107,6 +140,7 @@ BEGIN
  IF (SELECT to_jsonb(p) FROM sport_center.sport_payments p WHERE id=1) IS DISTINCT FROM snap
     OR (SELECT to_jsonb(m) FROM sport_center.sport_membership_payments m WHERE id=1) IS DISTINCT FROM member_snap
     OR (SELECT to_jsonb(b) FROM sport_center.sport_bookings b WHERE id=1) IS DISTINCT FROM booking_snap
+    OR (SELECT to_jsonb(j) FROM sport_center.accounting_journals j WHERE id=1) IS DISTINCT FROM journal_snap
  THEN RAISE EXCEPTION 'MEMBERSHIP_FAILURE_ROLLBACK_MISMATCH'; END IF;
  DELETE FROM sport_center.payment_settlement_items;
  PERFORM set_config('sport_center.allow_posted_payment_metadata_correction','off',true);
