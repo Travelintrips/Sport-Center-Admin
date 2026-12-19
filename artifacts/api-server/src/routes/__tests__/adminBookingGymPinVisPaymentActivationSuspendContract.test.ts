@@ -39,6 +39,9 @@ describe("Admin Lapangan direct Gym booking: payment -> PIN/VIS -> X904 -> suspe
     expect(section).toContain("row.booking_status !== \"confirmed\"");
     expect(section).toContain("row.payment_status !== \"confirmed\"");
     expect(section).toContain("Number(matchingPayments.rows[0]?.n) !== 1");
+    expect(section).toContain("AND source='admin' FOR UPDATE");
+    expect(section).toContain("ORDER BY id FOR UPDATE");
+    expect(section).toContain("FOR UPDATE OF a,b,p");
     expect(section).toContain("row.expires_at");
     expect(section).toContain("row.activated_at != null");
     expect(section).toContain("s.observed_at>=now()-interval '5 minutes'");
@@ -71,6 +74,8 @@ describe("Admin Lapangan direct Gym booking: payment -> PIN/VIS -> X904 -> suspe
     expect(adminUi).toContain("adminGymAccess.paymentStatus");
     expect(adminUi).toContain("adminGymAccess.accessState");
     expect(adminUi).toContain("Konfirmasi Penyerahan VIS");
+    expect(adminUi).toContain("const refreshAdminVisAfterConflict = async");
+    expect(adminUi.match(/await refreshAdminVisAfterConflict\(\)/g)).toHaveLength(3);
     expect(adminUi).not.toContain("Konfirmasi Pembayaran dan Buka Pintu");
   });
 
