@@ -279,6 +279,44 @@ test("ADMIN LAPANGAN HTTP: actual VIS handover rejects invalid requests and rele
   expect(denied.status).toBe(400);
   expect((await run("SELECT verification_state FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].verification_state).toBe("pending");
   await addSnapshot(new Date(),"78","VIS 001",2);
+  // Two real PG sessions: hold the relevant row with an uncommitted change,
+  // observe the HTTP transaction waiting on that exact blocker, then commit.
+  // Run even outside opening hours so the locking assertion never skips.
+  for (const scenario of [
+    { change: "UPDATE sport_center.sport_bookings SET status='cancelled' WHERE id=9811",
+      restore: "UPDATE sport_center.sport_bookings SET status='confirmed' WHERE id=9811" },
+    { change: "UPDATE sport_center.sport_payments SET amount=0 WHERE id=9811",
+      restore: "UPDATE sport_center.sport_payments SET amount=30000 WHERE id=9811" },
+  ]) {
+    const review = await visReview(id);
+    const blocker = await pool.connect();
+    let responsePromise: Promise<any> | undefined;
+    let observedWait = false;
+    try {
+      await blocker.query("BEGIN");
+      const pid = Number((await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      await blocker.query(scenario.change);
+      responsePromise = request.post(url).set("Authorization",`Bearer ${token}`)
+        .send({identityChecked:true,physicalCardHandedOver:true,...review}).then(response => response);
+      for (let attempt=0; attempt<40; attempt++) {
+        const waiting = await run("SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))",[pid]);
+        if (waiting.rows.length) { observedWait=true; break; }
+        await new Promise(resolve => setTimeout(resolve,50));
+      }
+      await blocker.query("COMMIT");
+    } finally {
+      await blocker.query("ROLLBACK").catch(()=>{});
+      blocker.release();
+    }
+    const raced = await responsePromise;
+    expect(observedWait).toBe(true);
+    expect(raced.status).toBe(409);
+    expect(raced.body.code).toBe("not_ready");
+    expect((await run("SELECT verification_state FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].verification_state).toBe("pending");
+    expect((await run("SELECT count(*)::int n FROM sport_center.gym_vis_card_reservations WHERE booking_id=9811")).rows[0].n).toBe(0);
+    expect((await run("SELECT count(*)::int n FROM sport_center.x904_user_commands WHERE payload->>'accessId'=$1",[String(accessId)])).rows[0].n).toBe(0);
+    await run(scenario.restore);
+  }
   if (hour>=6 && hour<23) {
     // A newer Group 1 snapshot must invalidate the older (still fresh) Group 2.
     // Testing only "some fresh Group 2" would incorrectly release the card.
