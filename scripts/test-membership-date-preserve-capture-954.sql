@@ -91,6 +91,15 @@ END $qris$;
 CREATE TRIGGER fixture_posted_guard BEFORE UPDATE OR DELETE ON sport_center.accounting_journals
  FOR EACH ROW EXECUTE FUNCTION sport_center.guard_posted_accounting_journal();
 \ir patch_internal_payment_journal_metadata_sync.sql
+-- Model the stricter deployed journal sync scope without copying live definitions.
+CREATE FUNCTION sport_center.fixture_no_capture_change_in_schedule_update() RETURNS trigger LANGUAGE plpgsql AS $guard$
+BEGIN
+ IF NEW.provider_metadata IS DISTINCT FROM OLD.provider_metadata THEN
+  RAISE EXCEPTION 'FIXTURE_POSTED_JOURNAL_REJECTS_MIXED_METADATA_UPDATE'; END IF;
+ RETURN NEW;
+END $guard$;
+CREATE TRIGGER fixture_no_capture_change_in_schedule_update BEFORE UPDATE OF expected_settlement_date
+ ON sport_center.sport_payments FOR EACH ROW EXECUTE FUNCTION sport_center.fixture_no_capture_change_in_schedule_update();
 -- This extracted baseline is already checked into the repository as a fixture.
 \ir .sc954-membership-baseline.sql
 \ir patch_resolve_function.sql
