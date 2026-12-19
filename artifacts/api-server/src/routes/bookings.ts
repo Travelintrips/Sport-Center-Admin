@@ -6632,7 +6632,7 @@ router.post("/bookings/:bookingId/x904-admin-card-return", authMiddleware, async
       if (pendingCommands.rows.length) return { reason: "machine_command_in_flight" };
       const competing = await tx.execute(sql`SELECT 1 FROM sport_center.x904_nonmember_daily_access a
         WHERE a.device_serial='TDBD234200545' AND a.user_pin=${String(row.user_pin)}
-          AND a.access_id<>${Number(row.access_id)} AND a.access_state IN ('pending','active')
+          AND a.access_id<>${Number(row.access_id)} AND a.access_state IN ('pending','active','review_required')
           AND ${blocksAdminVisReturnSql({ bookingId, cardCode: String(row.card_code),
             deviceUid: Number(row.device_uid), expiredActivated: row.access_state === "expired" && row.activated_at != null })}
         LIMIT 1`);
