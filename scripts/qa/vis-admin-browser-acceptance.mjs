@@ -58,6 +58,7 @@ try {
     if(path==="/api/auth/me"||path==="/api/me"||path==="/api/users/me")return send(user);
     if(path==="/api/bookings")return send([booking],200,{"X-Total-Count":"1","X-Total-Bookings":"1","X-Page":"1","X-Page-Size":"25","X-Total-Pages":"1","X-Stats-Total":"1"});
     if(path==="/api/bookings/990001")return send(booking);
+    if(path==="/api/bookings/990001/refunds")return send({capabilities:{canRequest:false,canVerify:false},scope:{bookingId:990001,bookingIds:[990001],orderNumbers:["QA-VIS-990001"],groupRef:null,kind:"booking",amount:"30000",currency:"IDR",paymentCount:1,eligible:false,blockers:[]},requests:[]});
     if(path==="/api/facilities")return send([{id:6,name:"Gym",isActive:true}]);
     if(path==="/api/bookings/groups"||path==="/api/admin/bookings/wa-unnotified")return send([]);
     if(path==="/api/bookings/x904-admin-card/availability")return availableFailure?send({error:"fixture unavailable"},503):send({cards:available});
