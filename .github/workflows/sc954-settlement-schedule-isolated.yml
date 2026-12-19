@@ -5,6 +5,9 @@ on:
       - 'scripts/patch-settlement-schedule-provenance-954.sql'
       - 'scripts/test-settlement-schedule-provenance-954.sql'
       - 'scripts/patch_resolve_function.sql'
+      - 'scripts/patch-membership-date-preserve-capture-954.sql'
+      - 'scripts/test-membership-date-preserve-capture-954.sql'
+      - 'scripts/test-qa-sc0278-preserve-canonical-provider.sql'
       - '.github/workflows/sc954-settlement-schedule-isolated.yml'
 permissions:
   contents: read
@@ -30,3 +33,16 @@ jobs:
         env:
           PGPASSWORD: fixture_only
         run: psql -X -w -h 127.0.0.1 -p 5432 -U postgres -d sc954_schedule_isolated -f scripts/test-settlement-schedule-provenance-954.sql
+      - name: Extract reviewed repository membership baseline and run isolated fixture
+        env:
+          PGPASSWORD: fixture_only
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('scripts/test-qa-sc0278-preserve-canonical-provider.sql').read_text()
+          start = source.index('CREATE OR REPLACE FUNCTION sport_center.sync_membership_payment_to_canonical()')
+          first = source.index('$function$', start)
+          end = source.index('$function$', first + len('$function$')) + len('$function$')
+          Path('scripts/.sc954-membership-baseline.sql').write_text(source[start:end] + ';\n')
+          PY
+          psql -X -w -h 127.0.0.1 -p 5432 -U postgres -d sc954_schedule_isolated -f scripts/test-membership-date-preserve-capture-954.sql
