@@ -122,6 +122,25 @@ describe("Admin Lapangan direct Gym booking: payment -> PIN/VIS -> X904 -> suspe
     expect(bookingRoute).toContain("suspend_ack_missing");
   });
 
+  test("paid VIS reassignment never recreates payment and binds handover to the reviewed grant revision", () => {
+    const start=bookingRoute.indexOf('router.post("/bookings/:bookingId/x904-admin-card-reassign"');
+    const end=bookingRoute.indexOf('router.post("/bookings/:bookingId/x904-admin-card-handover"',start);
+    const section=bookingRoute.slice(start,end);
+    expect(start).toBeGreaterThan(-1);
+    expect(section).toContain("physicalCardNotHandedOver !== true");
+    expect(section).toContain("a.xmin::text AS grant_revision");
+    expect(section).toContain("adminVisAvailableCardsSql()");
+    expect(section).toContain("GYM_ADMIN_BOOKING_VIS_REASSIGNED");
+    expect(section).toContain("tx.insert(auditLogsTable)");
+    expect(section).not.toContain("tx.insert(paymentsTable)");
+    expect(section).not.toContain("tx.insert(bookingsTable)");
+    expect(section).not.toContain("INSERT INTO sport_center.x904_user_commands");
+    expect(bookingRoute.slice(end)).toContain("stale_card_review");
+    expect(adminDetail).toContain("grantRevision: String(grant.grant_revision)");
+    expect(adminUi).toContain("expectedGrantRevision: adminGymAccess.grantRevision");
+    expect(adminUi).toContain("adminVisPhysicalReview !== adminVisReviewKey");
+  });
+
   test("admin paid PIN and VIS cannot activate from partial or duplicate confirmation", () => {
     expect(worker).toContain("adminPaymentEligible");
     expect(worker).toContain("confirmed_payment_count");

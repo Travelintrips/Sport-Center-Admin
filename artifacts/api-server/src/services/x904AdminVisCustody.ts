@@ -10,7 +10,7 @@ export function adminVisAvailableCardsSql() {
       SELECT observed_at,user_count,users FROM sport_center.gym_x904_access_snapshots
       WHERE device_serial='TDBD234200545' ORDER BY snapshot_id DESC LIMIT 1
     )
-    SELECT c.code FROM cards c
+    SELECT c.code,min(u.display_name) AS machine_name FROM cards c
     JOIN sport_center.gym_x904_lan_users u
       ON u.device_serial='TDBD234200545' AND u.user_pin=c.pin
       AND u.device_uid=c.uid AND u.device_role=0

@@ -224,14 +224,14 @@ router.get("/admin/wa-bookings/:orderNumber/detail", adminMiddleware, async (req
   // Only direct Admin Lapangan Gym bookings: show the already-linked PIN/VIS
   // entitlement, not a synthetic payment/booking. Read-only operator status.
   let adminGymAccess: null | {
-    accessId: number; identityType: string; identityLabel: string;
+    accessId: number; grantRevision: string; identityType: string; identityLabel: string;
     userPin: string; verificationState: string; accessState: string;
     paymentStatus: string | null; activatedAt: string | null; expiresAt: string | null;
     cardState: string | null; currentMachineGroup: number | null;
     latestCommand: string | null; readBackConfirmed: boolean; returnReady: boolean;
   } = null;
   if (booking.source === "admin" && facility && (facility.bookingMode === "walk_in" || /gym|fitness/i.test(String(facility.name ?? "") + " " + String(facility.category ?? "")))) {
-    const grants = await db.execute(sql`SELECT a.access_id,a.identity_type,a.identity_label,a.user_pin,
+    const grants = await db.execute(sql`SELECT a.access_id,a.xmin::text AS grant_revision,a.identity_type,a.identity_label,a.user_pin,
         a.verification_state,a.access_state,a.activated_at,a.expires_at,
         p.status::text AS payment_status
       FROM sport_center.x904_nonmember_daily_access a
@@ -317,7 +317,7 @@ router.get("/admin/wa-bookings/:orderNumber/detail", adminMiddleware, async (req
         snapshotTime >= new Date(String(card.collected_at)).getTime() &&
         (paidDoorClosed || unactivatedDoorClosed));
       adminGymAccess = {
-        accessId: Number(grant.access_id), identityType: String(grant.identity_type),
+        accessId: Number(grant.access_id), grantRevision: String(grant.grant_revision), identityType: String(grant.identity_type),
         identityLabel: String(grant.identity_label), userPin: String(grant.user_pin),
         verificationState: String(grant.verification_state), accessState: String(grant.access_state),
         paymentStatus: grant.payment_status == null ? null : String(grant.payment_status),

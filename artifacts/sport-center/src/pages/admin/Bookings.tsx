@@ -1718,6 +1718,33 @@ function BookingDetailDrawer({
   const gymIdentityUnresolved = booking.source === "gym_public_guest" &&
     gymIdentityRoute !== "registered" && !gymVisReservation;
   const adminGymAccess = gymGuestAdminDetail?.adminGymAccess ?? null;
+  const adminVisReviewKey = adminGymAccess?.grantRevision && adminGymAccess?.identityLabel
+    ? `${booking.id}:${adminGymAccess.identityLabel}:${adminGymAccess.grantRevision}` : "";
+  const [adminVisIdentityReview, setAdminVisIdentityReview] = useState("");
+  const [adminVisPhysicalReview, setAdminVisPhysicalReview] = useState("");
+  const [adminVisReplacement, setAdminVisReplacement] = useState("");
+  const [adminVisNotHandedReview, setAdminVisNotHandedReview] = useState("");
+  const canReassignAdminVis = booking.source === "admin" && booking.status === "confirmed" &&
+    adminGymAccess?.identityType === "card" && adminGymAccess?.verificationState === "pending" &&
+    adminGymAccess?.accessState === "pending" && adminGymAccess?.paymentStatus === "confirmed" &&
+    !adminGymAccess?.activatedAt && !adminGymAccess?.cardState && Boolean(adminVisReviewKey);
+  const {data: adminVisAvailableCards = [], isError: adminVisCardsError} = useQuery<string[]>({
+    queryKey: ["admin-vis-card-availability"],
+    enabled: canReassignAdminVis,
+    staleTime: 0, refetchInterval: 15000, refetchOnMount: "always",
+    queryFn: async ({signal}) => {
+      const response = await fetch("/api/bookings/x904-admin-card/availability", {
+        cache: "no-store", signal, headers: {Authorization: `Bearer ${getToken() ?? ""}`},
+      });
+      const data = await response.json();
+      if (!response.ok || !Array.isArray(data.cards)) throw new Error("Ketersediaan VIS belum terverifikasi.");
+      return data.cards.filter((card: unknown): card is string => typeof card === "string" && /^VIS00[1-6]$/.test(card));
+    },
+  });
+  useEffect(() => {
+    setAdminVisIdentityReview(""); setAdminVisPhysicalReview("");
+    setAdminVisReplacement(""); setAdminVisNotHandedReview("");
+  }, [adminVisReviewKey]);
 
   const adminQrisEmailDetection = adminQrisDetectionPayload?.detection ?? null;
   const qrisEmailDetection =
@@ -1901,22 +1928,60 @@ function BookingDetailDrawer({
     }),
   });
 
+  const reassignAdminGymVisMutation = useMutation({
+    mutationFn: async () => {
+      if (!canReassignAdminVis || !adminVisReviewKey || adminVisNotHandedReview !== adminVisReviewKey ||
+          adminVisCardsError || !adminVisAvailableCards.includes(adminVisReplacement) ||
+          adminVisReplacement === adminGymAccess.identityLabel ||
+          adminVisPhysicalReview === adminVisReviewKey) {
+        throw new Error("Konfirmasi kartu pengganti dan status fisik belum memenuhi syarat.");
+      }
+      const response = await fetch(`/api/bookings/${booking.id}/x904-admin-card-reassign`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json", Authorization: `Bearer ${getToken() ?? ""}`},
+        body: JSON.stringify({expectedCardCode: adminGymAccess.identityLabel,
+          expectedGrantRevision: adminGymAccess.grantRevision, newCardCode: adminVisReplacement,
+          physicalCardNotHandedOver: true}),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload?.error ?? `HTTP ${response.status}`);
+      return payload;
+    },
+    onSuccess: async (result: any) => {
+      setAdminVisIdentityReview(""); setAdminVisPhysicalReview("");
+      setAdminVisReplacement(""); setAdminVisNotHandedReview("");
+      await Promise.all([
+        paymentQueryClient.invalidateQueries({queryKey: ["admin-gym-guest-detail", booking.orderNumber]}),
+        paymentQueryClient.invalidateQueries({queryKey: ["admin-gym-paid-access", Number(booking.id)]}),
+        paymentQueryClient.invalidateQueries({queryKey: ["admin-vis-card-availability"]}),
+      ]);
+      paymentToast.toast({title: `Kartu diganti ke ${result?.cardCode ?? "VIS"}`,
+        description: "Pembayaran tetap sama. Periksa identitas dan serahkan kartu baru sebelum konfirmasi."});
+    },
+    onError: (error: any) => paymentToast.toast({title: "Penggantian VIS ditahan",
+      description: String(error?.message ?? error), variant: "destructive"}),
+  });
+
   const handoverAdminGymVisMutation = useMutation({
     mutationFn: async () => {
       if (adminGymAccess?.identityType !== "card" || adminGymAccess?.verificationState !== "pending" ||
-          !visPhysicalHandedOver || !visIdentityChecked) {
+          !adminVisReviewKey || adminVisPhysicalReview !== adminVisReviewKey ||
+          adminVisIdentityReview !== adminVisReviewKey || reassignAdminGymVisMutation.isPending) {
         throw new Error("Kartu dan bukti serah-terima belum memenuhi syarat.");
       }
       const response = await fetch(`/api/bookings/${booking.id}/x904-admin-card-handover`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken() ?? ""}` },
-        body: JSON.stringify({ physicalCardHandedOver: true, identityChecked: true }),
+        body: JSON.stringify({ physicalCardHandedOver: true, identityChecked: true,
+          expectedCardCode: adminGymAccess.identityLabel, expectedGrantRevision: adminGymAccess.grantRevision }),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload?.error ?? `HTTP ${response.status}`);
       return payload;
     },
     onSuccess: async () => {
+      setAdminVisIdentityReview(""); setAdminVisPhysicalReview("");
+      setAdminVisNotHandedReview(""); setAdminVisReplacement("");
       setVisPhysicalHandedOver(false);
       setVisIdentityChecked(false);
       await Promise.all([
@@ -2407,15 +2472,47 @@ function BookingDetailDrawer({
                 adminGymAccess.paymentStatus === "confirmed" && (
                   <div className="space-y-2 border-t border-sky-200 pt-2">
                     <div className="text-xs font-semibold">Kartu tidak akan diaktifkan sampai serah-terima fisik dicatat.</div>
+                    {canReassignAdminVis && (
+                      <div className="space-y-2 rounded-lg border border-sky-300 bg-white p-3">
+                        <Label htmlFor="admin-vis-replacement">Ganti kartu tanpa pembayaran ulang</Label>
+                        <select id="admin-vis-replacement" className="w-full rounded-md border p-2 text-sm"
+                          value={adminVisReplacement} disabled={adminVisCardsError || reassignAdminGymVisMutation.isPending ||
+                            handoverAdminGymVisMutation.isPending || adminVisPhysicalReview === adminVisReviewKey}
+                          onChange={event => {setAdminVisReplacement(event.target.value);setAdminVisNotHandedReview("");}}>
+                          <option value="">Pilih kartu yang tersedia</option>
+                          {adminVisAvailableCards.filter(card => card !== adminGymAccess.identityLabel)
+                            .map(card => <option key={card} value={card}>{card}</option>)}
+                        </select>
+                        {adminVisCardsError && <p className="text-xs text-amber-700">Ketersediaan kartu belum dapat diverifikasi.</p>}
+                        <label className="flex items-start gap-2 text-xs">
+                          <input type="checkbox" checked={Boolean(adminVisReviewKey) && adminVisNotHandedReview === adminVisReviewKey}
+                            disabled={!adminVisReplacement || adminVisPhysicalReview === adminVisReviewKey}
+                            onChange={e => setAdminVisNotHandedReview(e.target.checked ? adminVisReviewKey : "")} />
+                          Booking ini belum menerima kartu fisik apa pun.
+                        </label>
+                        <button type="button" className="rounded-lg border px-3 py-2 text-xs font-semibold disabled:opacity-50"
+                          disabled={!adminVisReplacement || !adminVisAvailableCards.includes(adminVisReplacement) ||
+                            adminVisCardsError || adminVisNotHandedReview !== adminVisReviewKey ||
+                            adminVisPhysicalReview === adminVisReviewKey || reassignAdminGymVisMutation.isPending || handoverAdminGymVisMutation.isPending}
+                          onClick={() => reassignAdminGymVisMutation.mutate()}>
+                          {reassignAdminGymVisMutation.isPending ? "Mengganti..." : "Konfirmasi penggantian VIS"}
+                        </button>
+                      </div>
+                    )}
                     <label className="flex items-start gap-2 text-xs">
-                      <input type="checkbox" checked={visIdentityChecked} onChange={e => setVisIdentityChecked(e.target.checked)} />
+                      <input type="checkbox" checked={Boolean(adminVisReviewKey) && adminVisIdentityReview === adminVisReviewKey}
+                        disabled={!adminVisReviewKey || reassignAdminGymVisMutation.isPending}
+                        onChange={e => setAdminVisIdentityReview(e.target.checked ? adminVisReviewKey : "")} />
                       Identitas pengunjung sudah diperiksa secara langsung.
                     </label>
                     <label className="flex items-start gap-2 text-xs">
-                      <input type="checkbox" checked={visPhysicalHandedOver} onChange={e => setVisPhysicalHandedOver(e.target.checked)} />
-                      Kartu fisik telah diserahkan kepada pengunjung.
+                      <input type="checkbox" checked={Boolean(adminVisReviewKey) && adminVisPhysicalReview === adminVisReviewKey}
+                        disabled={!adminVisReviewKey || reassignAdminGymVisMutation.isPending}
+                        onChange={e => {setAdminVisPhysicalReview(e.target.checked ? adminVisReviewKey : "");setAdminVisNotHandedReview("");}} />
+                      Kartu fisik {adminGymAccess.identityLabel} telah diserahkan kepada pengunjung.
                     </label>
-                    <button type="button" disabled={!visIdentityChecked || !visPhysicalHandedOver || handoverAdminGymVisMutation.isPending}
+                    <button type="button" disabled={!adminVisReviewKey || adminVisIdentityReview !== adminVisReviewKey ||
+                      adminVisPhysicalReview !== adminVisReviewKey || handoverAdminGymVisMutation.isPending || reassignAdminGymVisMutation.isPending}
                       onClick={() => handoverAdminGymVisMutation.mutate()}
                       className="rounded-lg bg-sky-800 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
                       {handoverAdminGymVisMutation.isPending ? "Memeriksa..." : "Konfirmasi Penyerahan VIS"}

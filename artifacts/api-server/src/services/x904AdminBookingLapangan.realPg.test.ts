@@ -35,6 +35,8 @@ beforeAll(async () => {
   await run("CREATE SCHEMA sport_center");
   await run(`CREATE TABLE sport_center.users(id int primary key,name text,registration_source text,account_status text,email text,password_hash text);
     CREATE TABLE sport_center.gym_x904_member_mapping(membership_id int,user_pin text,device_serial text,status text);
+    CREATE TABLE sport_center.audit_logs(id serial primary key,user_id int,user_name text,user_role text,action text not null,
+      entity text,entity_id int,"before" jsonb,"after" jsonb,ip_address text,user_agent text,created_at timestamptz default now());
     CREATE TABLE sport_center.sport_bookings(id int primary key, booking_date text NOT NULL DEFAULT '2026-11-06', start_time text NOT NULL DEFAULT '06:00', source text, notes text, status text NOT NULL DEFAULT 'confirmed');
     CREATE TABLE sport_center.sport_payments(id int primary key,booking_id int references sport_center.sport_bookings(id),status text,confirmed_at timestamptz,paid_at timestamptz);
     CREATE TABLE sport_center.gym_x904_access_snapshots(snapshot_id bigserial primary key,device_serial text,observed_at timestamptz,user_count int,users jsonb);
@@ -101,6 +103,10 @@ afterAll(async () => {
 const addSnapshot = async (at: Date, pin: string, name: string, group: number, role = 0) => run(`INSERT INTO sport_center.gym_x904_access_snapshots(device_serial,observed_at,user_count,users)
   VALUES('TDBD234200545','${at.toISOString()}',1,
   jsonb_build_array(jsonb_build_object('pin','${pin}','name','${name}','role',${role},'group',${group},'enabled',true)))`);
+const visReview = async (bookingId: number) => {
+  const row = (await run("SELECT identity_label,xmin::text AS revision FROM sport_center.x904_nonmember_daily_access WHERE booking_id=$1",[bookingId])).rows[0];
+  return {expectedCardCode: String(row.identity_label), expectedGrantRevision: String(row.revision)};
+};
 const commandFor = async (type: string, accessId: number) => (await run(`SELECT command_id,payload FROM sport_center.x904_user_commands
   WHERE command_type='${type}' AND payload->>'accessId'='${accessId}' ORDER BY created_at DESC,command_id DESC LIMIT 1`)).rows[0];
 const ack = async (id: string, at: Date, pin: string, name: string, uid: number, group: number) => {
@@ -266,10 +272,10 @@ test("ADMIN LAPANGAN HTTP: actual VIS handover rejects invalid requests and rele
     VALUES(9811,9811,'pending',30000,now(),'/fixture/valid-confirmed-proof.png');
     UPDATE sport_center.sport_payments SET status='confirmed' WHERE id=9811`);
   const accessId=Number((await run("SELECT access_id FROM sport_center.x904_nonmember_daily_access WHERE booking_id=9811")).rows[0].access_id);
-  const unauth=await request.post(url).send({identityChecked:true,physicalCardHandedOver:true});
+  const unauth=await request.post(url).send({identityChecked:true,physicalCardHandedOver:true,...await visReview(id)});
   expect([401,403]).toContain(unauth.status);
   const denied=await request.post(url).set("Authorization",`Bearer ${token}`)
-    .send({identityChecked:true,physicalCardHandedOver:false});
+    .send({identityChecked:true,physicalCardHandedOver:false,...await visReview(id)});
   expect(denied.status).toBe(400);
   expect((await run("SELECT verification_state FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].verification_state).toBe("pending");
   await addSnapshot(new Date(),"78","VIS 001",2);
@@ -278,7 +284,7 @@ test("ADMIN LAPANGAN HTTP: actual VIS handover rejects invalid requests and rele
     // Testing only "some fresh Group 2" would incorrectly release the card.
     await addSnapshot(new Date(),"78","VIS 001",1);
     const noLongerSuspended=await request.post(url).set("Authorization",`Bearer ${token}`)
-      .send({identityChecked:true,physicalCardHandedOver:true});
+      .send({identityChecked:true,physicalCardHandedOver:true,...await visReview(id)});
     expect(noLongerSuspended.status).toBe(409);
     expect((await run("SELECT verification_state FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].verification_state).toBe("pending");
     await addSnapshot(new Date(),"78","VIS 001",2);
@@ -288,12 +294,12 @@ test("ADMIN LAPANGAN HTTP: actual VIS handover rejects invalid requests and rele
       VALUES ('TDBD234200545','SUSPEND_USER','78','{"source":"CI_INFLIGHT"}'::jsonb,
         301,'CI-ADMIN-9811-INFLIGHT','queued')`);
     const blockedInFlight=await request.post(url).set("Authorization",`Bearer ${token}`)
-      .send({identityChecked:true,physicalCardHandedOver:true});
+      .send({identityChecked:true,physicalCardHandedOver:true,...await visReview(id)});
     expect(blockedInFlight.status).toBe(409);
     expect((await run("SELECT verification_state FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].verification_state).toBe("pending");
     await run("UPDATE sport_center.x904_user_commands SET state='failed' WHERE idempotency_key='CI-ADMIN-9811-INFLIGHT'");
     const approved=await request.post(url).set("Authorization",`Bearer ${token}`)
-      .send({identityChecked:true,physicalCardHandedOver:true});
+      .send({identityChecked:true,physicalCardHandedOver:true,...await visReview(id)});
     expect(approved.status).toBe(200);
     expect(approved.body).toMatchObject({success:true,accessId,cardCode:"VIS001",accessState:"pending"});
     expect((await run("SELECT verification_state FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].verification_state).toBe("verified");
@@ -301,7 +307,7 @@ test("ADMIN LAPANGAN HTTP: actual VIS handover rejects invalid requests and rele
     expect(handover).toHaveLength(1);
     expect(handover[0]).toMatchObject({state:"collected",card_code:"VIS001",funds_reference:"ADMINVIS-HANDOVER-9811"});
     const replay=await request.post(url).set("Authorization",`Bearer ${token}`)
-      .send({identityChecked:true,physicalCardHandedOver:true});
+      .send({identityChecked:true,physicalCardHandedOver:true,...await visReview(id)});
     expect(replay.status).toBe(409); // no second handover
     // The route commits only the handover. The asynchronously woken worker
     // must finish exactly once, without attributing a physical ACK to HTTP.
@@ -313,7 +319,7 @@ test("ADMIN LAPANGAN HTTP: actual VIS handover rejects invalid requests and rele
     expect((await run("SELECT activated_at FROM sport_center.x904_nonmember_daily_access WHERE access_id=$1",[accessId])).rows[0].activated_at).toBeNull();
   } else {
     const closed=await request.post(url).set("Authorization",`Bearer ${token}`)
-      .send({identityChecked:true,physicalCardHandedOver:true});
+      .send({identityChecked:true,physicalCardHandedOver:true,...await visReview(id)});
     expect(closed.status).toBe(409);
   }
 });
@@ -470,7 +476,7 @@ test("ADMIN LAPANGAN HTTP: physical VIS return requires matching X904 suspend AC
   expect(preview.status).toBe(200);
   expect(preview.body.cards).not.toContain("VIS001");
   const handoverBlocked = await request.post("/api/bookings/9877/x904-admin-card-handover")
-    .set("Authorization",`Bearer ${token}`).send({identityChecked:true,physicalCardHandedOver:true});
+    .set("Authorization",`Bearer ${token}`).send({identityChecked:true,physicalCardHandedOver:true,...await visReview(9877)});
   expect(handoverBlocked.status).toBe(409);
   // A verified successor is NOT the safe pending exception.
   await run("UPDATE sport_center.x904_nonmember_daily_access SET verification_state='verified' WHERE booking_id=9877");
@@ -491,8 +497,56 @@ test("ADMIN LAPANGAN HTTP: physical VIS return requires matching X904 suspend AC
   const stillHeld = await request.get("/api/bookings/x904-admin-card/availability").set("Authorization",`Bearer ${token}`);
   expect(stillHeld.status).toBe(200);
   expect(stillHeld.body.cards).not.toContain("VIS001"); // new pending owner, not a third booking
+  // Replace the still-pending paid successor's card without touching its payment.
+  await run("INSERT INTO sport_center.gym_x904_lan_users VALUES('TDBD234200545','11',11,'VIS 005',0)");
+  await run(`INSERT INTO sport_center.gym_x904_access_snapshots(device_serial,observed_at,user_count,users)
+    VALUES('TDBD234200545',now(),2,'[{"pin":"78","name":"VIS 001","role":0,"group":2,"enabled":true},{"pin":"11","name":"VIS 005","role":0,"group":2,"enabled":true}]'::jsonb)`);
+  const review = await visReview(9877);
+  const replacementUrl="/api/bookings/9877/x904-admin-card-reassign";
+  const reassignment={...review,newCardCode:"VIS005",physicalCardNotHandedOver:true};
+  const deniedReassignment = await request.post(replacementUrl).send(reassignment);
+  expect([401,403]).toContain(deniedReassignment.status);
+  const missingAttestation = await request.post(replacementUrl).set("Authorization",`Bearer ${token}`)
+    .send({...reassignment,physicalCardNotHandedOver:false});
+  expect(missingAttestation.status).toBe(400);
+  const notAvailable = await request.post(replacementUrl).set("Authorization",`Bearer ${token}`)
+    .send({...reassignment,newCardCode:"VIS006"});
+  expect(notAvailable.status).toBe(409);
+  // A mandatory audit failure must roll back the identity change.
+  await run("ALTER TABLE sport_center.audit_logs ADD CONSTRAINT ci_reject_vis_audit CHECK (action<>'GYM_ADMIN_BOOKING_VIS_REASSIGNED')");
+  const auditFailure = await request.post(replacementUrl).set("Authorization",`Bearer ${token}`).send(reassignment);
+  expect(auditFailure.status).toBe(503);
+  expect(await visReview(9877)).toEqual(review);
+  await run("ALTER TABLE sport_center.audit_logs DROP CONSTRAINT ci_reject_vis_audit");
+  // Two simultaneous operators cannot both commit the same reassignment.
+  const concurrent=await Promise.all([
+    request.post(replacementUrl).set("Authorization",`Bearer ${token}`).send(reassignment),
+    request.post(replacementUrl).set("Authorization",`Bearer ${token}`).send(reassignment),
+  ]);
+  expect(concurrent.map(response=>response.status).sort()).toEqual([200,409]);
+  const replaced=concurrent.find(response=>response.status===200)!;
+  expect(replaced.body).toMatchObject({success:true,cardCode:"VIS005"});
+  const moved=(await run("SELECT access_id,identity_label,user_pin,device_uid,payment_id,verification_state,access_state,activated_at FROM sport_center.x904_nonmember_daily_access WHERE booking_id=9877")).rows[0];
+  expect(moved).toMatchObject({access_id:successor.access_id,identity_label:"VIS005",user_pin:"11",device_uid:11,payment_id:9877,verification_state:"pending",access_state:"pending",activated_at:null});
+  expect((await run("SELECT status FROM sport_center.sport_payments WHERE id=9877")).rows[0].status).toBe("confirmed");
+  const audits=(await run("SELECT action,entity_id FROM sport_center.audit_logs WHERE action='GYM_ADMIN_BOOKING_VIS_REASSIGNED' AND entity_id=9877")).rows;
+  expect(audits).toHaveLength(1);
+  // Old-card attestations and old replacement requests must fail after the grant revision changes.
+  const stale = await request.post("/api/bookings/9877/x904-admin-card-handover")
+    .set("Authorization",`Bearer ${token}`).send({ ...review,identityChecked:true,physicalCardHandedOver:true});
+  expect(stale.status).toBe(409);
+  expect(stale.body.code).toBe("stale_card_review");
+  const revisionOnly = await request.post("/api/bookings/9877/x904-admin-card-handover")
+    .set("Authorization",`Bearer ${token}`).send({...review,expectedCardCode:"VIS005",identityChecked:true,physicalCardHandedOver:true});
+  expect(revisionOnly.status).toBe(409);
+  expect(revisionOnly.body.code).toBe("stale_card_review");
+  const staleReplace = await request.post(replacementUrl).set("Authorization",`Bearer ${token}`).send(reassignment);
+  expect(staleReplace.status).toBe(409);
+  expect(staleReplace.body.code).toBe("stale_card_review");
+  expect((await run("SELECT count(*)::int n FROM sport_center.x904_user_commands WHERE payload->>'accessId'=$1",[String(successor.access_id)])).rows[0].n).toBe(0);
+  expect((await run("SELECT count(*)::int n FROM sport_center.gym_vis_card_reservations WHERE booking_id=9877")).rows[0].n).toBe(0);
   // Clean only the newly-created isolated fixture to avoid contaminating later tests.
-  await run("DELETE FROM sport_center.x904_nonmember_daily_access WHERE booking_id=9877; DELETE FROM sport_center.sport_payments WHERE id=9877; DELETE FROM sport_center.sport_bookings WHERE id=9877");
+  await run("DELETE FROM sport_center.audit_logs WHERE entity_id=9877; DELETE FROM sport_center.x904_nonmember_daily_access WHERE booking_id=9877; DELETE FROM sport_center.sport_payments WHERE id=9877; DELETE FROM sport_center.sport_bookings WHERE id=9877; DELETE FROM sport_center.gym_x904_lan_users WHERE user_pin='11' AND device_uid=11");
 });
 
 
