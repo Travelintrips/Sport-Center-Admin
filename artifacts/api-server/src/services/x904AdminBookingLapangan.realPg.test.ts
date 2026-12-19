@@ -514,7 +514,13 @@ test("ADMIN LAPANGAN HTTP: physical VIS return requires matching X904 suspend AC
   await run("UPDATE sport_center.x904_nonmember_daily_access SET verification_state='verified' WHERE booking_id=9877");
   const verifiedBlocked = await request.post(url).set("Authorization",`Bearer ${token}`).send({physicalCardReturned:true});
   expect(verifiedBlocked.status).toBe(409);
-  await run("UPDATE sport_center.x904_nonmember_daily_access SET verification_state='pending' WHERE booking_id=9877");
+  await run("UPDATE sport_center.x904_nonmember_daily_access SET verification_state='pending',access_state='review_required' WHERE booking_id=9877");
+  // A quarantined successor must not be treated like the never-authorized pending exception.
+  const reviewBlocked = await request.post(url).set("Authorization",`Bearer ${token}`).send({physicalCardReturned:true});
+  expect(reviewBlocked.status).toBe(409);
+  expect(reviewBlocked.body.code).toBe("another_access_is_live");
+  expect((await run("SELECT state FROM sport_center.gym_vis_card_reservations WHERE booking_id=9811")).rows[0].state).toBe("collected");
+  await run("UPDATE sport_center.x904_nonmember_daily_access SET access_state='pending' WHERE booking_id=9877");
   const returned=await request.post(url).set("Authorization",`Bearer ${token}`).send({physicalCardReturned:true});
   expect(returned.status).toBe(200);
   expect(returned.body).toMatchObject({success:true,cardCode:"VIS001",state:"returned"});
