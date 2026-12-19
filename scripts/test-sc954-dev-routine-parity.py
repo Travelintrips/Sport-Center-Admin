@@ -94,6 +94,10 @@ def export_definitions(project, directory):
 
 def build_fixture(directory):
     sql = (directory / FILES[0]).read_text()
+    # Match the live text columns at fixture creation, before any trigger depends on them.
+    if sql.count("expected_settlement_date date,") != 2:
+        raise RuntimeError("FIXTURE_SETTLEMENT_DATE_TYPE_ANCHOR_MISMATCH")
+    sql = sql.replace("expected_settlement_date date,", "expected_settlement_date text,")
     substitutions = {
         r"\ir patch_posted_accounting_metadata_correction.sql": r"\ir .sc954-live-guard_posted_accounting_journal.sql",
         r"\ir patch_internal_payment_journal_metadata_sync.sql": r"\ir .sc954-live-sync_payment_accounting_journal.sql" + """
