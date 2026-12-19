@@ -4,7 +4,7 @@ import { wakeX904CollectedVisAfterHandover } from "../services/x904VisFastWake";
 import { autoReserveVisAfterFundsVerified, VisReservationError } from "../services/x904GymVisitorCardReservations";
 import { normalizeX904VisitorName } from "../services/x904VisitorName";
 import { getConfirmedGymAccessOutcome } from "../services/x904PaidGymAccessOutcome";
-import { db, auditLogsTable, bookingsTable, bookingCancellationsTable, facilitiesTable, blockedSchedulesTable, paymentsTable, membershipPaymentsTable, paymentAllocationsTable, promosTable, discountSettingsTable, apMembersTable, bookingHistoryTable, usersTable, verificationLogsTable, companyUsersTable, bookingGroupsTable, settingsTable, waActionTokensTable, waNotifLogsTable, paylabsSettingsTable, bankMutationsTable, companyInvoicesTable, companyInvoiceItemsTable } from "@workspace/db";
+import { db, auditLogsTable, bookingsTable, bookingCancellationsTable, facilitiesTable, blockedSchedulesTable, paymentsTable, membershipPaymentsTable, paymentAllocationsTable, promosTable, discountSettingsTable, apMembersTable, bookingHistoryTable, usersTable, verificationLogsTable, companyUsersTable, bookingGroupsTable, settingsTable, waActionTokensTable, waNotifLogsTable, paylabsSettingsTable, bankMutationsTable, bankReconciliationMatchesTable, companyInvoicesTable, companyInvoiceItemsTable } from "@workspace/db";
 import { eq, and, sql, or, ilike, desc, inArray, gte } from "drizzle-orm";
 import { adminMiddleware, authMiddleware, verifyToken } from "../lib/auth";
 import { DEV_DATE_CORRECTION_QA, devDateCorrectionQaEnabled, isDevDateCorrectionQaBooking, isDevDateCorrectionQaBody } from "../lib/devStagingSafety";
@@ -43,6 +43,7 @@ import { generateBookingOrderNumber } from "../lib/orderNumber";
 import { syncBookingGroupTotal } from "../lib/groupTotals";
 import { hasAdminCartOverlap, adminCartLockKeys } from "../lib/adminMultiFacilityCart";
 import { evaluateBookingCancellation } from "../lib/bookingCancellationPolicy";
+import { paymentDateCorrectionBlocker } from "../lib/paymentDateCorrectionPolicy";
 import {
   FINAL_BANK_MATCH_STATUSES,
   getReconciledPaymentIds,
@@ -5278,6 +5279,63 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
         throw new Error("PAYMENT_NOT_FOUND");
       }
 
+      // Resolve and lock the exact canonical receipt before any date writes.
+      // The separately gated synthetic QA path above already requires an
+      // unallocated, unsettled fixture and never requests bank candidate resync.
+      if (paymentDate !== undefined && payment && !qaDateCorrection) {
+        const [lockedPayment] = await tx.select().from(paymentsTable)
+          .where(and(eq(paymentsTable.id, payment.id), eq(paymentsTable.bookingId, id)))
+          .for("update");
+        if (!lockedPayment) throw new Error("PAYMENT_DATE_CORRECTION_IDENTITY_CHANGED");
+        payment = lockedPayment;
+
+        const activeAllocation = await tx.execute(sql`
+          SELECT 1 FROM sport_center.payment_settlement_items
+          WHERE payment_id = ${payment.id} AND item_status = 'active'
+          LIMIT 1
+        `);
+        const settlementState = {
+          paymentId: payment.id,
+          settlementStatus: payment.settlementStatus,
+          activeAllocation: activeAllocation.rows.length > 0,
+        };
+        if (paymentDateCorrectionBlocker(settlementState)) {
+          throw new Error("PAYMENT_DATE_CORRECTION_LOCKED");
+        }
+
+        // Mirror the resync boundary before committing payment dates. Also
+        // inspect order-only evidence, which may be a final imported bank row.
+        const stableKey = `SC-PAY-${payment.id}`;
+        const legacyKey = `SC-${before.orderNumber}`;
+        const bankRows = await tx.select().from(bankMutationsTable)
+          .where(or(
+            eq(bankMutationsTable.matchedPaymentId, payment.id),
+            eq(bankMutationsTable.matchedOrderId, id),
+            eq(bankMutationsTable.mutationKey, stableKey),
+            eq(bankMutationsTable.mutationKey, legacyKey),
+          ))
+          .orderBy(bankMutationsTable.id)
+          .for("update");
+        const approvedMatches = bankRows.length > 0
+          ? await tx.select({ mutationId: bankReconciliationMatchesTable.mutationId })
+              .from(bankReconciliationMatchesTable)
+              .where(and(
+                inArray(bankReconciliationMatchesTable.mutationId, bankRows.map((row) => row.id)),
+                eq(bankReconciliationMatchesTable.status, "approved"),
+              ))
+          : [];
+        const blocker = paymentDateCorrectionBlocker({
+          ...settlementState,
+          bankRows,
+          approvedMutationIds: new Set(approvedMatches.map((row) => row.mutationId)),
+          candidateKeys: [stableKey, legacyKey],
+        });
+        if (blocker === "bank_ambiguous") {
+          throw new Error("PAYMENT_DATE_CORRECTION_AMBIGUOUS");
+        }
+        if (blocker) throw new Error("PAYMENT_DATE_CORRECTION_LOCKED");
+      }
+
       if (paymentDate !== undefined) {
         // TEMPORARY CORRECTION MODE: during the approved historical correction
         // window, allow this admin transaction to update the canonical payment
@@ -5478,6 +5536,20 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
     }
     if (String(err?.message) === "PAYMENT_NOT_FOUND") {
       res.status(400).json({ error: "Booking ini belum memiliki pembayaran yang dapat dikoreksi" });
+      return;
+    }
+    if (String(err?.message) === "PAYMENT_DATE_CORRECTION_LOCKED") {
+      res.status(423).json({
+        code: "RECONCILIATION_LOCKED",
+        error: "Tanggal pembayaran tidak diubah. Pembayaran sudah dialokasikan ke settlement atau bukti rekonsiliasi terkunci. Gunakan prosedur koreksi settlement resmi.",
+      });
+      return;
+    }
+    if (["PAYMENT_DATE_CORRECTION_AMBIGUOUS", "PAYMENT_DATE_CORRECTION_IDENTITY_CHANGED"].includes(String(err?.message))) {
+      res.status(409).json({
+        code: "RECONCILIATION_AMBIGUOUS",
+        error: "Tanggal pembayaran tidak diubah. Identitas pembayaran atau mutation bank terkait tidak dapat dipastikan.",
+      });
       return;
     }
     if (String(err?.message) === "PAYMENT_DATE_INVALID") {
