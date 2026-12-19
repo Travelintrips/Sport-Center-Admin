@@ -165,4 +165,31 @@ describe("Admin Lapangan direct Gym booking: payment -> PIN/VIS -> X904 -> suspe
     expect(worker).toContain("Number(a.payment_amount) >= Number(a.amount_due)");
     expect(worker).toContain("Number(a.confirmed_payment_count) === 1");
   });
+
+  test("WA approval cannot overwrite a changed booking and history shares its transaction", () => {
+    const start = adminDetail.indexOf('router.post("/admin/wa-bookings/:orderNumber/approve"');
+    const end = adminDetail.indexOf('router.post("/admin/wa-bookings/:orderNumber/reject"', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const section = adminDetail.slice(start, end);
+    expect(section).toContain("const approved = await db.transaction");
+    expect(section).toContain('eq(bookingsTable.status, "waiting_admin_approval")');
+    expect(section).toContain("if (changed.length !== 1) return false");
+    expect(section).toContain("await tx.insert(bookingHistoryTable)");
+    expect(section.indexOf("if (!approved)")).toBeLessThan(section.indexOf("await createWaToken"));
+  });
+
+  test("paid public VIS retries only the transient reservation failure without repeating payment", () => {
+    const payments = readFileSync(join(process.cwd(), "src/routes/payments.ts"), "utf8");
+    const start = payments.indexOf("async function reserveVisitorCardAfterPaymentConfirmation(");
+    const end = payments.indexOf("async function postPaymentAccountingProjection(", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const section = payments.slice(start, end);
+    expect(section).toContain('error.code !== "vis_reservation_failed"');
+    expect(section.match(/reserveVisAfterAdminPaymentConfirmation\(reservationInput\)/g)).toHaveLength(2);
+    expect(section).toContain("paymentId: Number(payment.id)");
+    expect(section).not.toMatch(/(?:db|tx)\.(?:update|insert)\(paymentsTable\)/);
+    expect(section).toContain('return { status: "needs_review", code }');
+  });
 });
