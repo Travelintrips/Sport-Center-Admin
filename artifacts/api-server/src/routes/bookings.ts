@@ -2070,6 +2070,14 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
       await tx.execute(sql`SELECT pg_advisory_xact_lock(90400661)`);
       // Coordinate with the X904 paid-grant worker and card return path.
       await tx.execute(sql`SELECT pg_advisory_xact_lock(904212)`);
+      // Lock the booking first, then every receipt in a stable order. A new
+      // receipt referencing this booking cannot pass the FK key-share lock
+      // while the booking is locked. Re-read status after concurrent writers.
+      const bookingLock = await tx.execute(sql`SELECT id FROM sport_center.sport_bookings
+        WHERE id=${bookingId} AND source='admin' FOR UPDATE`);
+      if (bookingLock.rows.length !== 1) return { reason: "grant_missing" };
+      await tx.execute(sql`SELECT id FROM sport_center.sport_payments
+        WHERE booking_id=${bookingId} ORDER BY id FOR UPDATE`);
       const found = await tx.execute(sql`SELECT a.access_id,a.xmin::text AS grant_revision,a.identity_label,a.user_pin,a.device_uid,a.verified_name,
           a.payment_id,a.confirmed_at,a.expires_at,a.verification_state,a.access_state,a.activated_at,
           b.booking_date,b.source,b.status::text AS booking_status,
@@ -2079,7 +2087,7 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
         JOIN sport_center.sport_bookings b ON b.id=a.booking_id
         JOIN sport_center.sport_payments p ON p.id=a.payment_id AND p.booking_id=b.id
         WHERE a.booking_id=${bookingId} AND a.device_serial='TDBD234200545'
-          AND a.identity_type='card' AND b.source='admin' FOR UPDATE OF a`);
+          AND a.identity_type='card' AND b.source='admin' FOR UPDATE OF a,b,p`);
       if (found.rows.length !== 1) return { reason: "grant_missing" };
       const row = found.rows[0] as any;
       if (String(row.identity_label) !== expectedCardCode ||
