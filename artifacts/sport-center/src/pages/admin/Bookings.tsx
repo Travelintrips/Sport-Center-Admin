@@ -1928,6 +1928,19 @@ function BookingDetailDrawer({
     }),
   });
 
+  const refreshAdminVisAfterConflict = async () => {
+    // A rejected or interrupted request is not proof of the current card state.
+    // Require a fresh operator attestation even if the grant revision is unchanged.
+    setAdminVisIdentityReview(""); setAdminVisPhysicalReview("");
+    setAdminVisReplacement(""); setAdminVisNotHandedReview("");
+    setVisPhysicalReturned(false);
+    await Promise.all([
+      paymentQueryClient.invalidateQueries({queryKey: ["admin-gym-guest-detail", booking.orderNumber]}),
+      paymentQueryClient.invalidateQueries({queryKey: ["admin-gym-paid-access", Number(booking.id)]}),
+      paymentQueryClient.invalidateQueries({queryKey: ["admin-vis-card-availability"]}),
+    ]);
+  };
+
   const reassignAdminGymVisMutation = useMutation({
     mutationFn: async () => {
       if (!canReassignAdminVis || !adminVisReviewKey || adminVisNotHandedReview !== adminVisReviewKey ||
@@ -1958,8 +1971,11 @@ function BookingDetailDrawer({
       paymentToast.toast({title: `Kartu diganti ke ${result?.cardCode ?? "VIS"}`,
         description: "Pembayaran tetap sama. Periksa identitas dan serahkan kartu baru sebelum konfirmasi."});
     },
-    onError: (error: any) => paymentToast.toast({title: "Penggantian VIS ditahan",
-      description: String(error?.message ?? error), variant: "destructive"}),
+    onError: async (error: any) => {
+      paymentToast.toast({title: "Penggantian VIS ditahan",
+        description: String(error?.message ?? error), variant: "destructive"});
+      await refreshAdminVisAfterConflict();
+    },
   });
 
   const handoverAdminGymVisMutation = useMutation({
@@ -1991,8 +2007,11 @@ function BookingDetailDrawer({
       paymentToast.toast({ title: "Serah-terima VIS Admin Lapangan dicatat",
         description: "Menunggu aktivasi worker dan bukti ACK/read-back X904; belum berarti pintu terbuka." });
     },
-    onError: (error: any) => paymentToast.toast({ title: "Serah-terima VIS ditolak",
-      description: String(error?.message ?? error), variant: "destructive" }),
+    onError: async (error: any) => {
+      paymentToast.toast({ title: "Serah-terima VIS ditolak",
+        description: String(error?.message ?? error), variant: "destructive" });
+      await refreshAdminVisAfterConflict();
+    },
   });
 
   const returnAdminGymVisMutation = useMutation({
@@ -2016,8 +2035,11 @@ function BookingDetailDrawer({
       paymentToast.toast({ title: `${result?.cardCode ?? "VIS"} kembali ke inventaris`,
         description: "Kartu fisik dicatat kembali setelah status aman pada mesin X904 terbukti." });
     },
-    onError: (error: any) => paymentToast.toast({ title: "Pengembalian VIS ditahan",
-      description: String(error?.message ?? error), variant: "destructive" }),
+    onError: async (error: any) => {
+      paymentToast.toast({ title: "Pengembalian VIS ditahan",
+        description: String(error?.message ?? error), variant: "destructive" });
+      await refreshAdminVisAfterConflict();
+    },
   });
 
   const handoverGymVisMutation = useMutation({
