@@ -1,0 +1,39 @@
+name: Sport Center six-path Gym acceptance
+on:
+  pull_request:
+    branches: [qa/vis-custody-base-3cdcd38]
+permissions:
+  contents: read
+jobs:
+  gym-lifecycle:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        cycle: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Prepare isolated acceptance build
+        shell: pwsh
+        run: |
+          pnpm exec tsc --build
+          if ($LASTEXITCODE -ne 0) { throw "Library build failed" }
+          $env:VITE_API_BASE_URL = '/api'
+          $env:VITE_SC_BOOKING_QA = 'true'
+          $env:BASE_PATH = '/'
+          pnpm --filter @workspace/sport-center exec vite build --mode test
+          if ($LASTEXITCODE -ne 0) { throw "Frontend build failed" }
+      - name: Run six booking paths against disposable PostgreSQL
+        shell: pwsh
+        run: |
+          node scripts/sc934-mandiri-local.cjs
+          if ($LASTEXITCODE -ne 0) { throw "Six-path acceptance failed" }
