@@ -1,0 +1,63 @@
+name: Settlement schedule provenance isolated
+on:
+  pull_request:
+    paths:
+      - 'scripts/patch-settlement-schedule-provenance-954.sql'
+      - 'scripts/test-settlement-schedule-provenance-954.sql'
+      - 'scripts/patch_resolve_function.sql'
+      - 'scripts/patch-membership-date-preserve-capture-954.sql'
+      - 'scripts/test-membership-date-preserve-capture-954.sql'
+      - 'scripts/test-qa-sc0278-preserve-canonical-provider.sql'
+      - 'scripts/patch-settlement-worker-correction-lock-954.sql'
+      - 'scripts/test-settlement-worker-correction-lock-954.sql'
+      - 'scripts/test-settlement-worker-correction-lock-954.py'
+      - '.github/workflows/sc954-settlement-schedule-isolated.yml'
+permissions:
+  contents: read
+jobs:
+  resolver-isolated:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: fixture_only
+          POSTGRES_DB: sc954_schedule_isolated
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d sc954_schedule_isolated"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run isolated resolver fixture
+        env:
+          PGPASSWORD: fixture_only
+        run: psql -X -w -h 127.0.0.1 -p 5432 -U postgres -d sc954_schedule_isolated -f scripts/test-settlement-schedule-provenance-954.sql
+      - name: Extract reviewed repository membership baseline and run isolated fixture
+        env:
+          PGPASSWORD: fixture_only
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('scripts/test-qa-sc0278-preserve-canonical-provider.sql').read_text()
+          start = source.index('CREATE OR REPLACE FUNCTION sport_center.sync_membership_payment_to_canonical()')
+          first = source.index('$function$', start)
+          end = source.index('$function$', first + len('$function$')) + len('$function$')
+          Path('scripts/.sc954-membership-baseline.sql').write_text(source[start:end] + ';\n')
+          PY
+          psql -X -w -h 127.0.0.1 -p 5432 -U postgres -d sc954_schedule_isolated -f scripts/test-membership-date-preserve-capture-954.sql
+      - name: Valid QRIS capture and threshold-zero QRIS capture
+        env:
+          PGPASSWORD: fixture_only
+        run: |
+          psql -X -w -h 127.0.0.1 -p 5432 -U postgres -d sc954_schedule_isolated -v sc954_qris=1 -f scripts/test-membership-date-preserve-capture-954.sql
+          psql -X -w -h 127.0.0.1 -p 5432 -U postgres -d sc954_schedule_isolated -v sc954_qris=1 -v sc954_qris_small=1 -f scripts/test-membership-date-preserve-capture-954.sql
+      - name: Two-session correction vs settlement allocation lock regression
+        env:
+          PGPASSWORD: fixture_only
+        run: |
+          psql -X -w -h 127.0.0.1 -p 5432 -U postgres -d sc954_schedule_isolated -f scripts/test-settlement-worker-correction-lock-954.sql
+          python3 scripts/test-settlement-worker-correction-lock-954.py
