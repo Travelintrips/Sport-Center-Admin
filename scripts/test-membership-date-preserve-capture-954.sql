@@ -1,0 +1,121 @@
+\set ON_ERROR_STOP on
+BEGIN;
+DO $guard$ BEGIN
+ IF current_database() <> 'sc954_schedule_isolated' OR to_regnamespace('sport_center') IS NOT NULL
+    OR to_regclass('public.company_bank_accounts') IS NOT NULL
+ THEN RAISE EXCEPTION 'DISPOSABLE_DATABASE_REQUIRED'; END IF;
+END $guard$;
+CREATE SCHEMA sport_center;
+CREATE TABLE sport_center.sport_bookings (
+ id integer PRIMARY KEY, facility_id integer, membership_id integer, membership_payment_id integer,
+ group_ref text, company_invoice_id integer, status text, paid_at timestamptz
+);
+CREATE TABLE sport_center.facility_company_mappings(facility_id integer, company_id integer,is_active boolean,approval_status text);
+CREATE TABLE sport_center.payment_settlement_configs (
+ id integer PRIMARY KEY, company_id integer,provider_code text,bank_account_id text,rule_version text,
+ settlement_delay_business_days integer,mdr_rate numeric,fixed_provider_fee numeric,is_active boolean,
+ source text,effective_from date,effective_until date
+);
+CREATE TABLE sport_center.sport_membership_payments (
+ id integer PRIMARY KEY,membership_id integer,status text,payment_method text,amount numeric,payment_date text,
+ confirmed_at timestamptz,submitted_at timestamptz,created_at timestamptz,updated_at timestamptz
+);
+CREATE TABLE sport_center.sport_payments (
+ id integer PRIMARY KEY,booking_id integer,source_membership_payment_id integer,company_id integer,
+ status text,settlement_status text,payment_provider text,provider_id text,provider_name text,bank_account_id text,
+ amount numeric,payment_method text,paid_at timestamptz,confirmed_at timestamptz,created_at timestamptz,
+ mdr_rate numeric,mdr_amount numeric,net_amount numeric,settlement_rule_version text,expected_settlement_date date,provider_metadata jsonb
+);
+CREATE TABLE sport_center.payment_settlement_items(payment_id integer,item_status text);
+CREATE TABLE public.company_bank_accounts(id integer,company_id integer,account_number text,is_active boolean);
+CREATE TABLE sport_center.payment_business_calendar(calendar_date date,is_business_day boolean);
+INSERT INTO sport_center.sport_bookings VALUES (1,1,1,1,NULL,NULL,'confirmed','2026-01-27 12:00+07');
+INSERT INTO sport_center.facility_company_mappings VALUES(1,1,true,'OWNER_APPROVED');
+INSERT INTO public.company_bank_accounts VALUES(1,1,'synthetic-bank',true);
+INSERT INTO sport_center.payment_settlement_configs VALUES
+ (1,1,'fixture_provider','synthetic-bank','fixture-old',1,0.003,0,true,'OWNER_APPROVED','2026-01-01','2026-02-01'),
+ (2,1,'fixture_provider','synthetic-bank','fixture-new',1,0.007,0,true,'OWNER_APPROVED','2026-02-01',NULL),
+ (3,1,'other_provider','other-bank','other',1,0.002,0,true,'OWNER_APPROVED','2026-01-01',NULL);
+INSERT INTO sport_center.sport_membership_payments VALUES
+ (1,1,'confirmed','transfer',10000,'2026-01-27','2026-01-27 12:00+07','2026-01-27 12:00+07','2026-01-27 12:00+07','2026-01-27 12:00+07');
+INSERT INTO sport_center.sport_payments VALUES
+ (1,1,1,1,'confirmed','unsettled','fixture_provider','fixture-id','Fixture provider','synthetic-bank',10000,'transfer',
+ '2026-01-27 12:00+07','2026-01-27 12:00+07','2026-01-27 12:00+07',0.003,0,10000,'fixture-old','2026-01-28',
+ '{"settlement_config_id":1,"capture_marker":"unchanged"}');
+-- This extracted baseline is already checked into the repository as a fixture.
+\ir .sc954-membership-baseline.sql
+\ir patch_resolve_function.sql
+SELECT set_config('sport_center.reviewed_schedule_resolver_md5',
+ md5(pg_get_functiondef('sport_center.resolve_and_persist_payment_metadata(integer)'::regprocedure)),true);
+\ir patch-settlement-schedule-provenance-954.sql
+SELECT set_config('sport_center.reviewed_membership_mirror_md5',
+ md5(pg_get_functiondef('sport_center.sync_membership_payment_to_canonical()'::regprocedure)),true);
+\ir patch-membership-date-preserve-capture-954.sql
+-- Actual checked-in membership and resolver functions; this adapter stands
+-- in for the deployed public/accounting trigger, which is a separate gate.
+CREATE FUNCTION sport_center.fixture_on_receipt_date_change() RETURNS trigger LANGUAGE plpgsql AS $fn$
+BEGIN
+ PERFORM * FROM sport_center.resolve_and_persist_payment_metadata(NEW.id);
+ RETURN NEW;
+END $fn$;
+CREATE TRIGGER fixture_receipt_date AFTER UPDATE OF paid_at,confirmed_at ON sport_center.sport_payments
+ FOR EACH ROW EXECUTE FUNCTION sport_center.fixture_on_receipt_date_change();
+CREATE TRIGGER fixture_membership AFTER UPDATE ON sport_center.sport_membership_payments
+ FOR EACH ROW EXECUTE FUNCTION sport_center.sync_membership_payment_to_canonical();
+
+DO $tests$
+DECLARE target date; original jsonb; snap jsonb; member_snap jsonb; booking_snap jsonb;
+BEGIN
+ SELECT to_jsonb(p)-ARRAY['paid_at','confirmed_at','settlement_rule_version','expected_settlement_date','provider_metadata']
+ INTO original FROM sport_center.sport_payments p WHERE id=1;
+ PERFORM set_config('sport_center.allow_posted_payment_metadata_correction','on',true);
+ FOREACH target IN ARRAY ARRAY[DATE '2026-02-03',DATE '2026-02-03',DATE '2026-01-27'] LOOP
+  UPDATE sport_center.sport_bookings SET paid_at=(target::text||' 12:00+07')::timestamptz WHERE id=1;
+  UPDATE sport_center.sport_payments SET paid_at=(target::text||' 12:00+07')::timestamptz,confirmed_at=(target::text||' 12:00+07')::timestamptz WHERE id=1;
+  UPDATE sport_center.sport_membership_payments SET payment_date=target::text,confirmed_at=(target::text||' 12:00+07')::timestamptz,updated_at=now() WHERE id=1;
+  IF (SELECT to_jsonb(p)-ARRAY['paid_at','confirmed_at','settlement_rule_version','expected_settlement_date','provider_metadata'] FROM sport_center.sport_payments p WHERE id=1) IS DISTINCT FROM original
+   OR NOT EXISTS (SELECT 1 FROM sport_center.sport_payments p WHERE id=1
+     AND p.provider_metadata-'settlement_schedule'='{"settlement_config_id":1,"capture_marker":"unchanged"}'::jsonb
+     AND p.provider_metadata->'settlement_schedule'->>'config_id'=CASE WHEN target>=DATE '2026-02-01' THEN '2' ELSE '1' END)
+   OR (SELECT count(*) FROM sport_center.sport_payments)<>1 THEN RAISE EXCEPTION 'MEMBERSHIP_CAPTURE_CHANGED'; END IF;
+ END LOOP;
+ SELECT to_jsonb(p) INTO snap FROM sport_center.sport_payments p WHERE id=1;
+ SELECT to_jsonb(m) INTO member_snap FROM sport_center.sport_membership_payments m WHERE id=1;
+ SELECT to_jsonb(b) INTO booking_snap FROM sport_center.sport_bookings b WHERE id=1;
+
+ BEGIN
+  UPDATE sport_center.sport_membership_payments SET amount=20000 WHERE id=1;
+  RAISE EXCEPTION 'UNEXPECTED_AMOUNT_SUCCESS';
+ EXCEPTION WHEN raise_exception THEN
+  IF SQLERRM<>'MEMBERSHIP_DATE_CORRECTION_SCOPE' THEN RAISE; END IF;
+ END;
+ BEGIN
+  UPDATE sport_center.sport_membership_payments SET payment_date='2026-02-03',confirmed_at='2026-02-03 12:00+07' WHERE id=1;
+  RAISE EXCEPTION 'UNEXPECTED_UNALIGNED_SUCCESS';
+ EXCEPTION WHEN raise_exception THEN
+  IF SQLERRM<>'MEMBERSHIP_DATE_CORRECTION_RECEIPT_MISMATCH' THEN RAISE; END IF;
+ END;
+ INSERT INTO sport_center.payment_settlement_items VALUES (1,'active');
+ BEGIN
+  UPDATE sport_center.sport_bookings SET paid_at='2026-02-03 12:00+07' WHERE id=1;
+  UPDATE sport_center.sport_payments SET paid_at='2026-02-03 12:00+07',confirmed_at='2026-02-03 12:00+07' WHERE id=1;
+  UPDATE sport_center.sport_membership_payments SET payment_date='2026-02-03',confirmed_at='2026-02-03 12:00+07' WHERE id=1;
+  RAISE EXCEPTION 'UNEXPECTED_ACTIVE_SETTLEMENT_SUCCESS';
+ EXCEPTION WHEN raise_exception THEN
+  IF SQLERRM<>'MEMBERSHIP_DATE_CORRECTION_RECEIPT_MISMATCH' THEN RAISE; END IF;
+ END;
+ IF (SELECT to_jsonb(p) FROM sport_center.sport_payments p WHERE id=1) IS DISTINCT FROM snap
+    OR (SELECT to_jsonb(m) FROM sport_center.sport_membership_payments m WHERE id=1) IS DISTINCT FROM member_snap
+    OR (SELECT to_jsonb(b) FROM sport_center.sport_bookings b WHERE id=1) IS DISTINCT FROM booking_snap
+ THEN RAISE EXCEPTION 'MEMBERSHIP_FAILURE_ROLLBACK_MISMATCH'; END IF;
+ DELETE FROM sport_center.payment_settlement_items;
+ PERFORM set_config('sport_center.allow_posted_payment_metadata_correction','off',true);
+ BEGIN
+  UPDATE sport_center.sport_membership_payments SET updated_at=now() WHERE id=1;
+  RAISE EXCEPTION 'NORMAL_AMBIGUITY_ACCEPTED';
+ EXCEPTION WHEN raise_exception THEN
+  IF SQLERRM NOT LIKE 'MEMBERSHIP_PAYMENT_PROVIDER_UNRESOLVED:%' THEN RAISE; END IF;
+ END;
+END $tests$;
+ROLLBACK;
+\echo SC954_ISOLATED_MEMBERSHIP_CAPTURE_REGRESSION=PASS
