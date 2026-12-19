@@ -141,6 +141,19 @@ describe("Admin Lapangan direct Gym booking: payment -> PIN/VIS -> X904 -> suspe
     expect(adminUi).toContain("adminVisPhysicalReview !== adminVisReviewKey");
   });
 
+  test("handover revalidates full payment, unique PIN, membership and device history", () => {
+    const start=bookingRoute.indexOf('router.post("/bookings/:bookingId/x904-admin-card-handover"');
+    const end=bookingRoute.indexOf('router.post("/bookings/:bookingId/x904-vis-reserve"',start);
+    const section=bookingRoute.slice(start,end);
+    expect(section).toContain("Number(row.amount_due) <= 0");
+    expect(section).toContain("mappedCard.deviceUid");
+    expect(section).toContain("member_ownership_conflict");
+    expect(section).toContain("access_state IN ('pending','active','review_required')");
+    expect(section).toContain("grant_command_exists");
+    expect(section).toContain("WHERE u->>'pin'=");
+    expect(bookingRoute).toContain('throw new Error("VIS_RETURN_CONFLICT")');
+  });
+
   test("admin paid PIN and VIS cannot activate from partial or duplicate confirmation", () => {
     expect(worker).toContain("adminPaymentEligible");
     expect(worker).toContain("confirmed_payment_count");
