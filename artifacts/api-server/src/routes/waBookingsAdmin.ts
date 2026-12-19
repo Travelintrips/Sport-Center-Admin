@@ -371,21 +371,30 @@ router.post("/admin/wa-bookings/:orderNumber/approve", adminMiddleware, async (r
   const [settings] = await db.select().from(settingsTable).limit(1);
   const paymentDeadline = new Date(Date.now() + 24 * 60 * 60 * 1000);
 
-  await db.update(bookingsTable).set({
-    status: "pending_payment",
-    paymentDeadline,
-    approvedByAdminPhone: adminName,
-    approvedAt: new Date(),
-    updatedAt: new Date(),
-  }).where(eq(bookingsTable.id, booking.id));
-
-  await db.insert(bookingHistoryTable).values({
-    bookingId: booking.id,
-    fromStatus: "waiting_admin_approval",
-    toStatus: "pending_payment",
-    changedByName: adminName,
-    note: "Booking disetujui admin via BizPortal. Customer diminta melakukan pembayaran.",
+  const approved = await db.transaction(async tx => {
+    const changed = await tx.update(bookingsTable).set({
+      status: "pending_payment",
+      paymentDeadline,
+      approvedByAdminPhone: adminName,
+      approvedAt: new Date(),
+      updatedAt: new Date(),
+    }).where(and(eq(bookingsTable.id, booking.id),
+      eq(bookingsTable.status, "waiting_admin_approval")))
+      .returning({ id: bookingsTable.id });
+    if (changed.length !== 1) return false;
+    await tx.insert(bookingHistoryTable).values({
+      bookingId: booking.id,
+      fromStatus: "waiting_admin_approval",
+      toStatus: "pending_payment",
+      changedByName: adminName,
+      note: "Booking disetujui admin via BizPortal. Customer diminta melakukan pembayaran.",
+    });
+    return true;
   });
+  if (!approved) {
+    res.status(409).json({ error: "Status booking telah berubah. Muat ulang sebelum melanjutkan." });
+    return;
+  }
 
   const proofToken = await createWaToken(booking.id, "upload_proof", 7);
   const deadlineStr = paymentDeadline.toLocaleString("id-ID", { timeZone: "Asia/Jakarta", hour12: false });
