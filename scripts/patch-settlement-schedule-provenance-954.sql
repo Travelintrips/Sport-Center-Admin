@@ -10,8 +10,12 @@ DECLARE
                                 '       WHERE id = p_payment_id';
   unknown_anchor constant text := '                settlement_rule_version = NULL' || chr(10) ||
                                   '          WHERE id = p_payment_id';
-  known_replacement constant text := $sql$             settlement_rule_version = v_rule_version,
-             provider_metadata = jsonb_set(
+  known_replacement constant text := $sql$             settlement_rule_version = v_rule_version
+       WHERE id = p_payment_id;
+      -- Keep capture metadata out of the posted-journal sync UPDATE. The
+      -- canonical receipt remains locked by the resolver in this transaction.
+      UPDATE sport_center.sport_payments
+         SET provider_metadata = jsonb_set(
                COALESCE(v_payment.provider_metadata, '{}'::jsonb),
                '{settlement_schedule}',
                jsonb_build_object(
@@ -21,8 +25,10 @@ DECLARE
                  'expected_settlement_date', v_expected_settlement_date
                ), true)
        WHERE id = p_payment_id$sql$;
-  unknown_replacement constant text := $sql$                settlement_rule_version = NULL,
-                provider_metadata = CASE
+  unknown_replacement constant text := $sql$                settlement_rule_version = NULL
+          WHERE id = p_payment_id;
+         UPDATE sport_center.sport_payments
+            SET provider_metadata = CASE
                   WHEN jsonb_typeof(v_payment.provider_metadata) = 'object'
                   THEN v_payment.provider_metadata - 'settlement_schedule'
                   ELSE v_payment.provider_metadata
