@@ -594,6 +594,7 @@ test("ADMIN LAPANGAN HTTP: failed physical custody return rolls back unactivated
   const id=9878;
   const yesterday=new Date(Date.now()-86400000).toLocaleDateString("sv-SE",{timeZone:"Asia/Jakarta"});
   await installCurrentPaymentTrigger();
+  try {
   await run("INSERT INTO sport_center.gym_x904_lan_users VALUES('TDBD234200545','11',11,'VIS 005',0)");
   await run(`INSERT INTO sport_center.sport_bookings
     (id,booking_date,start_time,source,status,order_number,customer_name,grand_total,total_price)
@@ -610,8 +611,8 @@ test("ADMIN LAPANGAN HTTP: failed physical custody return rolls back unactivated
     VALUES(9878,9878,'TDBD234200545','VIS005','11',11,'collected','ADMINVIS-HANDOVER-9878','STAFF-HANDOVER-302',now()-interval '2 minutes')`);
   await addSnapshot(new Date(),"11","VIS 005",2);
   // Simulate a suppressed custody write; the preceding grant expiry must not commit.
-  await run(`CREATE FUNCTION sport_center.ci_block_vis_return() RETURNS trigger LANGUAGE plpgsql AS $
-    BEGIN IF OLD.booking_id=9878 AND NEW.state='returned' THEN RETURN NULL; END IF; RETURN NEW; END; $;
+  await run(`CREATE FUNCTION sport_center.ci_block_vis_return() RETURNS trigger LANGUAGE plpgsql AS
+    'BEGIN IF OLD.booking_id=9878 AND NEW.state=''returned'' THEN RETURN NULL; END IF; RETURN NEW; END;';
     CREATE TRIGGER ci_block_vis_return BEFORE UPDATE ON sport_center.gym_vis_card_reservations
       FOR EACH ROW EXECUTE FUNCTION sport_center.ci_block_vis_return()`);
   const failed=await request.post(`/api/bookings/${id}/x904-admin-card-return`)
@@ -624,7 +625,10 @@ test("ADMIN LAPANGAN HTTP: failed physical custody return rolls back unactivated
     .set("Authorization",`Bearer ${token}`).send({physicalCardReturned:true});
   expect(returned.status).toBe(200);
   expect((await run("SELECT access_state FROM sport_center.x904_nonmember_daily_access WHERE booking_id=9878")).rows[0].access_state).toBe("expired");
-  await run("DELETE FROM sport_center.audit_logs WHERE entity_id=9878; DELETE FROM sport_center.gym_vis_card_reservations WHERE booking_id=9878; DELETE FROM sport_center.x904_nonmember_daily_access WHERE booking_id=9878; DELETE FROM sport_center.sport_payments WHERE id=9878; DELETE FROM sport_center.sport_bookings WHERE id=9878; DELETE FROM sport_center.gym_x904_lan_users WHERE user_pin='11' AND device_uid=11");
+  } finally {
+    await run("DROP TRIGGER IF EXISTS ci_block_vis_return ON sport_center.gym_vis_card_reservations; DROP FUNCTION IF EXISTS sport_center.ci_block_vis_return()");
+    await run("DELETE FROM sport_center.audit_logs WHERE entity_id=9878; DELETE FROM sport_center.gym_vis_card_reservations WHERE booking_id=9878; DELETE FROM sport_center.x904_nonmember_daily_access WHERE booking_id=9878; DELETE FROM sport_center.sport_payments WHERE id=9878; DELETE FROM sport_center.sport_bookings WHERE id=9878; DELETE FROM sport_center.gym_x904_lan_users WHERE user_pin='11' AND device_uid=11");
+  }
 });
 
 test("ADMIN LAPANGAN PAYMENT GATE: partial and duplicate confirmed receipts cannot activate PIN", async () => {
