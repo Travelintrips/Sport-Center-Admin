@@ -96,6 +96,32 @@ describe("Admin Lapangan direct Gym booking: payment -> PIN/VIS -> X904 -> suspe
     expect(adminUi).toContain("Konfirmasi Pengembalian VIS");
   });
 
+  test("VIS custody is checked before and inside the locked new booking transaction", () => {
+    const custody = readFileSync(join(process.cwd(), "src/services/x904AdminVisCustody.ts"), "utf8");
+    const checkout = readFileSync(join(process.cwd(), "../sport-center/src/pages/admin/CheckoutForm.tsx"), "utf8");
+    expect(custody).toContain("r.state IN ('reserved','collected')");
+    expect(custody).toContain("a.access_state IN ('pending','active','review_required')");
+    expect(custody).toContain("s.observed_at<=now()");
+    expect(custody).toContain("cmd.state IN ('queued','claimed')");
+    expect(bookingRoute).toContain("if (card && !isHistoricalGymNonmember)");
+    expect(bookingRoute).toMatch(/pg_advisory_xact_lock\(90400661\)[\s\S]{0,200}pg_advisory_xact_lock\(904212\)[\s\S]{0,200}adminVisAvailableCardsSql\(\)/);
+    expect(bookingRoute).toContain("VIS_CARD_UNAVAILABLE");
+    expect(checkout).toContain("/api/bookings/x904-admin-card/availability");
+    expect(checkout).toContain(": availableVisCards).map");
+  });
+
+  test("only never-authorized direct-admin successor is excluded from old expired return blockers", () => {
+    const custody = readFileSync(join(process.cwd(), "src/services/x904AdminVisCustody.ts"), "utf8");
+    expect(custody).toContain("a.verification_state='pending'");
+    expect(custody).toContain("a.activated_at IS NULL");
+    expect(custody).toContain("next.source='admin'");
+    expect(custody).toContain("next_r.state IN ('reserved','collected')");
+    expect(custody).toContain("next_c.payload->>'accessId'=a.access_id::text");
+    expect(bookingRoute).toContain('expiredActivated: row.access_state === "expired" && row.activated_at != null');
+    expect(adminDetail).toContain("blocksAdminVisReturnSql");
+    expect(bookingRoute).toContain("suspend_ack_missing");
+  });
+
   test("admin paid PIN and VIS cannot activate from partial or duplicate confirmation", () => {
     expect(worker).toContain("adminPaymentEligible");
     expect(worker).toContain("confirmed_payment_count");

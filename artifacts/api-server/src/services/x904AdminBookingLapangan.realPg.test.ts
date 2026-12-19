@@ -454,6 +454,29 @@ test("ADMIN LAPANGAN HTTP: physical VIS return requires matching X904 suspend AC
   await run("UPDATE sport_center.x904_user_commands SET result=jsonb_build_object('readBackConfirmed',true,'afterGroup',2,'deviceUid',338) WHERE idempotency_key='CI-ADMIN-9811-SUSPEND'");
   // The corrected ACK must be followed by a new physical Group 2 read-back.
   await addSnapshot(new Date(),"78","VIS 001",2);
+  // Reproduce SC-1858/SC-1877: old custody remains collected while a later
+  // paid admin grant exists but has never been handed over or authorized.
+  const day = new Date().toLocaleDateString("sv-SE", {timeZone:"Asia/Jakarta"});
+  await run(`INSERT INTO sport_center.sport_bookings
+    (id,booking_date,start_time,source,status,order_number,customer_name,grand_total,total_price)
+    VALUES(9877,$1,'06:00','admin','confirmed','TEST-VIS-CONFLICT-9877','CI NEW VIS',30000,30000)`,[day]);
+  await run(`INSERT INTO sport_center.x904_nonmember_daily_access
+    (device_serial,identity_type,identity_label,user_pin,device_uid,verified_name,booking_id,verification_state,access_state)
+    VALUES('TDBD234200545','card','VIS001','78',338,'VIS 001',9877,'pending','pending')`);
+  await run(`INSERT INTO sport_center.sport_payments(id,booking_id,status,amount,confirmed_at,proof_url)
+    VALUES(9877,9877,'pending',30000,now(),'/fixture/conflict-proof.png');
+    UPDATE sport_center.sport_payments SET status='confirmed' WHERE id=9877`);
+  const preview = await request.get("/api/bookings/x904-admin-card/availability").set("Authorization",`Bearer ${token}`);
+  expect(preview.status).toBe(200);
+  expect(preview.body.cards).not.toContain("VIS001");
+  const handoverBlocked = await request.post("/api/bookings/9877/x904-admin-card-handover")
+    .set("Authorization",`Bearer ${token}`).send({identityChecked:true,physicalCardHandedOver:true});
+  expect(handoverBlocked.status).toBe(409);
+  // A verified successor is NOT the safe pending exception.
+  await run("UPDATE sport_center.x904_nonmember_daily_access SET verification_state='verified' WHERE booking_id=9877");
+  const verifiedBlocked = await request.post(url).set("Authorization",`Bearer ${token}`).send({physicalCardReturned:true});
+  expect(verifiedBlocked.status).toBe(409);
+  await run("UPDATE sport_center.x904_nonmember_daily_access SET verification_state='pending' WHERE booking_id=9877");
   const returned=await request.post(url).set("Authorization",`Bearer ${token}`).send({physicalCardReturned:true});
   expect(returned.status).toBe(200);
   expect(returned.body).toMatchObject({success:true,cardCode:"VIS001",state:"returned"});
@@ -461,6 +484,15 @@ test("ADMIN LAPANGAN HTTP: physical VIS return requires matching X904 suspend AC
   const replay=await request.post(url).set("Authorization",`Bearer ${token}`).send({physicalCardReturned:true});
   expect(replay.status).toBe(200);
   expect(replay.body.alreadyReturned).toBe(true);
+  const successor = (await run("SELECT access_id,verification_state,access_state,payment_id FROM sport_center.x904_nonmember_daily_access WHERE booking_id=9877")).rows[0];
+  expect(successor).toMatchObject({verification_state:"pending",access_state:"pending",payment_id:9877});
+  expect((await run("SELECT status FROM sport_center.sport_payments WHERE id=9877")).rows[0].status).toBe("confirmed");
+  expect((await run("SELECT count(*)::int n FROM sport_center.x904_user_commands WHERE payload->>'accessId'=$1",[String(successor.access_id)])).rows[0].n).toBe(0);
+  const stillHeld = await request.get("/api/bookings/x904-admin-card/availability").set("Authorization",`Bearer ${token}`);
+  expect(stillHeld.status).toBe(200);
+  expect(stillHeld.body.cards).not.toContain("VIS001"); // new pending owner, not a third booking
+  // Clean only the newly-created isolated fixture to avoid contaminating later tests.
+  await run("DELETE FROM sport_center.x904_nonmember_daily_access WHERE booking_id=9877; DELETE FROM sport_center.sport_payments WHERE id=9877; DELETE FROM sport_center.sport_bookings WHERE id=9877");
 });
 
 

@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { blocksAdminVisReturnSql } from "../services/x904AdminVisCustody";
 import {
   db,
   bookingsTable,
@@ -278,7 +279,9 @@ router.get("/admin/wa-bookings/:orderNumber/detail", adminMiddleware, async (req
             EXISTS(SELECT 1 FROM sport_center.x904_nonmember_daily_access a
               WHERE a.device_serial='TDBD234200545' AND a.user_pin=${String(grant.user_pin)}
                 AND a.access_id<>${Number(grant.access_id)}
-                AND a.access_state IN ('pending','active')) AS another_access,
+                AND a.access_state IN ('pending','active')
+                AND ${blocksAdminVisReturnSql({ bookingId: Number(booking.id), cardCode: String(grant.identity_label),
+                  deviceUid: Number(card.device_uid), expiredActivated: grant.access_state === "expired" && grant.activated_at != null })}) AS another_access,
             EXISTS(SELECT 1 FROM sport_center.gym_x904_member_mapping m
               WHERE m.device_serial='TDBD234200545' AND m.user_pin=${String(grant.user_pin)}) AS member_owned,
             EXISTS(SELECT 1 FROM sport_center.x904_user_commands c

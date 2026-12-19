@@ -1,4 +1,5 @@
 import { Router, type Request, type Response } from "express";
+import { adminVisAvailableCardsSql, blocksAdminVisReturnSql } from "../services/x904AdminVisCustody";
 import { resolveX904NonmemberCard } from "../services/x904NonmemberAccessPolicy";
 import { wakeX904CollectedVisAfterHandover } from "../services/x904VisFastWake";
 import { autoReserveVisAfterFundsVerified, VisReservationError } from "../services/x904GymVisitorCardReservations";
@@ -1930,6 +1931,20 @@ router.post("/bookings/:bookingId/x904-guest-pin-approve", authMiddleware, async
   }
 });
 
+// Read-only inventory preview for operational booking staff. Never grants access.
+router.get("/bookings/x904-admin-card/availability", authMiddleware, async (req, res) => {
+  if (!isOperationalBookingRole(getRequestRole(req))) {
+    res.status(403).json({ error: "Hanya petugas booking dapat memeriksa kartu VIS." }); return;
+  }
+  try {
+    const result = await db.execute(adminVisAvailableCardsSql());
+    res.set("Cache-Control", "no-store").json({ cards: result.rows.map(row => String(row.code)) });
+  } catch (error) {
+    console.error("[x904-admin-card-availability]", error);
+    res.status(503).json({ error: "Ketersediaan kartu VIS belum dapat diverifikasi." });
+  }
+});
+
 // Explicit physical VIS handover for a paid Gym booking CREATED by operational staff.
 // Never confirms payment, creates a second booking, or commands X904 here.
 // Only a witnessed handover changes the pending grant into worker eligibility.
@@ -2040,7 +2055,16 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
       return { accessId: Number(row.access_id), cardCode: String(row.identity_label) };
     });
     if (!("accessId" in outcome)) {
-      res.status(409).json({ code: outcome.reason, error: "Penyerahan VIS ditahan: booking, pembayaran, kartu, atau mesin belum siap." });
+      const message = outcome.reason === "card_already_claimed"
+        ? "Kartu VIS masih terikat pada reservasi lama. Catat pengembalian fisik booking lama setelah ACK suspend dan read-back terverifikasi."
+        : outcome.reason === "identity_busy"
+          ? "Kartu VIS masih memiliki hak akses lain. Jangan serahkan kartu."
+          : outcome.reason === "machine_command_in_flight"
+            ? "Perintah mesin X904 masih berlangsung. Tunggu ACK dan periksa ulang."
+            : outcome.reason === "machine_not_ready" || outcome.reason === "identity_changed"
+              ? "Identitas atau snapshot Group 2 X904 belum valid. Periksa mesin sebelum serah-terima."
+              : "Penyerahan VIS ditahan: booking, pembayaran, kartu, atau mesin belum siap.";
+      res.status(409).json({ code: outcome.reason, error: message });
       return;
     }
     // The card claim and authorization have already committed atomically.
@@ -2448,6 +2472,14 @@ router.post("/bookings", async (req, res) => {
         res.status(409).json({ error: "PIN/kartu X904 masih memiliki akses berjalan atau aktivasi tertunda. Selesaikan akses sebelumnya sebelum membuat booking baru." });
         return;
       }
+      if (card && !isHistoricalGymNonmember) {
+        const available = await db.execute(adminVisAvailableCardsSql());
+        if (!available.rows.some(item => String(item.code) === identityValue)) {
+          res.status(409).json({ code: "VIS_CARD_UNAVAILABLE",
+            error: "Kartu VIS masih terikat atau kondisi mesin belum aman. Pilih kartu lain atau selesaikan pengembalian lama." });
+          return;
+        }
+      }
       verifiedX904Identity = { identityType, identityLabel: card ? identityValue : `PIN:${identityValue}`, userPin: String(row.user_pin), deviceUid: Number(row.device_uid), displayName: String(row.display_name).trim() };
     }
     // Ordinary current/future Gym admissions must carry a verified identity.
@@ -2648,6 +2680,15 @@ router.post("/bookings", async (req, res) => {
     }
 
     const [booking] = await db.transaction(async (tx) => {
+      if (verifiedX904Identity?.identityType === "card" && !isHistoricalGymNonmember) {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(90400661)`);
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(904212)`);
+        const available = await tx.execute(adminVisAvailableCardsSql());
+        if (!available.rows.some(item => String(item.code) === verifiedX904Identity?.identityLabel)) {
+          throw new VisReservationError(409, "VIS_CARD_UNAVAILABLE",
+            "Kartu VIS baru saja terikat atau tidak aman. Pilih kartu lain sebelum melanjutkan pembayaran.");
+        }
+      }
       // Lock registry ownership for the booking transaction, so an approval
       // revoked after preflight cannot create a paid access grant.
       if (verifiedX904Identity?.identityType === "pin") {
@@ -2966,6 +3007,10 @@ router.post("/bookings", async (req, res) => {
     // Pastikan advisory lock dilepas jika terjadi error setelah lock diacquire
     if (slotLockKey) {
       await db.execute(sql`SELECT pg_advisory_unlock(${slotLockKey.fId}, ${slotLockKey.dInt})`).catch(() => {});
+    }
+    if (err instanceof VisReservationError) {
+      res.status(err.status).json({ code: err.code, error: err.message });
+      return;
     }
     req.log.error({ err }, "Create booking error");
     // Race-safe fallback for the unique active/pending grant constraint.
@@ -6462,9 +6507,11 @@ router.post("/bookings/:bookingId/x904-admin-card-return", authMiddleware, async
         WHERE device_serial='TDBD234200545' AND user_pin=${String(row.user_pin)}
           AND state IN ('queued','claimed') LIMIT 1`);
       if (pendingCommands.rows.length) return { reason: "machine_command_in_flight" };
-      const competing = await tx.execute(sql`SELECT 1 FROM sport_center.x904_nonmember_daily_access
-        WHERE device_serial='TDBD234200545' AND user_pin=${String(row.user_pin)}
-          AND access_id<>${Number(row.access_id)} AND access_state IN ('pending','active')
+      const competing = await tx.execute(sql`SELECT 1 FROM sport_center.x904_nonmember_daily_access a
+        WHERE a.device_serial='TDBD234200545' AND a.user_pin=${String(row.user_pin)}
+          AND a.access_id<>${Number(row.access_id)} AND a.access_state IN ('pending','active')
+          AND ${blocksAdminVisReturnSql({ bookingId, cardCode: String(row.card_code),
+            deviceUid: Number(row.device_uid), expiredActivated: row.access_state === "expired" && row.activated_at != null })}
         LIMIT 1`);
       if (competing.rows.length) return { reason: "another_access_is_live" };
       const owned = await tx.execute(sql`SELECT 1 FROM sport_center.gym_x904_member_mapping
