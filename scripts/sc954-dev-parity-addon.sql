@@ -10,8 +10,12 @@ ALTER TABLE sport_center.sport_payments ADD COLUMN payment_type text DEFAULT 'fu
  ADD COLUMN updated_at timestamptz;
 ALTER TABLE sport_center.sport_payments ALTER COLUMN expected_settlement_date TYPE text;
 ALTER TABLE sport_center.accounting_journals ALTER COLUMN expected_settlement_date TYPE text;
-ALTER TABLE sport_center.accounting_journals ADD COLUMN gross_amount numeric GENERATED ALWAYS AS (total_debit) STORED,
- ADD COLUMN reversal_of_id integer, ADD COLUMN source_event_id text;
+\if :{?sc954_qris_small}
+ALTER TABLE sport_center.accounting_journals ADD COLUMN gross_amount numeric DEFAULT 80000;
+\else
+ALTER TABLE sport_center.accounting_journals ADD COLUMN gross_amount numeric DEFAULT 200000;
+\endif
+ALTER TABLE sport_center.accounting_journals ADD COLUMN reversal_of_id integer, ADD COLUMN source_event_id text;
 ALTER TABLE sport_center.payment_settlement_configs ADD COLUMN calculation_method text DEFAULT 'percentage_of_gross',
  ADD COLUMN fee_tax_rate numeric DEFAULT 0, ADD COLUMN fee_tax_inclusive boolean DEFAULT false,
  ADD COLUMN rounding_scale integer DEFAULT 2, ADD COLUMN rounding_method text DEFAULT 'round_half_up';
