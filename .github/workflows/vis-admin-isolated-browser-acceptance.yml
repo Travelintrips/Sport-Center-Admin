@@ -1,0 +1,46 @@
+name: PR 956 isolated VIS browser acceptance
+on:
+  pull_request:
+    branches: [qa/vis-custody-base-3cdcd38]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  vis-browser:
+    if: github.event.pull_request.number == 956 && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CI: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install locked workspace
+        run: pnpm install --frozen-lockfile
+      - name: Build frontend only (no backend or prerender)
+        run: |
+          pnpm run typecheck:libs
+          pnpm --filter @workspace/sport-center exec vite build
+      - name: Install isolated browser runner
+        run: |
+          npm install --prefix "$RUNNER_TEMP/vis-browser" --no-save --ignore-scripts @playwright/test@1.58.2
+          "$RUNNER_TEMP/vis-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Render actual Admin Booking in browser with network-isolated synthetic APIs
+        env:
+          VIS_PLAYWRIGHT_MODULE: ${{ runner.temp }}/vis-browser/node_modules/@playwright/test
+        run: node scripts/qa/vis-admin-browser-acceptance.mjs
+      - name: Record browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vis-browser-synthetic-evidence
+          path: ${{ runner.temp }}/vis-browser-evidence/
+          if-no-files-found: warn
+          retention-days: 7

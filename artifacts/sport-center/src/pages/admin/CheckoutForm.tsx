@@ -289,6 +289,36 @@ export default function AdminCheckoutForm() {
   // Backdated admin bookings are accounting/history only, never a fresh door entitlement.
   const isHistoricalGymNonmember = isGymNonmember && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate) &&
     selectedDate < jakartaDateOnly();
+  const [availableVisCards, setAvailableVisCards] = useState<string[]>([]);
+  const [visAvailabilityError, setVisAvailabilityError] = useState("");
+  useEffect(() => {
+    setAvailableVisCards([]);
+    setVisAvailabilityError("");
+    if (!isGymNonmember || isHistoricalGymNonmember || x904IdentityType !== "card") return;
+    const controller = new AbortController();
+    const refresh = async () => {
+      try {
+        const response = await fetch("/api/bookings/x904-admin-card/availability", {
+          headers: { Authorization: `Bearer ${getToken() ?? ""}` }, signal: controller.signal,
+        });
+        const data = await response.json();
+        if (!response.ok || !Array.isArray(data.cards)) throw new Error("Ketersediaan VIS belum dapat diverifikasi.");
+        const cards = data.cards.filter((card: unknown): card is string => typeof card === "string" && /^VIS00[1-6]$/.test(card));
+        if (controller.signal.aborted) return;
+        setAvailableVisCards(cards);
+        setVisAvailabilityError(cards.length ? "" : "Tidak ada kartu VIS yang aman dan tersedia.");
+        setX904IdentityValue(previous => cards.includes(previous) ? previous : "");
+      } catch {
+        if (controller.signal.aborted) return;
+        setAvailableVisCards([]);
+        setX904IdentityValue("");
+        setVisAvailabilityError("Ketersediaan VIS belum dapat diverifikasi.");
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 15000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [isGymNonmember, isHistoricalGymNonmember, x904IdentityType]);
   // Name search is only a picker for an existing numeric PIN; booking
   // and device authorization still validate the PIN on the server.
   useEffect(() => {
@@ -1814,7 +1844,9 @@ export default function AdminCheckoutForm() {
               </Select>
               {x904IdentityType === "card" ? <Select value={x904IdentityValue} onValueChange={setX904IdentityValue}>
                 <SelectTrigger><SelectValue placeholder="Pilih kartu VIS001–VIS006" /></SelectTrigger>
-                <SelectContent className="admin-booking-select">{Array.from({length: 6}, (_, i) => `VIS${String(i + 1).padStart(3, "0")}`).map((card) => <SelectItem key={card} value={card}>{card}</SelectItem>)}</SelectContent>
+                <SelectContent className="admin-booking-select">{(isHistoricalGymNonmember
+                  ? Array.from({length: 6}, (_, i) => `VIS${String(i + 1).padStart(3, "0")}`)
+                  : availableVisCards).map((card) => <SelectItem key={card} value={card}>{card}</SelectItem>)}</SelectContent>
               </Select> : <div className="space-y-2">
                 <Label htmlFor="admin-x904-name-search" className="text-xs">Cari nama atau PIN pada mesin</Label>
                 <Input id="admin-x904-name-search" aria-label="Cari nama atau PIN pada mesin" autoComplete="off"
@@ -1836,6 +1868,9 @@ export default function AdminCheckoutForm() {
                   onChange={event => setX904IdentityValue(event.target.value.replace(/[^0-9]/g, "").slice(0, 8))}
                   placeholder="Contoh: 8" />
               </div>}
+              {x904IdentityType === "card" && !isHistoricalGymNonmember && visAvailabilityError && (
+                <p className="text-xs text-amber-700">{visAvailabilityError}</p>
+              )}
               {x904IdentityType === "card" && x904IdentityValue && (
                 <div className="space-y-2 rounded-md bg-muted/40 p-3">
                   <Label htmlFor="x904-card-visitor-name">Nama pengunjung yang memakai kartu *</Label>

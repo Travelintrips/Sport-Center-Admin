@@ -1,4 +1,5 @@
 import { Router, type Request, type Response } from "express";
+import { adminVisAvailableCardsSql, blocksAdminVisReturnSql } from "../services/x904AdminVisCustody";
 import { resolveX904NonmemberCard } from "../services/x904NonmemberAccessPolicy";
 import { wakeX904CollectedVisAfterHandover } from "../services/x904VisFastWake";
 import { autoReserveVisAfterFundsVerified, VisReservationError } from "../services/x904GymVisitorCardReservations";
@@ -1930,6 +1931,120 @@ router.post("/bookings/:bookingId/x904-guest-pin-approve", authMiddleware, async
   }
 });
 
+// Read-only inventory preview for operational booking staff. Never grants access.
+router.get("/bookings/x904-admin-card/availability", authMiddleware, async (req, res) => {
+  if (!isOperationalBookingRole(getRequestRole(req))) {
+    res.status(403).json({ error: "Hanya petugas booking dapat memeriksa kartu VIS." }); return;
+  }
+  try {
+    const result = await db.execute(adminVisAvailableCardsSql());
+    res.set("Cache-Control", "no-store").json({ cards: result.rows.map(row => String(row.code)) });
+  } catch (error) {
+    console.error("[x904-admin-card-availability]", error);
+    res.status(503).json({ error: "Ketersediaan kartu VIS belum dapat diverifikasi." });
+  }
+});
+
+// Reassign an already-paid, never-handed-over VIS grant without creating a payment.
+// Both identity locks match booking creation, handover and return. Never touch
+// the old physical custody row (it may still belong to another booking).
+router.post("/bookings/:bookingId/x904-admin-card-reassign", authMiddleware, async (req, res) => {
+  const rawToken = String(req.headers.authorization ?? "");
+  const principal = rawToken.startsWith("Bearer ") ? verifyToken(rawToken.slice(7)) : null;
+  if (!principal?.userId || !isOperationalBookingRole(principal.role)) {
+    res.status(403).json({ error: "Hanya petugas booking yang boleh mengganti kartu VIS." }); return;
+  }
+  const bookingId = Number(req.params.bookingId);
+  const expectedCardCode = String(req.body?.expectedCardCode ?? "");
+  const expectedGrantRevision = String(req.body?.expectedGrantRevision ?? "");
+  const newCardCode = String(req.body?.newCardCode ?? "");
+  const newCard = resolveX904NonmemberCard(newCardCode);
+  if (!Number.isSafeInteger(bookingId) || bookingId <= 0 ||
+      !/^VIS00[1-6]$/.test(expectedCardCode) || !/^VIS00[1-6]$/.test(newCardCode) ||
+      !/^\d{1,10}$/.test(expectedGrantRevision) || !newCard ||
+      newCardCode === expectedCardCode || req.body?.physicalCardNotHandedOver !== true) {
+    res.status(400).json({ error: "Pilih kartu pengganti yang berbeda dan konfirmasi bahwa booking ini belum menerima kartu fisik." }); return;
+  }
+  try {
+    const result = await db.transaction(async tx => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(90400661)`);
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(904212)`);
+      const actor = await tx.execute(sql`SELECT role,account_status FROM sport_center.users
+        WHERE id=${principal.userId} FOR SHARE`);
+      if (actor.rows.length !== 1 || actor.rows[0].account_status !== "active" ||
+          actor.rows[0].role !== principal.role) return { reason: "actor_changed" };
+      const found = await tx.execute(sql`SELECT a.access_id,a.xmin::text AS grant_revision,
+          a.identity_label,a.user_pin,a.device_uid,a.verified_name,a.payment_id,
+          a.confirmed_at,a.expires_at,a.verification_state,a.access_state,a.activated_at,
+          b.booking_date,b.status::text AS booking_status,
+          p.status::text AS payment_status,p.amount,p.confirmed_at AS payment_confirmed_at,
+          COALESCE(b.grand_total,b.total_price) AS amount_due
+        FROM sport_center.x904_nonmember_daily_access a
+        JOIN sport_center.sport_bookings b ON b.id=a.booking_id
+        JOIN sport_center.sport_payments p ON p.id=a.payment_id AND p.booking_id=b.id
+        WHERE a.booking_id=${bookingId} AND a.device_serial='TDBD234200545'
+          AND a.identity_type='card' AND b.source='admin' FOR UPDATE OF a,b,p`);
+      if (found.rows.length !== 1) return { reason: "grant_missing" };
+      const row = found.rows[0] as any;
+      if (String(row.identity_label) !== expectedCardCode ||
+          String(row.grant_revision) !== expectedGrantRevision) return { reason: "stale_card_review" };
+      const wib = new Date().toLocaleString("sv-SE", { timeZone: "Asia/Jakarta" });
+      const hour = Number(wib.slice(11,13));
+      if (String(row.booking_date).slice(0,10) !== wib.slice(0,10) || hour < 6 || hour >= 23 ||
+          row.booking_status !== "confirmed" || row.payment_status !== "confirmed" ||
+          row.confirmed_at == null || row.payment_confirmed_at == null ||
+          new Date(String(row.confirmed_at)).getTime() !== new Date(String(row.payment_confirmed_at)).getTime() ||
+          !Number.isFinite(Number(row.amount_due)) || Number(row.amount_due) <= 0 ||
+          !Number.isFinite(Number(row.amount)) || Number(row.amount) < Number(row.amount_due) ||
+          row.expires_at == null || row.access_state !== "pending" ||
+          row.verification_state !== "pending" || row.activated_at != null)
+        return { reason: "not_ready" };
+      const payments = await tx.execute(sql`SELECT count(*)::int AS n FROM sport_center.sport_payments
+        WHERE booking_id=${bookingId} AND status::text='confirmed'`);
+      if (Number(payments.rows[0]?.n) !== 1) return { reason: "payment_ambiguous" };
+      const custody = await tx.execute(sql`SELECT 1 FROM sport_center.gym_vis_card_reservations
+        WHERE booking_id=${bookingId} LIMIT 1`);
+      if (custody.rows.length) return { reason: "custody_exists" };
+      const commanded = await tx.execute(sql`SELECT 1 FROM sport_center.x904_user_commands
+        WHERE device_serial='TDBD234200545' AND payload->>'accessId'=${String(row.access_id)} LIMIT 1`);
+      if (commanded.rows.length) return { reason: "grant_command_exists" };
+      const available = await tx.execute(adminVisAvailableCardsSql());
+      const candidate = available.rows.find(item => String(item.code) === newCardCode);
+      if (!candidate || !String(candidate.machine_name ?? "").trim()) return { reason: "card_unavailable" };
+      const updated = await tx.execute(sql`UPDATE sport_center.x904_nonmember_daily_access
+        SET identity_label=${newCardCode},user_pin=${newCard.userPin},
+            device_uid=${newCard.deviceUid},verified_name=${String(candidate.machine_name)}
+        WHERE access_id=${Number(row.access_id)} AND xmin::text=${expectedGrantRevision}
+          AND verification_state='pending' AND access_state='pending' AND activated_at IS NULL
+        RETURNING access_id,xmin::text AS grant_revision`);
+      if (updated.rows.length !== 1) throw new Error("VIS_REASSIGN_CONFLICT");
+      // Audit must commit with the reassignment or the whole transaction rolls back.
+      await tx.insert(auditLogsTable).values({
+        userId: principal.userId, userRole: principal.role,
+        action: "GYM_ADMIN_BOOKING_VIS_REASSIGNED", entity: "booking", entityId: bookingId,
+        before: { cardCode: expectedCardCode, userPin: String(row.user_pin), deviceUid: Number(row.device_uid) },
+        after: { cardCode: newCardCode, userPin: newCard.userPin, deviceUid: newCard.deviceUid,
+          accessId: Number(row.access_id), paymentId: Number(row.payment_id),
+          physicalCardNotHandedOver: true, accessState: "pending", verificationState: "pending" },
+      });
+      return { cardCode: newCardCode, grantRevision: String(updated.rows[0].grant_revision) };
+    });
+    if (!("cardCode" in result)) {
+      const message = result.reason === "stale_card_review" ? "Kartu atau status akses telah berubah. Muat ulang booking dan periksa ulang." :
+        result.reason === "card_unavailable" ? "Kartu pengganti tidak lagi tersedia atau kondisi mesin belum aman." :
+        result.reason === "custody_exists" || result.reason === "grant_command_exists" ?
+          "Kartu sudah tercatat atau memiliki riwayat perintah X904. Penggantian otomatis tidak diizinkan." :
+          "Penggantian ditahan: booking, pembayaran, atau status akses tidak memenuhi syarat.";
+      res.status(result.reason === "actor_changed" ? 403 : 409).json({ code: result.reason, error: message }); return;
+    }
+    res.json({ success: true, cardCode: result.cardCode, grantRevision: result.grantRevision,
+      message: "Kartu pengganti tercatat tanpa pembayaran ulang. Serah-terima fisik tetap wajib." });
+  } catch (error) {
+    console.error("[x904-admin-card-reassign]", error);
+    res.status(503).json({ error: "Penggantian kartu belum berhasil dicatat. Pembayaran dan akses tidak diubah." });
+  }
+});
+
 // Explicit physical VIS handover for a paid Gym booking CREATED by operational staff.
 // Never confirms payment, creates a second booking, or commands X904 here.
 // Only a witnessed handover changes the pending grant into worker eligibility.
@@ -1939,7 +2054,10 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
     res.status(403).json({ error: "Hanya petugas booking yang dapat mencatat penyerahan kartu VIS." });
     return;
   }
-  if (req.body?.identityChecked !== true || req.body?.physicalCardHandedOver !== true) {
+  const expectedCardCode = String(req.body?.expectedCardCode ?? "");
+  const expectedGrantRevision = String(req.body?.expectedGrantRevision ?? "");
+  if (req.body?.identityChecked !== true || req.body?.physicalCardHandedOver !== true ||
+      !/^VIS00[1-6]$/.test(expectedCardCode) || !/^\d{1,10}$/.test(expectedGrantRevision)) {
     res.status(400).json({ error: "Pemeriksaan identitas dan penyerahan kartu fisik wajib dikonfirmasi." });
     return;
   }
@@ -1952,7 +2070,15 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
       await tx.execute(sql`SELECT pg_advisory_xact_lock(90400661)`);
       // Coordinate with the X904 paid-grant worker and card return path.
       await tx.execute(sql`SELECT pg_advisory_xact_lock(904212)`);
-      const found = await tx.execute(sql`SELECT a.access_id,a.identity_label,a.user_pin,a.device_uid,a.verified_name,
+      // Lock the booking first, then every receipt in a stable order. A new
+      // receipt referencing this booking cannot pass the FK key-share lock
+      // while the booking is locked. Re-read status after concurrent writers.
+      const bookingLock = await tx.execute(sql`SELECT id FROM sport_center.sport_bookings
+        WHERE id=${bookingId} AND source='admin' FOR UPDATE`);
+      if (bookingLock.rows.length !== 1) return { reason: "grant_missing" };
+      await tx.execute(sql`SELECT id FROM sport_center.sport_payments
+        WHERE booking_id=${bookingId} ORDER BY id FOR UPDATE`);
+      const found = await tx.execute(sql`SELECT a.access_id,a.xmin::text AS grant_revision,a.identity_label,a.user_pin,a.device_uid,a.verified_name,
           a.payment_id,a.confirmed_at,a.expires_at,a.verification_state,a.access_state,a.activated_at,
           b.booking_date,b.source,b.status::text AS booking_status,
           p.status::text AS payment_status,p.amount,p.confirmed_at AS payment_confirmed_at,
@@ -1961,16 +2087,20 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
         JOIN sport_center.sport_bookings b ON b.id=a.booking_id
         JOIN sport_center.sport_payments p ON p.id=a.payment_id AND p.booking_id=b.id
         WHERE a.booking_id=${bookingId} AND a.device_serial='TDBD234200545'
-          AND a.identity_type='card' AND b.source='admin' FOR UPDATE OF a`);
+          AND a.identity_type='card' AND b.source='admin' FOR UPDATE OF a,b,p`);
       if (found.rows.length !== 1) return { reason: "grant_missing" };
       const row = found.rows[0] as any;
+      if (String(row.identity_label) !== expectedCardCode ||
+          String(row.grant_revision) !== expectedGrantRevision) return { reason: "stale_card_review" };
       const wib = new Date().toLocaleString("sv-SE", { timeZone: "Asia/Jakarta" });
       const currentDay = wib.slice(0, 10);
       const currentHour = Number(wib.slice(11, 13));
       if (String(row.booking_date).slice(0,10) !== currentDay || currentHour < 6 || currentHour >= 23 ||
           row.booking_status !== "confirmed" || row.payment_status !== "confirmed" ||
           row.payment_confirmed_at == null || row.confirmed_at == null ||
-          Number(row.amount) < Number(row.amount_due) ||
+          new Date(String(row.confirmed_at)).getTime() !== new Date(String(row.payment_confirmed_at)).getTime() ||
+          !Number.isFinite(Number(row.amount_due)) || Number(row.amount_due) <= 0 ||
+          !Number.isFinite(Number(row.amount)) || Number(row.amount) < Number(row.amount_due) ||
           row.expires_at == null ||
           row.access_state !== "pending" || row.verification_state !== "pending" ||
           row.activated_at != null) return { reason: "not_ready" };
@@ -1983,9 +2113,13 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
           AND device_uid=${Number(row.device_uid)} AND device_role=0
           AND regexp_replace(upper(display_name),'[[:space:]]+','','g') =
             regexp_replace(upper(${String(row.identity_label)}::text),'[[:space:]]+','','g')`);
-      if (inventory.rows.length !== 1 ||
-          !/^VIS00[1-6]$/.test(String(row.identity_label)) ||
-          !Number.isSafeInteger(Number(row.device_uid))) return { reason: "identity_changed" };
+      const mappedCard = resolveX904NonmemberCard(String(row.identity_label));
+      if (inventory.rows.length !== 1 || !mappedCard ||
+          mappedCard.userPin !== String(row.user_pin) ||
+          mappedCard.deviceUid !== Number(row.device_uid)) return { reason: "identity_changed" };
+      const memberOwned = await tx.execute(sql`SELECT 1 FROM sport_center.gym_x904_member_mapping
+        WHERE device_serial='TDBD234200545' AND user_pin=${String(row.user_pin)} LIMIT 1`);
+      if (memberOwned.rows.length) return { reason: "member_ownership_conflict" };
       // Validate only the newest complete machine snapshot. Filtering by Group 2
       // before ORDER BY could otherwise accept an older Group 2 observation even
       // when a newer snapshot places the same card in Group 1.
@@ -1995,6 +2129,7 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
         ) s
         WHERE s.observed_at>=now()-interval '5 minutes' AND s.observed_at<=now()
           AND jsonb_typeof(s.users)='array' AND jsonb_array_length(s.users)=s.user_count
+          AND (SELECT count(*) FROM jsonb_array_elements(s.users) u WHERE u->>'pin'=${String(row.user_pin)})=1
           AND (SELECT count(*) FROM jsonb_array_elements(s.users) u
             WHERE u->>'pin'=${String(row.user_pin)} AND u->>'group'='2'
               AND u->>'role'='0' AND u->>'enabled'='true'
@@ -2003,7 +2138,7 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
       if (snapshot.rows.length !== 1) return { reason: "machine_not_ready" };
       const overlap = await tx.execute(sql`SELECT 1 FROM sport_center.x904_nonmember_daily_access
         WHERE device_serial='TDBD234200545' AND user_pin=${String(row.user_pin)}
-          AND access_id<>${Number(row.access_id)} AND access_state IN ('pending','active') LIMIT 1`);
+          AND access_id<>${Number(row.access_id)} AND access_state IN ('pending','active','review_required') LIMIT 1`);
       if (overlap.rows.length) return { reason: "identity_busy" };
       // Do not hand out a card while a previous activation/suspension command
       // for its physical PIN is still pending at the device executor.
@@ -2011,6 +2146,11 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
         WHERE device_serial='TDBD234200545' AND user_pin=${String(row.user_pin)}
           AND state IN ('queued','claimed') LIMIT 1`);
       if (inFlight.rows.length) return { reason: "machine_command_in_flight" };
+      // Even failed commands for this grant indicate unresolved prior device
+      // activity. A new witnessed handover may not erase that evidence.
+      const grantHistory = await tx.execute(sql`SELECT 1 FROM sport_center.x904_user_commands
+        WHERE device_serial='TDBD234200545' AND payload->>'accessId'=${String(row.access_id)} LIMIT 1`);
+      if (grantHistory.rows.length) return { reason: "grant_command_exists" };
       // Claim the actual physical card in the same transaction as handover.
       // ADMINVIS-HANDOVER is an internal audit key, not a bank receipt.
       const existingCard = await tx.execute(sql`SELECT 1
@@ -2040,7 +2180,22 @@ router.post("/bookings/:bookingId/x904-admin-card-handover", authMiddleware, asy
       return { accessId: Number(row.access_id), cardCode: String(row.identity_label) };
     });
     if (!("accessId" in outcome)) {
-      res.status(409).json({ code: outcome.reason, error: "Penyerahan VIS ditahan: booking, pembayaran, kartu, atau mesin belum siap." });
+      const message = outcome.reason === "stale_card_review"
+        ? "Kartu atau status akses berubah setelah pemeriksaan. Muat ulang dan konfirmasi kartu yang benar."
+        : outcome.reason === "card_already_claimed"
+        ? "Kartu VIS masih terikat pada reservasi lama. Catat pengembalian fisik booking lama setelah ACK suspend dan read-back terverifikasi."
+        : outcome.reason === "identity_busy"
+          ? "Kartu VIS masih memiliki hak akses lain. Jangan serahkan kartu."
+          : outcome.reason === "machine_command_in_flight"
+            ? "Perintah mesin X904 masih berlangsung. Tunggu ACK dan periksa ulang."
+            : outcome.reason === "grant_command_exists"
+              ? "Hak akses ini sudah memiliki riwayat perintah mesin. Pemeriksaan manual diperlukan."
+              : outcome.reason === "member_ownership_conflict"
+                ? "Identitas kartu terikat membership. Jangan serahkan kartu."
+                : outcome.reason === "machine_not_ready" || outcome.reason === "identity_changed"
+              ? "Identitas atau snapshot Group 2 X904 belum valid. Periksa mesin sebelum serah-terima."
+              : "Penyerahan VIS ditahan: booking, pembayaran, kartu, atau mesin belum siap.";
+      res.status(409).json({ code: outcome.reason, error: message });
       return;
     }
     // The card claim and authorization have already committed atomically.
@@ -2448,6 +2603,14 @@ router.post("/bookings", async (req, res) => {
         res.status(409).json({ error: "PIN/kartu X904 masih memiliki akses berjalan atau aktivasi tertunda. Selesaikan akses sebelumnya sebelum membuat booking baru." });
         return;
       }
+      if (card && !isHistoricalGymNonmember) {
+        const available = await db.execute(adminVisAvailableCardsSql());
+        if (!available.rows.some(item => String(item.code) === identityValue)) {
+          res.status(409).json({ code: "VIS_CARD_UNAVAILABLE",
+            error: "Kartu VIS masih terikat atau kondisi mesin belum aman. Pilih kartu lain atau selesaikan pengembalian lama." });
+          return;
+        }
+      }
       verifiedX904Identity = { identityType, identityLabel: card ? identityValue : `PIN:${identityValue}`, userPin: String(row.user_pin), deviceUid: Number(row.device_uid), displayName: String(row.display_name).trim() };
     }
     // Ordinary current/future Gym admissions must carry a verified identity.
@@ -2648,6 +2811,15 @@ router.post("/bookings", async (req, res) => {
     }
 
     const [booking] = await db.transaction(async (tx) => {
+      if (verifiedX904Identity?.identityType === "card" && !isHistoricalGymNonmember) {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(90400661)`);
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(904212)`);
+        const available = await tx.execute(adminVisAvailableCardsSql());
+        if (!available.rows.some(item => String(item.code) === verifiedX904Identity?.identityLabel)) {
+          throw new VisReservationError(409, "VIS_CARD_UNAVAILABLE",
+            "Kartu VIS baru saja terikat atau tidak aman. Pilih kartu lain sebelum melanjutkan pembayaran.");
+        }
+      }
       // Lock registry ownership for the booking transaction, so an approval
       // revoked after preflight cannot create a paid access grant.
       if (verifiedX904Identity?.identityType === "pin") {
@@ -2966,6 +3138,10 @@ router.post("/bookings", async (req, res) => {
     // Pastikan advisory lock dilepas jika terjadi error setelah lock diacquire
     if (slotLockKey) {
       await db.execute(sql`SELECT pg_advisory_unlock(${slotLockKey.fId}, ${slotLockKey.dInt})`).catch(() => {});
+    }
+    if (err instanceof VisReservationError) {
+      res.status(err.status).json({ code: err.code, error: err.message });
+      return;
     }
     req.log.error({ err }, "Create booking error");
     // Race-safe fallback for the unique active/pending grant constraint.
@@ -6462,9 +6638,11 @@ router.post("/bookings/:bookingId/x904-admin-card-return", authMiddleware, async
         WHERE device_serial='TDBD234200545' AND user_pin=${String(row.user_pin)}
           AND state IN ('queued','claimed') LIMIT 1`);
       if (pendingCommands.rows.length) return { reason: "machine_command_in_flight" };
-      const competing = await tx.execute(sql`SELECT 1 FROM sport_center.x904_nonmember_daily_access
-        WHERE device_serial='TDBD234200545' AND user_pin=${String(row.user_pin)}
-          AND access_id<>${Number(row.access_id)} AND access_state IN ('pending','active')
+      const competing = await tx.execute(sql`SELECT 1 FROM sport_center.x904_nonmember_daily_access a
+        WHERE a.device_serial='TDBD234200545' AND a.user_pin=${String(row.user_pin)}
+          AND a.access_id<>${Number(row.access_id)} AND a.access_state IN ('pending','active','review_required')
+          AND ${blocksAdminVisReturnSql({ bookingId, cardCode: String(row.card_code),
+            deviceUid: Number(row.device_uid), expiredActivated: row.access_state === "expired" && row.activated_at != null })}
         LIMIT 1`);
       if (competing.rows.length) return { reason: "another_access_is_live" };
       const owned = await tx.execute(sql`SELECT 1 FROM sport_center.gym_x904_member_mapping
@@ -6530,7 +6708,8 @@ router.post("/bookings/:bookingId/x904-admin-card-return", authMiddleware, async
       const updated = await tx.execute(sql`UPDATE sport_center.gym_vis_card_reservations
         SET state='returned',returned_at=now()
         WHERE id=${Number(row.reservation_id)} AND state='collected' RETURNING id`);
-      if (updated.rows.length !== 1) return { reason: "return_conflict" };
+      // A failed custody update must also roll back the earlier grant expiry.
+      if (updated.rows.length !== 1) throw new Error("VIS_RETURN_CONFLICT");
       return { cardCode: String(row.card_code), alreadyReturned: false };
     });
     if (!("cardCode" in result)) {

@@ -1515,11 +1515,14 @@ suite(
         const url="/api/bookings/"+id+"/x904-admin-card-handover";
         expect((await request.post(url).send({identityChecked:true,physicalCardHandedOver:true})).status).toBe(401);
         expect((await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true})).status).toBe(400);
-        const result=await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+        const review=(await pool.query("SELECT identity_label,xmin::text AS revision FROM sport_center.x904_nonmember_daily_access WHERE booking_id=$1",[id])).rows[0];
+        const handover={identityChecked:true,physicalCardHandedOver:true,expectedCardCode:String(review.identity_label),expectedGrantRevision:String(review.revision)};
+        expect((await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true})).status).toBe(400);
+        const result=await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send(handover);
         expect({status:result.status,error:result.body.error,code:result.body.code}).toEqual({status:200,error:undefined,code:undefined});
         expect(await commands()).toHaveLength(0);
         expect((await pool.query("SELECT state,collected_at FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1",[id])).rows[0]).toMatchObject({state:"collected",collected_at:expect.any(Date)});
-        expect((await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true})).status).toBe(409);
+        expect((await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send(handover)).status).toBe(409);
         expect(await counts()).toEqual({bookings:1,payments:1,grants:1});
       }
       async function matrixLifecycle(id: number, s: MatrixIdentity, replayConfirmation = false, signedReservedCard = false,
