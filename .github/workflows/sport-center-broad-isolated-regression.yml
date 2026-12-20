@@ -1,0 +1,29 @@
+name: Sport Center broad isolated regression
+on:
+  pull_request:
+    branches: [qa/vis-custody-base-3cdcd38]
+permissions:
+  contents: read
+jobs:
+  api-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      NODE_ENV: test
+      SKIP_SECRET_MANAGER: 'true'
+      GYM_X904_PAID_GYM_FAST_WAKE_ENABLED: 'false'
+      GYM_X904_NONMEMBER_ACCESS_ENABLED: 'false'
+      GYM_X904_MANUAL_ACCESS_ENABLED: 'false'
+      GYM_X904_USER_WRITE_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec tsc --build
+      - name: Run existing API CI regression without external credentials
+        run: pnpm --filter @workspace/api-server run test:ci
