@@ -316,6 +316,9 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       .set("Authorization", "Bearer " + rescheduleToken).send({ paymentDate: "2026-12-08", paymentDateOnly: true });
     expect(patch.status).toBe(200);
     expect(patch.body.dateCorrectionPaymentId).toBe(payment.id);
+    expect(patch.body.dateCorrectionReconciliation).toBe("completed");
+    const candidate = (await pool.query("SELECT transaction_date::text FROM sport_center.bank_mutations WHERE mutation_key=$1", ["SC-PAY-" + payment.id])).rows;
+    expect(candidate).toEqual([{transaction_date:"2026-12-08"}]);
     const snapshot = (await pool.query(`SELECT p.status::text,p.amount::text,
       (p.paid_at AT TIME ZONE 'Asia/Jakarta')::date::text AS canonical_date,
       m.payment_date,(m.confirmed_at AT TIME ZONE 'Asia/Jakarta')::date::text AS membership_date
@@ -382,6 +385,33 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       expect(await snapshot()).toEqual(before);
     },
   );
+
+  test("SC957: matcher database failure rolls back date and candidate writes", async () => {
+    const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    const booking = await seedMembershipDateBooking(membership.id, "ISOLATED-SC-ATOMIC");
+    const payment = await seedMembershipDateMirror(booking.id, membership.id, "2026-12-07", "fixture-atomic");
+    const snapshot = async () => ({
+      booking: (await pool.query("SELECT * FROM sport_center.sport_bookings WHERE id=$1", [booking.id])).rows,
+      membership: (await pool.query("SELECT * FROM sport_center.sport_membership_payments WHERE id=$1", [membership.id])).rows,
+      payment: (await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [payment.id])).rows,
+      bank: (await pool.query("SELECT * FROM sport_center.bank_mutations ORDER BY id")).rows,
+      candidates: (await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches ORDER BY id")).rows,
+    });
+    const before = await snapshot();
+    // Preparation INSERT succeeds; the later matcher UPDATE must fail.
+    await pool.query(`CREATE FUNCTION sport_center.qa_fail_matcher() RETURNS trigger LANGUAGE plpgsql AS $
+      BEGIN RAISE EXCEPTION 'ISOLATED_MATCHER_FAILURE'; END $;
+      CREATE TRIGGER qa_fail_matcher BEFORE UPDATE ON sport_center.bank_mutations
+      FOR EACH ROW EXECUTE FUNCTION sport_center.qa_fail_matcher();`);
+    try {
+      const response = await correctMembershipDate(booking.id);
+      expect(response.status).toBe(500);
+      expect(response.body.code).toBe("PAYMENT_DATE_RECONCILIATION_FAILED");
+      expect(await snapshot()).toEqual(before);
+    } finally {
+      await pool.query("DROP TRIGGER qa_fail_matcher ON sport_center.bank_mutations; DROP FUNCTION sport_center.qa_fail_matcher()");
+    }
+  });
 
   test("SC957: settled payment rejects date PATCH with no allocation and no date writes", async () => {
     const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
