@@ -48,7 +48,8 @@ CREATE TABLE public.gl_tax_lines(id serial PRIMARY KEY,company_id int,accounting
 CREATE TABLE public.company_bank_accounts(id serial PRIMARY KEY,company_id int,coa_id int);
 CREATE TABLE public.accounting_settings(company_id int,bank_journal_id int);
 INSERT INTO public.chart_of_accounts(company_id,code,name,type,is_active,is_postable) VALUES(1,'1-1020-CST','Bank Mandiri CST','asset',true,true);
-INSERT INTO public.accounting_journals(company_id,code,type,is_active) VALUES(1,'BNK-CST','bank',true);
+INSERT INTO public.accounting_journals(company_id,code,type,is_active) VALUES(1,'BNK-CST','bank',true),(1,'GEN-CST','general',true);
+INSERT INTO public.chart_of_accounts(company_id,code,name,type,is_active,is_postable) VALUES(1,'1-1074-CST','Kredit Pajak PPh 22 CST','asset',true,true),(1,'1-1075-CST','Kredit Pajak PPh 23 CST','asset',true,true);
 INSERT INTO public.company_bank_accounts(company_id,coa_id) SELECT 1,id FROM public.chart_of_accounts WHERE code='1-1020-CST';
 INSERT INTO public.accounting_settings SELECT 1,id FROM public.accounting_journals WHERE code='BNK-CST';
 CREATE TABLE public.bank_mutations(id serial PRIMARY KEY,company_id int,bank_account_id text,transaction_date text,description text,mutation_key text,

@@ -11,10 +11,11 @@ import { getToken } from "@/lib/auth";
 type Company = { id: number; name: string; payment_terms_days: number | null };
 type Contract = { id: number; company_name: string; company_id: number; contract_number: string; start_date: string; end_date: string; seat_count: number; rate_per_seat: string; top_days: number; billing_cycle: string; assigned_seats: number };
 type Roster = { id: number; employee_code: string; employee_name: string; membership_id: number | null; replaced_at: string | null; x904_mapping: string };
-type CreditState = { revision:string; approval:{approved_at:string;grace_days:number;proration:string;approved_company_limit:string}|null; requests:{id:number;period_key:string;subtotal_before_tax:string;reserved_gross:string;proposed_due_date:string;status:string;invoice_id:number|null;invoice_number:string|null;issued_on:string|null;due_on:string|null;grand_total:string|null;net_amount:string|null;public_entry_id:number|null;payment_status:string|null;remaining_amount:string|null;settlement_mutation_id:number|null}[]; replacements:{id:number;old_roster_id:number;new_employee_code:string;new_employee_name:string;desired_effective_date:string;status:string}[] };
+type CreditState = { revision:string; approval:{approved_at:string;grace_days:number;proration:string;approved_company_limit:string}|null; requests:{id:number;period_key:string;subtotal_before_tax:string;reserved_gross:string;proposed_due_date:string;status:string;invoice_id:number|null;invoice_number:string|null;issued_on:string|null;due_on:string|null;grand_total:string|null;net_amount:string|null;pph_amount:string|null;public_entry_id:number|null;payment_status:string|null;remaining_amount:string|null;settlement_mutation_id:number|null}[]; replacements:{id:number;old_roster_id:number;new_employee_code:string;new_employee_name:string;desired_effective_date:string;status:string}[] };
 type IssueReview={kind:"review";requestId:number;issueDate:string;dueDate:string;periodStart:string;periodEnd:string;reviewRevision:string;tax:{dpp:number;ppn:number;gross:number;pph:number;net:number}};
 type IssueReceipt={invoiceId:number;invoiceNumber:string;entryId:number;paymentStatus:string;accessStatus:string;reused:boolean};
-type SettlementReview={kind:"review";requestId:number;invoiceNumber:string;mutationId:number;bankDate:string;amount:number;remainingAfter:number;description:string;bankCoa:{code:string;name:string};reviewRevision:string};
+type WithholdingProof={documentId:number;invoiceNumber:string;taxType:string;certificateReference:string;certificateDate:string;amount:number;sha256:string;reviewRevision:string;reviewed:boolean;allocated:boolean};
+type SettlementReview={kind:"review";requestId:number;invoiceNumber:string;mutationId:number;bankDate:string;amount:number;remainingAfter:number;withholding:WithholdingProof|null;description:string;bankCoa:{code:string;name:string};reviewRevision:string};
 type AccessState={queueEnabled:boolean;rows:{roster_id:number;registered:boolean;command_id:string|null;command_state:string|null;ack_group:string|null;target_group:number|null}[];enrollments:{id:number;roster_id:number|null;replacement_id:number|null;user_pin:string;state:string;command_id:string}[]};
 type Preview = { contractNumber: string; periodStart: string; periodEnd: string; invoiceDate: string; dueDate: string; seatCount: number; ratePerSeat: number; subtotalBeforeTax: number; roster: Roster[] };
 const root = (import.meta.env.VITE_API_BASE_URL ?? "/api") + "/corporate-gym/drafts";
@@ -57,12 +58,35 @@ export default function CorporateGymMembership() {
   const [enrollPin,setEnrollPin]=useState("");
   const [bankMutation,setBankMutation]=useState("");
   const [settlementReview,setSettlementReview]=useState<SettlementReview|null>(null);
+  const [proofRequest,setProofRequest]=useState<number|null>(null);
+  const [proofType,setProofType]=useState("");
+  const [proofRef,setProofRef]=useState("");
+  const [proofDay,setProofDay]=useState(today);
+  const [proofFile,setProofFile]=useState<File|null>(null);
+  const [proofConfirmed,setProofConfirmed]=useState(false);
   const enabled = import.meta.env.VITE_GYM_CORPORATE_DRAFT_ENABLED === "true";
   const companies = useQuery({ queryKey: ["gym-corporate-draft-companies"], queryFn: () => api<Company[]>("/companies"), enabled });
   const contracts = useQuery({ queryKey: ["gym-corporate-drafts"], queryFn: () => api<Contract[]>(), enabled });
   const roster = useQuery({ queryKey: ["gym-corporate-roster", selected], queryFn: () => api<Roster[]>(`/${selected}/roster`), enabled: enabled && selected !== null });
   const contract = contracts.data?.find(c => c.id === selected);
   const credit=useQuery({queryKey:["gym-corporate-credit",selected],queryFn:()=>api<CreditState>(`/${selected}/credit`),enabled:enabled&&selected!==null});
+  const proofPath=`/${selected}/finance-request/${proofRequest}/withholding-proof`;
+  const proofQuery=useQuery({queryKey:["cg-withholding-proof",selected,proofRequest],queryFn:()=>api<WithholdingProof|null>(proofPath),enabled:enabled&&selected!==null&&proofRequest!==null});
+  const uploadProof=useMutation({mutationFn:async()=>{
+    if(!proofFile||proofFile.size>524288)throw new Error("Pilih PDF maksimal 512 KB");
+    const buffer=new Uint8Array(await proofFile.arrayBuffer());let binary="";
+    for(const byte of buffer)binary+=String.fromCharCode(byte);
+    const invoice=credit.data?.requests.find(i=>i.id===proofRequest);
+    return api<WithholdingProof>(proofPath,{taxType:proofType,certificateReference:proofRef,certificateDate:proofDay,amount:Number(invoice?.pph_amount),pdfBase64:btoa(binary)});
+  },onSuccess:async()=>{setProofFile(null);setProofConfirmed(false);setMessage("Bukti potong tersimpan privat, belum dialokasikan.");await proofQuery.refetch();},onError:e=>setMessage(errText(e))});
+  const approveProof=useMutation({mutationFn:()=>api<WithholdingProof>(proofPath+"/confirm",{reviewRevision:proofQuery.data?.reviewRevision,confirmOriginal:proofConfirmed}),onSuccess:async()=>{setMessage("Bukti potong telah diperiksa Owner. Alokasi PPh terjadi bersama pelunasan terakhir.");await proofQuery.refetch();},onError:e=>setMessage(errText(e))});
+  async function downloadProof(){
+    try{
+      const res=await fetch(root+proofPath+"/file",{headers:{Authorization:`Bearer ${getToken()}`}});
+      if(!res.ok)throw new Error("Bukti potong tidak dapat diunduh");
+      const url=URL.createObjectURL(await res.blob());const a=document.createElement("a");a.href=url;a.download="bukti-potong.pdf";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(e){setMessage(errText(e));}
+  }
   const approved=!!credit.data?.approval;
   const access=useQuery({queryKey:["gym-corporate-access",selected],queryFn:()=>api<AccessState>(`/${selected}/access`),enabled:enabled&&selected!==null&&approved});
   const refreshAccess=()=>qc.invalidateQueries({queryKey:["gym-corporate-access",selected]});
@@ -96,9 +120,9 @@ export default function CorporateGymMembership() {
     onError: error => { setPreview(null); setMessage(errText(error)); },
   });
   if (!enabled) return <div className="p-6">Modul Corporate Membership belum diaktifkan.</div>;
-  function selectContract(id: number) { setSelected(id); setReplaces(null); setPreview(null); setMessage(""); setEmployeeName(""); setEmployeeCode(""); setMemberId(""); setGrace("");setProration("");setGrossReservation("");setIssueReview(null);setBankRequest(null);setBankMutation("");setSettlementReview(null);setEnrollTarget(null);setEnrollPin(""); }
+  function selectContract(id: number) { setSelected(id); setReplaces(null); setPreview(null); setMessage(""); setEmployeeName(""); setEmployeeCode(""); setMemberId(""); setGrace("");setProration("");setGrossReservation("");setIssueReview(null);setBankRequest(null);setBankMutation("");setSettlementReview(null);setProofRequest(null);setProofFile(null);setProofConfirmed(false);setEnrollTarget(null);setEnrollPin(""); }
   function submit(e: FormEvent, callback: () => void) { e.preventDefault(); setMessage(""); callback(); }
-  const busy = create.isPending || add.isPending || calculate.isPending || approve.isPending || requestFinance.isPending || reviewFinance.isPending || issueFinance.isPending || registerAccess.isPending || reviewAccess.isPending || completeReplace.isPending || reviewBank.isPending || settleBank.isPending || enroll.isPending || confirmEnrollment.isPending;
+  const busy = create.isPending || add.isPending || calculate.isPending || approve.isPending || requestFinance.isPending || reviewFinance.isPending || issueFinance.isPending || registerAccess.isPending || reviewAccess.isPending || completeReplace.isPending || reviewBank.isPending || settleBank.isPending || enroll.isPending || confirmEnrollment.isPending || uploadProof.isPending || approveProof.isPending;
   return <div className="space-y-5 p-4 md:p-6">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div><h1 className="text-2xl font-bold">GYM Corporate Membership</h1><p className="text-sm text-muted-foreground">Kontrak perusahaan, kuota karyawan, tarif dan TOP</p></div>
@@ -168,12 +192,29 @@ export default function CorporateGymMembership() {
         {!!credit.data?.requests.length&&<div className="space-y-2"><h3 className="text-sm font-semibold">Permintaan dan invoice Finance</h3>{credit.data.requests.map(i=><div key={i.id} className="rounded border p-3 text-sm space-y-2"><p>#{i.id} · {i.period_key} · Subtotal {money(i.subtotal_before_tax)} · Reservasi {money(i.reserved_gross)}</p>
           {i.status==="issued"?<p className="font-medium">Invoice {i.invoice_number} · Bruto {money(i.grand_total??0)} · Tagihan {money(i.net_amount??0)} · Jatuh tempo {i.due_on} · AR #{i.public_entry_id} · {i.payment_status==="paid"?"Lunas":i.payment_status==="partial_paid"?`Bayar sebagian · Sisa ${money(i.remaining_amount??0)}`:"Belum lunas"}{i.settlement_mutation_id?` · Mutasi #${i.settlement_mutation_id}`:""}</p>:<Button variant="outline" disabled={busy} onClick={()=>reviewFinance.mutate(i.id)}>Review Penerbitan Invoice</Button>}
         {i.status==="issued"&&i.payment_status!=="paid"&&<Button variant="outline" disabled={busy} onClick={()=>{setBankRequest(i.id);setBankMutation("");setSettlementReview(null);}}>Rekonsiliasi Bank</Button>}
+        {i.status==="issued"&&Number(i.pph_amount)>0&&<Button className="ml-2" variant="outline" disabled={busy} onClick={()=>{setProofRequest(i.id);setProofFile(null);setProofType("");setProofRef("");setProofDay(today());setProofConfirmed(false);}}>Bukti Potong PPh</Button>}
         </div>)}</div>}
+        {proofRequest!==null&&<div className="rounded border p-3 space-y-3 text-sm">
+          <div className="flex items-center justify-between"><h3 className="font-semibold">Bukti potong customer · Invoice {credit.data?.requests.find(i=>i.id===proofRequest)?.invoice_number}</h3><Button variant="outline" size="sm" onClick={()=>{setProofRequest(null);setProofFile(null);}}>Tutup</Button></div>
+          {proofQuery.isError?<p>{errText(proofQuery.error)}</p>:proofQuery.isLoading?<p>Memuat bukti potong…</p>:proofQuery.data?<div className="space-y-2">
+            <p>{proofQuery.data.certificateReference} · {proofQuery.data.taxType.toUpperCase()} · {proofQuery.data.certificateDate} · {money(proofQuery.data.amount)}</p>
+            <p>{proofQuery.data.allocated?"Sudah dialokasikan":proofQuery.data.reviewed?"Sudah diperiksa Owner":"Menunggu pemeriksaan Owner"}</p>
+            <Button variant="outline" onClick={()=>void downloadProof()}>Unduh PDF untuk pemeriksaan</Button>
+            {!proofQuery.data.reviewed&&<><label className="flex items-center gap-2"><input type="checkbox" checked={proofConfirmed} onChange={e=>setProofConfirmed(e.target.checked)}/>Saya telah memeriksa dokumen asli, perusahaan, invoice, jenis pajak dan nominal.</label><Button disabled={busy||!proofConfirmed} onClick={()=>approveProof.mutate()}>Konfirmasi Bukti (Owner)</Button></>}
+          </div>:<form className="space-y-2" onSubmit={e=>submit(e,()=>uploadProof.mutate())}>
+            <p>Nominal sesuai invoice: <strong>{money(credit.data?.requests.find(i=>i.id===proofRequest)?.pph_amount??0)}</strong></p>
+            <div><Label htmlFor="cg-proof-type">Jenis sesuai bukti asli</Label><select className={fieldClass} id="cg-proof-type" required value={proofType} onChange={e=>setProofType(e.target.value)}><option value="">Pilih sesuai dokumen</option><option value="pph22">PPh 22</option><option value="pph23">PPh 23</option></select></div>
+            <div><Label htmlFor="cg-proof-ref">Nomor bukti potong</Label><Input id="cg-proof-ref" required value={proofRef} onChange={e=>setProofRef(e.target.value)}/></div>
+            <div><Label htmlFor="cg-proof-date">Tanggal bukti</Label><Input id="cg-proof-date" required type="date" value={proofDay} onChange={e=>setProofDay(e.target.value)}/></div>
+            <div><Label htmlFor="cg-proof-file">PDF asli (maks. 512 KB)</Label><Input id="cg-proof-file" required type="file" accept="application/pdf" onChange={e=>setProofFile(e.target.files?.[0]??null)}/></div>
+            <Button disabled={busy||!proofFile||!proofType} type="submit">Simpan Bukti Privat</Button>
+          </form>}
+        </div>}
         {bankRequest!==null&&<form className="rounded border p-3 flex flex-wrap items-end gap-3" onSubmit={e=>submit(e,()=>reviewBank.mutate())}>
           <div><Label htmlFor="cg-bank">ID mutasi canonical CST</Label><Input id="cg-bank" required type="number" min={1} step={1} value={bankMutation} onChange={e=>{setBankMutation(e.target.value);setSettlementReview(null);}}/></div>
           <Button disabled={busy} type="submit">Review Mutasi Bank</Button><Button variant="outline" type="button" onClick={()=>{setBankRequest(null);setSettlementReview(null);}}>Batal</Button>
         </form>}
-        {settlementReview&&<div className="rounded border p-3 text-sm space-y-2"><h3 className="font-semibold">Konfirmasi rekonsiliasi</h3><p>{settlementReview.invoiceNumber} · Mutasi #{settlementReview.mutationId} · {settlementReview.bankDate}</p><p>{settlementReview.description} · {settlementReview.bankCoa.name}</p><strong>{money(settlementReview.amount)}</strong><p>Sisa tagihan tunai setelah alokasi: {money(settlementReview.remainingAfter)}</p><p>Debit bank / kredit piutang. Tidak membuat mutasi baru.</p><Button disabled={busy} onClick={()=>settleBank.mutate(settlementReview)}>Konfirmasi Rekonsiliasi (Owner)</Button></div>}
+        {settlementReview&&<div className="rounded border p-3 text-sm space-y-2"><h3 className="font-semibold">Konfirmasi rekonsiliasi</h3><p>{settlementReview.invoiceNumber} · Mutasi #{settlementReview.mutationId} · {settlementReview.bankDate}</p><p>{settlementReview.description} · {settlementReview.bankCoa.name}</p><strong>{money(settlementReview.amount)}</strong><p>Sisa tagihan tunai setelah alokasi: {money(settlementReview.remainingAfter)}</p><p>Debit bank / kredit piutang. Tidak membuat mutasi baru.</p>{settlementReview.withholding&&<p>Alokasi PPh terpisah {money(settlementReview.withholding.amount)} · Bukti {settlementReview.withholding.certificateReference}</p>}<Button disabled={busy} onClick={()=>settleBank.mutate(settlementReview)}>Konfirmasi Rekonsiliasi (Owner)</Button></div>}
         {issueReview&&<div className="rounded-lg border p-4 space-y-2"><h3 className="font-semibold">Review invoice sebelum terbit</h3>
           <p className="text-sm">Periode {issueReview.periodStart} — {issueReview.periodEnd} · Terbit {issueReview.issueDate} · TOP sampai {issueReview.dueDate}</p>
           <div className="grid grid-cols-2 gap-2 text-sm"><span>DPP</span><strong>{money(issueReview.tax.dpp)}</strong><span>PPN</span><strong>{money(issueReview.tax.ppn)}</strong><span>Bruto/AR</span><strong>{money(issueReview.tax.gross)}</strong><span>PPh</span><strong>{money(issueReview.tax.pph)}</strong><span>Tagihan bersih</span><strong>{money(issueReview.tax.net)}</strong></div>

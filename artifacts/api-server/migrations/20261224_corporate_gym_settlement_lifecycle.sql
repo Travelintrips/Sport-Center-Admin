@@ -1,5 +1,52 @@
 -- DEV candidate only. No live mutation, schedule, worker or device changes.
 BEGIN;
+-- A distinct accounting source prevents collision with invoice, payment or bank IDs.
+DO $cg$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname='public' AND t.typname='accounting_entry_source' AND t.typtype='e') THEN
+   ALTER TYPE public.accounting_entry_source ADD VALUE IF NOT EXISTS 'sport_center_corporate_withholding';
+ END IF;
+END $cg$;
+-- Private bounded PDF evidence, not a public bucket.
+CREATE TABLE sport_center.corporate_gym_withholding_documents(
+ id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ finance_request_id integer NOT NULL UNIQUE REFERENCES sport_center.corporate_gym_invoice_bindings(finance_request_id) ON DELETE RESTRICT,
+ tax_type text NOT NULL CHECK(tax_type IN ('pph22','pph23')),
+ certificate_reference text NOT NULL CHECK(length(certificate_reference) BETWEEN 5 AND 100),
+ certificate_date date NOT NULL, withheld_amount bigint NOT NULL CHECK(withheld_amount>0),
+ document_sha256 text NOT NULL UNIQUE CHECK(document_sha256 ~ '^[0-9a-f]{64}$'),
+ document_pdf bytea NOT NULL CHECK(octet_length(document_pdf) BETWEEN 20 AND 524288),
+ uploaded_by integer NOT NULL REFERENCES sport_center.users(id), created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(tax_type,certificate_reference)
+);
+CREATE TABLE sport_center.corporate_gym_withholding_reviews(
+ document_id integer PRIMARY KEY REFERENCES sport_center.corporate_gym_withholding_documents(id) ON DELETE RESTRICT,
+ review_revision text NOT NULL CHECK(review_revision ~ '^[0-9a-f]{64}$'),
+ reviewed_by integer NOT NULL REFERENCES sport_center.users(id), reviewed_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE sport_center.corporate_gym_withholding_allocations(
+ finance_request_id integer PRIMARY KEY REFERENCES sport_center.corporate_gym_invoice_bindings(finance_request_id) ON DELETE RESTRICT,
+ document_id integer NOT NULL UNIQUE REFERENCES sport_center.corporate_gym_withholding_reviews(document_id) ON DELETE RESTRICT,
+ amount bigint NOT NULL CHECK(amount>0),
+ public_entry_id integer NOT NULL UNIQUE REFERENCES public.accounting_entries(id),
+ local_journal_id integer NOT NULL UNIQUE REFERENCES sport_center.accounting_journals(id),
+ allocated_by integer NOT NULL REFERENCES sport_center.users(id), created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE sport_center.corporate_gym_withholding_documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sport_center.corporate_gym_withholding_reviews ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sport_center.corporate_gym_withholding_allocations ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON sport_center.corporate_gym_withholding_documents,sport_center.corporate_gym_withholding_reviews,sport_center.corporate_gym_withholding_allocations FROM PUBLIC,anon,authenticated,sport_center_app;
+GRANT SELECT,INSERT ON sport_center.corporate_gym_withholding_documents,sport_center.corporate_gym_withholding_reviews,sport_center.corporate_gym_withholding_allocations TO sport_center_app;
+GRANT USAGE ON SEQUENCE sport_center.corporate_gym_withholding_documents_id_seq TO sport_center_app;
+CREATE POLICY cg_wh_doc_read ON sport_center.corporate_gym_withholding_documents FOR SELECT TO sport_center_app USING(true);
+CREATE POLICY cg_wh_doc_insert ON sport_center.corporate_gym_withholding_documents FOR INSERT TO sport_center_app WITH CHECK(true);
+CREATE POLICY cg_wh_review_read ON sport_center.corporate_gym_withholding_reviews FOR SELECT TO sport_center_app USING(true);
+CREATE POLICY cg_wh_review_insert ON sport_center.corporate_gym_withholding_reviews FOR INSERT TO sport_center_app WITH CHECK(true);
+CREATE POLICY cg_wh_alloc_read ON sport_center.corporate_gym_withholding_allocations FOR SELECT TO sport_center_app USING(true);
+CREATE POLICY cg_wh_alloc_insert ON sport_center.corporate_gym_withholding_allocations FOR INSERT TO sport_center_app WITH CHECK(true);
+CREATE POLICY cg_wh_ledger_read ON public.fleet_ledger_entries FOR SELECT TO sport_center_app USING(company_id=1 AND source_type='sport_center_corporate_withholding' AND EXISTS(
+ SELECT 1 FROM sport_center.corporate_gym_withholding_reviews r WHERE r.document_id=fleet_ledger_entries.source_id));
+CREATE POLICY cg_wh_ledger_insert ON public.fleet_ledger_entries FOR INSERT TO sport_center_app WITH CHECK(company_id=1 AND source_type='sport_center_corporate_withholding' AND EXISTS(
+ SELECT 1 FROM sport_center.corporate_gym_withholding_reviews r WHERE r.document_id=fleet_ledger_entries.source_id));
 CREATE TABLE sport_center.corporate_gym_settlements(
  finance_request_id integer NOT NULL REFERENCES sport_center.corporate_gym_invoice_bindings(finance_request_id) ON DELETE RESTRICT,
  mutation_id integer PRIMARY KEY REFERENCES public.bank_mutations(id) ON DELETE RESTRICT,
@@ -42,7 +89,7 @@ BEGIN
        AND cash_total>OLD.paid_amount AND cash_total<=OLD.net_amount
        AND NEW.paid_amount=cash_total AND NEW.remaining_amount=OLD.net_amount-cash_total
        AND ((NEW.remaining_amount>0 AND NEW.invoice_status::text='partial_paid' AND NEW.status='partial_paid')
-         OR (NEW.remaining_amount=0 AND OLD.pph_amount=0 AND NEW.invoice_status::text='paid' AND NEW.status='paid'))
+         OR (NEW.remaining_amount=0 AND (OLD.pph_amount=0 OR EXISTS(SELECT 1 FROM sport_center.corporate_gym_withholding_allocations w JOIN sport_center.corporate_gym_invoice_bindings b USING(finance_request_id) WHERE b.invoice_id=OLD.id AND w.amount=OLD.pph_amount)) AND NEW.invoice_status::text='paid' AND NEW.status='paid'))
        AND (to_jsonb(NEW)-ARRAY['invoice_status','status','paid_amount','remaining_amount','updated_at']) =
            (to_jsonb(OLD)-ARRAY['invoice_status','status','paid_amount','remaining_amount','updated_at']) THEN
        RETURN NEW;
@@ -71,11 +118,11 @@ BEGIN
  IF TG_TABLE_NAME='accounting_entries' THEN entry=OLD.id;
  ELSIF TG_OP='INSERT' THEN entry=NEW.entry_id;
  ELSE entry=OLD.entry_id; END IF;
- IF EXISTS(SELECT 1 FROM sport_center.corporate_gym_settlements WHERE public_entry_id=entry) THEN
+ IF EXISTS(SELECT 1 FROM sport_center.corporate_gym_settlements WHERE public_entry_id=entry UNION ALL SELECT 1 FROM sport_center.corporate_gym_withholding_allocations WHERE public_entry_id=entry) THEN
    RAISE EXCEPTION 'CG_SETTLEMENT_JOURNAL_LOCKED' USING ERRCODE='23514';
  END IF;
  IF TG_TABLE_NAME='accounting_entry_lines' AND TG_OP='UPDATE' THEN
-   IF EXISTS(SELECT 1 FROM sport_center.corporate_gym_settlements WHERE public_entry_id=NEW.entry_id) THEN
+   IF EXISTS(SELECT 1 FROM sport_center.corporate_gym_settlements WHERE public_entry_id=NEW.entry_id UNION ALL SELECT 1 FROM sport_center.corporate_gym_withholding_allocations WHERE public_entry_id=NEW.entry_id) THEN
      RAISE EXCEPTION 'CG_SETTLEMENT_JOURNAL_LOCKED' USING ERRCODE='23514';
    END IF;
  END IF;
@@ -98,7 +145,7 @@ BEGIN
     AND i.status=i.invoice_status::text
     AND i.paid_amount=(SELECT sum(s.settled_amount) FROM sport_center.corporate_gym_settlements s WHERE s.finance_request_id=b.finance_request_id)
     AND i.paid_amount+i.remaining_amount=i.net_amount
-    AND ((i.invoice_status::text='partial_paid' AND i.remaining_amount>0) OR (i.invoice_status::text='paid' AND i.remaining_amount=0 AND i.pph_amount=0))
+    AND ((i.invoice_status::text='partial_paid' AND i.remaining_amount>0) OR (i.invoice_status::text='paid' AND i.remaining_amount=0 AND (i.pph_amount=0 OR EXISTS(SELECT 1 FROM sport_center.corporate_gym_withholding_allocations w WHERE w.finance_request_id=b.finance_request_id AND w.amount=i.pph_amount))))
     AND m.status='posted' AND m.journal_entry_id=e.id AND m.accounting_posted
     AND m.linked_transaction_type='sport_center_invoice' AND m.linked_transaction_id=i.id
     AND m.mutation_key=NEW.mutation_key AND m.transaction_date::text=NEW.bank_date::text AND m.amount=NEW.settled_amount
@@ -111,6 +158,28 @@ END $$;
 CREATE CONSTRAINT TRIGGER cg_settlement_complete AFTER INSERT ON sport_center.corporate_gym_settlements
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION sport_center.check_corporate_gym_settlement();
 REVOKE ALL ON FUNCTION sport_center.guard_corporate_gym_settlement_bank(),sport_center.guard_corporate_gym_settlement_entry(),sport_center.check_corporate_gym_settlement() FROM PUBLIC,anon,authenticated;
+CREATE FUNCTION sport_center.check_cg_withholding_allocation() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $cg$
+BEGIN
+ IF NOT EXISTS(SELECT 1 FROM sport_center.corporate_gym_withholding_documents d
+ JOIN sport_center.corporate_gym_withholding_reviews r ON r.document_id=d.id
+ JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=d.finance_request_id
+ JOIN sport_center.company_invoices i ON i.id=b.invoice_id
+ JOIN public.accounting_entries e ON e.id=NEW.public_entry_id
+ WHERE d.id=NEW.document_id AND d.finance_request_id=NEW.finance_request_id
+ AND d.withheld_amount=NEW.amount AND i.pph_amount=NEW.amount AND i.invoice_status::text='paid' AND i.status='paid' AND i.remaining_amount=0
+ AND e.company_id=1 AND e.source::text='sport_center_corporate_withholding' AND e.source_id=d.id AND e.status::text='posted'
+ AND e.total_debit=NEW.amount AND e.total_credit=NEW.amount
+ AND EXISTS(SELECT 1 FROM public.accounting_entry_lines l JOIN public.chart_of_accounts c ON c.id=l.account_id
+ WHERE l.entry_id=e.id AND c.code=CASE d.tax_type WHEN 'pph22' THEN '1-1074-CST' WHEN 'pph23' THEN '1-1075-CST' END AND l.debit=NEW.amount AND l.credit=0)
+ AND EXISTS(SELECT 1 FROM public.accounting_entry_lines l JOIN public.chart_of_accounts c ON c.id=l.account_id
+ WHERE l.entry_id=e.id AND c.code='1-1030-CST' AND l.credit=NEW.amount AND l.debit=0))
+ THEN RAISE EXCEPTION 'CG_WITHHOLDING_EVIDENCE_REQUIRED' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $cg$;
+REVOKE ALL ON FUNCTION sport_center.check_cg_withholding_allocation() FROM PUBLIC,anon,authenticated;
+CREATE CONSTRAINT TRIGGER cg_wh_allocation_complete AFTER INSERT ON sport_center.corporate_gym_withholding_allocations
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION sport_center.check_cg_withholding_allocation();
 -- Corporate employees are separate from ordinary paid membership. Registration
 -- explicitly links a pre-existing verified membership mapping; no fake payment.
 CREATE TABLE sport_center.corporate_gym_device_assignments(

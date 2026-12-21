@@ -1,6 +1,7 @@
 import {sql} from "drizzle-orm";
 import {assertOpenIssuePeriod,businessConflict,corporateGymReviewHash,type IssueTx} from "./corporateGymInvoiceIssuance";
 import {validDay} from "./corporateGymDraftPolicy";
+import {withholdingAllocationReview,postCorporateWithholding} from "./corporateGymWithholding";
 
 type Row=Record<string,unknown>;
 const one=async(tx:IssueTx,q:Parameters<IssueTx["execute"]>[0],message:string):Promise<Row>=>{
@@ -44,9 +45,9 @@ export async function reviewCorporateSettlement(tx:IssueTx,contractId:number,req
   FROM public.bank_mutations WHERE id=${mutationId}${write?sql` FOR UPDATE`:sql``}`,"Mutasi bank canonical tidak ditemukan");
  const amount=id(m.amount),day=String(m.transaction_date),key=String(m.mutation_key??"");
  if(amount>remaining)businessConflict("Nominal mutasi melebihi sisa tagihan");
- // A partial receipt can reduce AR on a withholding invoice, but the final
- // cash receipt must wait for the independently verified tax allocation.
- if(pph>0&&amount===remaining)businessConflict("Pelunasan terakhir memerlukan bukti potong terverifikasi dan alokasi PPh resmi");
+ // Owner-reviewed customer certificate and distinct AR allocation are required
+ // for the final cash receipt. Never recognize withheld tax as bank cash.
+ const withholding=pph>0&&amount===remaining?await withholdingAllocationReview(tx,contractId,requestId,pph):null;
  const now=String((await one(tx,sql`SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day`,"Tanggal bank tidak tersedia")).day);
  if(Number(m.company_id)!==1||m.source!=="bank_import"||m.direction!=="IN"||m.status!=="unmatched"||m.accounting_posted!==false||
    m.journal_entry_id!=null||m.linked_transaction_type!=null||m.linked_transaction_id!=null||m.matched_payment_id!=null||m.matched_order_id!=null||
@@ -77,7 +78,7 @@ export async function reviewCorporateSettlement(tx:IssueTx,contractId:number,req
  await assertOpenIssuePeriod(tx,day);
  const review={contractId,requestId,invoiceId,invoiceNumber:String(i.invoice_number),mutationId,mutationKey:key,
     canonicalKey:String(m.canonical_key),bankDate:day,bankAccountId:id(m.bank_account_id),importBatchId:batch,importRowId:importRow,
-    description:String(m.description),amount,paidBefore:paid,remainingBefore:remaining,remainingAfter:remaining-amount,pph,bankCoa:{id:id(coa.id),code:String(coa.code),name:String(coa.name)},
+    description:String(m.description),amount,paidBefore:paid,remainingBefore:remaining,remainingAfter:remaining-amount,pph,withholding,bankCoa:{id:id(coa.id),code:String(coa.code),name:String(coa.name)},
     arCoa:{id:id(ar.id),code:String(ar.code),name:String(ar.name)},journalId:id(journal.id),issuedEntry};
  return {...review,reviewRevision:corporateGymReviewHash(review)};
 }
@@ -122,10 +123,11 @@ export async function postCorporateSettlement(tx:IssueTx,r:SettlementReview,acto
    linked_transaction_id=${r.invoiceId} WHERE id=${r.importRowId} AND import_batch_id=${r.importBatchId} AND journal_entry_id IS NULL RETURNING id`,"Baris import telah digunakan");
  await tx.execute(sql`INSERT INTO sport_center.corporate_gym_settlements(finance_request_id,mutation_id,mutation_key,bank_date,settled_amount,public_entry_id,
    local_journal_id,review_revision,settled_by) VALUES(${r.requestId},${r.mutationId},${r.mutationKey},${r.bankDate}::date,${r.amount},${entry},${local},${r.reviewRevision},${actor})`);
+ const withholdingEntryId=r.withholding?await postCorporateWithholding(tx,r.withholding,r.requestId,r.arCoa,actor):null;
  const paymentStatus=r.remainingAfter===0?"paid":"partial_paid";
  await one(tx,sql`UPDATE sport_center.company_invoices SET invoice_status=${paymentStatus},status=${paymentStatus},
    paid_amount=${r.paidBefore+r.amount},remaining_amount=${r.remainingAfter}
    WHERE id=${r.invoiceId} AND invoice_status IN('unpaid','partial_paid') AND paid_amount=${r.paidBefore} AND remaining_amount=${r.remainingBefore} RETURNING id`,"Status invoice telah berubah");
  return {invoiceId:r.invoiceId,invoiceNumber:r.invoiceNumber,mutationId:r.mutationId,entryId:entry,localId:local,bankDate:r.bankDate,
-   amount:r.amount,paymentStatus,remainingAmount:r.remainingAfter,reused:false};
+   amount:r.amount,paymentStatus,remainingAmount:r.remainingAfter,withholdingEntryId,reused:false};
 }

@@ -48,13 +48,17 @@ app.use((req, res, next) => {
 // Capture raw body buffer before JSON parsing — needed for Paylabs webhook signature verification.
 // express.json() re-serialises req.body which may differ from the original bytes (whitespace, key
 // order). Storing the raw buffer lets verifyPaylabsSignature work on the exact bytes Paylabs signed.
-app.use(
-  express.json({
-    verify: (req: any, _res, buf) => {
-      req.rawBody = buf;
-    },
-  }),
-);
+const generalJsonParser=express.json({
+  verify: (req: any, _res, buf) => { req.rawBody = buf; },
+});
+// A bounded exception only for the private corporate evidence upload.
+// Keep existing payload limits/signature raw-body behavior everywhere else.
+const corporateProofJsonParser=express.json({limit:"768kb"});
+app.use((req,res,next)=>{
+  if(req.method==="POST"&&/^\/(?:api\/)?corporate-gym\/drafts\/\d+\/finance-request\/\d+\/withholding-proof\/?$/.test(req.path))
+    return corporateProofJsonParser(req,res,next);
+  return generalJsonParser(req,res,next);
+});
 app.use(express.urlencoded({ extended: true }));
 
 // The bootstrap listener opens the port before external startup dependencies

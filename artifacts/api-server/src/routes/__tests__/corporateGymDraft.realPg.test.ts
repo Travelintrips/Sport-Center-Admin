@@ -383,6 +383,33 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect((await request(app).post(ep+"/settlement-review").set("Authorization",admin).send({mutationId:last})).status).toBe(400);
     expect((await pool.query("SELECT invoice_status,paid_amount::int,remaining_amount::int FROM sport_center.company_invoices WHERE id=$1",[info.invoice_id])).rows[0]).toEqual({invoice_status:"partial_paid",paid_amount:50000,remaining_amount:51000});
     expect((await pool.query("SELECT status,journal_entry_id FROM public.bank_mutations WHERE id=$1",[last])).rows[0]).toEqual({status:"unmatched",journal_entry_id:null});
+    const proofPath=ep+"/withholding-proof";
+    // Test-only PDF-shaped content, not an official certificate.
+    const pdf=Buffer.from("%PDF-1.4\n% SYNTHETIC CORPORATE QA ONLY\n%%EOF\n");
+    const input={taxType:"pph23",certificateReference:"QA-PROOF-0001",certificateDate:day,amount:10000,pdfBase64:pdf.toString("base64")};
+    expect((await request(app).post(proofPath).set("Authorization",ordinaryAdmin).send(input)).status).toBe(403);
+    expect((await request(app).post(proofPath).set("Authorization",admin).send({...input,amount:9999})).status).toBe(400);
+    const uploaded=await request(app).post(proofPath).set("Authorization",admin).send(input);
+    expect(uploaded.status).toBe(201);expect(uploaded.body).toMatchObject({reviewed:false,allocated:false,amount:10000});
+    expect(uploaded.body.pdfBase64).toBeUndefined();
+    expect((await request(app).get(proofPath+"/file").set("Authorization",customer)).status).toBe(403);
+    expect((await request(app).get(proofPath+"/file").set("Authorization",admin)).status).toBe(200);
+    expect((await request(app).post(ep+"/settlement-review").set("Authorization",admin).send({mutationId:last})).status).toBe(400);
+    expect((await request(app).post(proofPath+"/confirm").set("Authorization",admin).send({reviewRevision:"stale",confirmOriginal:true})).status).toBe(400);
+    expect((await request(app).post(proofPath+"/confirm").set("Authorization",admin).send({reviewRevision:uploaded.body.reviewRevision,confirmOriginal:false})).status).toBe(400);
+    expect((await request(app).post(proofPath+"/confirm").set("Authorization",admin).send({reviewRevision:uploaded.body.reviewRevision,confirmOriginal:true})).body.reviewed).toBe(true);
+    const finalReview=await request(app).post(ep+"/settlement-review").set("Authorization",admin).send({mutationId:last});
+    expect(finalReview.status).toBe(200);expect(finalReview.body.withholding).toMatchObject({amount:10000,taxType:"pph23"});
+    const finish=await request(app).post(ep+"/settle").set("Authorization",admin).send({mutationId:last,reviewRevision:finalReview.body.reviewRevision});
+    expect(finish.status).toBe(201);expect(finish.body).toMatchObject({paymentStatus:"paid",remainingAmount:0});
+    expect((await pool.query("SELECT invoice_status,paid_amount::int,remaining_amount::int FROM sport_center.company_invoices WHERE id=$1",[info.invoice_id])).rows[0]).toEqual({invoice_status:"paid",paid_amount:101000,remaining_amount:0});
+    const gl=await pool.query("SELECT c.code,l.debit::int,l.credit::int FROM public.accounting_entries e JOIN public.accounting_entry_lines l ON l.entry_id=e.id JOIN public.chart_of_accounts c ON c.id=l.account_id WHERE e.id=$1 ORDER BY c.code",[finish.body.withholdingEntryId]);
+    expect(gl.rows).toEqual([{code:"1-1030-CST",debit:0,credit:10000},{code:"1-1075-CST",debit:10000,credit:0}]);
+    expect((await request(app).get(proofPath).set("Authorization",admin)).body.allocated).toBe(true);
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.corporate_gym_withholding_allocations WHERE finance_request_id=$1",[info.id])).rows[0].n).toBe(1);
+    expect((await request(app).post(ep+"/settle").set("Authorization",admin).send({mutationId:last,reviewRevision:finalReview.body.reviewRevision})).status).toBe(200);
+    const secure=await pool.query("SELECT has_table_privilege('anon','sport_center.corporate_gym_withholding_documents','SELECT') a,has_table_privilege('authenticated','sport_center.corporate_gym_withholding_documents','SELECT') b,has_table_privilege('sport_center_app','sport_center.corporate_gym_withholding_documents','UPDATE') c");
+    expect(secure.rows[0]).toEqual({a:false,b:false,c:false});
   });
 
 });

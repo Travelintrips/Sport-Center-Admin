@@ -64,7 +64,8 @@ BEGIN
    IF n=0 THEN target:=2;
    ELSIF n<>1 THEN RETURN false;
    ELSE
-     SELECT v.invoice_status::text AS status,v.remaining_amount,v.net_amount,b.due_on,e.status::text AS ar_status,
+     SELECT v.invoice_status::text AS status,v.remaining_amount,v.net_amount,v.pph_amount,b.due_on,e.status::text AS ar_status,
+     (SELECT w.amount FROM sport_center.corporate_gym_withholding_allocations w WHERE w.finance_request_id=f.id) AS pph_allocated,
      (SELECT COALESCE(sum(s.settled_amount),0) FROM sport_center.corporate_gym_settlements s WHERE s.finance_request_id=f.id) AS settled
      INTO i FROM sport_center.corporate_gym_finance_requests f JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id
      JOIN sport_center.company_invoices v ON v.id=b.invoice_id JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=f.id
@@ -73,7 +74,7 @@ BEGIN
      IF NOT FOUND OR i.ar_status<>'posted' OR i.remaining_amount IS NULL OR i.remaining_amount<0 THEN RETURN false; END IF;
      IF i.status IN ('cancelled','voided') THEN target:=2;
      ELSIF i.remaining_amount=0 THEN
-       IF i.status='paid' AND i.net_amount=i.settled THEN target:=1; ELSE RETURN false; END IF;
+       IF i.status='paid' AND i.net_amount=i.settled AND (i.pph_amount=0 OR i.pph_amount=i.pph_allocated) THEN target:=1; ELSE RETURN false; END IF;
      ELSIF i.status NOT IN ('unpaid','partial_paid') THEN RETURN false;
      ELSIF credit_enabled IS TRUE AND today<=i.due_on+c.grace_days THEN target:=1;
      ELSE target:=2; END IF;

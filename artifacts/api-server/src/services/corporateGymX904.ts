@@ -154,14 +154,15 @@ export async function contractEligibility(tx:IssueTx,contractId:number,day:strin
  FROM sport_center.corporate_gym_contract_drafts c JOIN sport_center.corporate_gym_credit_approvals a ON a.contract_id=c.id
  WHERE c.id=${contractId}`,"Persetujuan kredit tidak tersedia");
  const grace=Number(c.grace_days);
- const f=await tx.execute(sql`SELECT f.period_start::text,f.period_end::text,b.due_on::text,i.remaining_amount::text,i.invoice_status::text,
- p.public_entry_id,e.status::text AS ar_status,s.finance_request_id AS settlement_id,b.invoice_id
+ const f=await tx.execute(sql`SELECT f.period_start::text,f.period_end::text,b.due_on::text,i.remaining_amount::text,i.invoice_status::text,i.pph_amount::text,
+ p.public_entry_id,e.status::text AS ar_status,s.finance_request_id AS settlement_id,b.invoice_id,w.amount::text AS pph_allocated
  FROM sport_center.corporate_gym_finance_requests f
  JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id
  JOIN sport_center.company_invoices i ON i.id=b.invoice_id
  JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=f.id
  LEFT JOIN public.accounting_entries e ON e.id=p.public_entry_id
  LEFT JOIN LATERAL (SELECT finance_request_id FROM sport_center.corporate_gym_settlements WHERE finance_request_id=f.id GROUP BY finance_request_id HAVING sum(settled_amount)=i.net_amount) s ON true
+ LEFT JOIN sport_center.corporate_gym_withholding_allocations w ON w.finance_request_id=f.id
  WHERE f.contract_id=${contractId} ORDER BY f.period_start`);
  const pastDue=f.rows.some(x=>Number(x.remaining_amount)>0&&day>addDays(String(x.due_on),grace));
  if(day<String(c.start_date)||day>String(c.end_date)||pastDue)return "suspend" as const;
@@ -175,7 +176,7 @@ export async function contractEligibility(tx:IssueTx,contractId:number,day:strin
     periodStart:String(x.period_start),periodEnd:String(x.period_end),dueDate:String(x.due_on),graceDays:grace,
     approved:true,rosterCurrent:true,identityVerified:true,invoiceIssued:!!x.invoice_id,arPosted:x.ar_status==="posted",
     invoiceVoided:x.invoice_status==="cancelled"||x.invoice_status==="voided",
-    remainingAmount:Number(x.remaining_amount),settlementVerified:x.settlement_id!=null&&x.invoice_status==="paid"});
+    remainingAmount:Number(x.remaining_amount),settlementVerified:x.settlement_id!=null&&x.invoice_status==="paid"&&(Number(x.pph_amount)===0||Number(x.pph_allocated)===Number(x.pph_amount))});
 }
 async function assignedIdentity(tx:IssueTx,contractId:number,rosterId:number){
  const row=await exact(tx,sql`SELECT a.*,r.employee_name,r.replaced_at FROM sport_center.corporate_gym_device_assignments a
