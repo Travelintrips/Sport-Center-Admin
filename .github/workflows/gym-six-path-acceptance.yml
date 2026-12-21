@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cycle: [1, 2, 3]
+        cycle: [1, 2, 3, full]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -35,5 +35,5 @@ jobs:
       - name: Run six booking paths against disposable PostgreSQL
         shell: pwsh
         run: |
-          node scripts/sc934-mandiri-local.cjs
+          if ('${{ matrix.cycle }}' -eq 'full') { node scripts/sc934-mandiri-local.cjs --full } else { node scripts/sc934-mandiri-local.cjs }
           if ($LASTEXITCODE -ne 0) { throw "Six-path acceptance failed" }
