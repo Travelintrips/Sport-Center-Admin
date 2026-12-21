@@ -88,14 +88,14 @@ try {
     ["POST", "/api/auth/logout"], ["POST", "/api/payments/proof-upload"],
     ["GET", "/api/admin/release-approval"], ["GET", "/iclock/cdata"],
     ["GET", "/api/bookings/161/dates"], ["GET", "/api/company-invoices"],
-    ["GET", "/api/bookings?%5fmethod=PATCH"],
+    ["GET", "/api/sc958-preview/bookings?%5fmethod=PATCH"], ["GET", "/api/bookings"],
   ]) assert.equal((await fetch(base + path, {method})).status, 403, method + " " + path);
-  assert.equal((await fetch(base + "/api/bookings", {headers: {"X-HTTP-Method-Override":"PATCH"}})).status, 403);
+  assert.equal((await fetch(base + "/api/sc958-preview/bookings", {headers: {"X-HTTP-Method-Override":"PATCH"}})).status, 403);
   assert.equal(handlerCalls, 0);
-  const response = await fetch(base + "/api/bookings?paidDateFrom=2026-12-07");
+  const response = await fetch(base + "/api/sc958-preview/bookings?paidDateFrom=2026-12-07");
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), [{id: 161, paid_date: "2026-12-07"}]);
-  assert.equal((await fetch(base + "/api/bookings/161", {method:"HEAD"})).status, 200);
+  assert.equal((await fetch(base + "/api/sc958-preview/bookings/161", {method:"HEAD"})).status, 200);
   assert.equal(handlerCalls, 2);
   assert.deepEqual((await admin.query("SELECT id, paid_date::text FROM public.sc958_bookings")).rows,
     [{id:161, paid_date:"2026-12-07"}]);

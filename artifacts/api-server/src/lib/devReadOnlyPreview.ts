@@ -34,8 +34,9 @@ export async function verifyReadOnlyPreviewConnection(db: { query(sql: string): 
 // Do not admit login, uploads, sync, payment actions, device commands, or
 // invoice routes. Existing application authentication/authorization still runs.
 const reads = new Set([
-  "/api/health", "/api/healthz", "/api/readiness", "/api/auth/me",
-  "/api/bookings", "/api/bookings/groups", "/api/facilities",
+  "/api/health", "/api/healthz", "/api/readiness",
+  "/api/sc958-preview", "/api/sc958-preview/session", "/api/sc958-preview/bookings",
+  "/api/sc958-preview/bookings/161",
 ]);
 export function isAllowedReadOnlyPreviewRequest(method: string, rawUrl: string, headers: IncomingHttpHeaders): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
@@ -44,5 +45,5 @@ export function isAllowedReadOnlyPreviewRequest(method: string, rawUrl: string, 
   if (!path.startsWith("/") || /[%\\#]|\.\.|\/\//.test(path)) return false;
   const query = new URLSearchParams(rawUrl.includes("?") ? rawUrl.slice(rawUrl.indexOf("?") + 1) : "");
   if ([...query.keys()].some(key => /^(?:_method|method|http_method)$/i.test(key))) return false;
-  return reads.has(path) || /^\/api\/bookings\/[1-9]\d*$/.test(path);
+  return reads.has(path);
 }

@@ -10,18 +10,24 @@ import { readOnlyPreviewRequested, verifyReadOnlyPreviewConnection, isAllowedRea
 const { port, revision } = assertDevStagingEnvironment(process.env);
 const readOnlyPreview = readOnlyPreviewRequested(process.env);
 const [
-  { default: app },
   { startPaymentMirrorMigration },
   { markStartupReady },
   { pool },
 ] = await Promise.all([
-  import("./app"),
   import("./lib/paymentMirrorMigration"),
   import("./lib/startupReadiness"),
   import("@workspace/db"),
 ]);
 
-if (readOnlyPreview) await verifyReadOnlyPreviewConnection(pool);
+let app: import("express").Express;
+if (readOnlyPreview) {
+  const { createReadOnlyProjectionApp, previewAdminId, verifyReadOnlyProjectionRole } = await import("./lib/devReadOnlyProjectionApp");
+  await verifyReadOnlyPreviewConnection(pool);
+  await verifyReadOnlyProjectionRole(pool);
+  app = createReadOnlyProjectionApp(pool, previewAdminId(process.env));
+} else {
+  app = (await import("./app")).default;
+}
 await startPaymentMirrorMigration({ verifyOnly: true });
 markStartupReady();
 
@@ -35,6 +41,9 @@ const server = createServer((req, res) => {
       res.end(JSON.stringify({ code: "DEV_READONLY_PREVIEW_OPERATION_DISABLED" }));
       return;
     }
+    // The preview app has no regular booking, auth, invoice, or worker routes.
+    app(req, res);
+    return;
   }
   if (!isAllowedDevStagingRequest(req.method ?? "", req.url ?? "", process.env)) {
     res.writeHead(403, { "Content-Type": "application/json" });
