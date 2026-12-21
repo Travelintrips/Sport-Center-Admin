@@ -29,6 +29,26 @@ jobs:
           node-version: 22
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - name: Execute existing staging startup fail-closed checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          node artifacts/api-server/build.mjs --dev-staging
+          entry=artifacts/api-server/dev-staging-dist/index.mjs
+          test -s "$entry"
+          node --check "$entry"
+          check_rejection() {
+            local expected="$1"
+            shift
+            local output status=0
+            output=$(timeout 15s env -i PATH="$PATH" "$@" node "$entry" 2>&1) || status=$?
+            test "$status" -eq 1
+            grep -F "$expected" <<< "$output"
+          }
+          check_rejection DEV_STAGING_REQUIRES_DEVELOPMENT NODE_ENV=test
+          check_rejection DEV_STAGING_DATABASE_REQUIRED NODE_ENV=development APP_ENV=development
+          check_rejection DEV_STAGING_WRONG_DATABASE NODE_ENV=development APP_ENV=development SUPABASE_DATABASE_URL_DEV=postgresql://invalid:invalid@127.0.0.1:1/isolated
+          echo "STAGING_STARTUP_FAIL_CLOSED_PASS; no database connection or listener"
       - name: Verify package identity and integrity
         shell: bash
         run: |
