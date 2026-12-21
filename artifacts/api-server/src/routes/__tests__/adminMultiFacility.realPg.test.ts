@@ -76,6 +76,13 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     // posting or live settlement worker is invoked by this disposable fixture.
     await pool.query(`CREATE TABLE sport_center.payment_settlement_batches (id serial PRIMARY KEY, status text NOT NULL)`);
     await pool.query(`CREATE TABLE sport_center.payment_settlement_items (id serial PRIMARY KEY, settlement_id integer NOT NULL, payment_id integer NOT NULL, item_status text NOT NULL)`);
+    // The atomic matcher reads MDR configuration inside the correction transaction.
+    // Minimal read schema only; no live configuration or bank data is copied.
+    await pool.query(`CREATE TABLE sport_center.uat_qris_mdr_configs (
+      company_id integer NOT NULL, bank_account_id text NOT NULL,
+      provider_code text NOT NULL, expected_mdr_rate numeric NOT NULL,
+      rate_tolerance numeric NOT NULL, effective_from date NOT NULL, effective_until date
+    )`);
     await pool.query(`
       INSERT INTO sport_center.sport_facilities
         (id, name, category, price_per_hour, open_time, close_time, min_duration, booking_mode, is_active)
@@ -399,8 +406,8 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     });
     const before = await snapshot();
     // Preparation INSERT succeeds; the later matcher UPDATE must fail.
-    await pool.query(`CREATE FUNCTION sport_center.qa_fail_matcher() RETURNS trigger LANGUAGE plpgsql AS $
-      BEGIN RAISE EXCEPTION 'ISOLATED_MATCHER_FAILURE'; END $;
+    await pool.query(`CREATE FUNCTION sport_center.qa_fail_matcher() RETURNS trigger LANGUAGE plpgsql AS $qa_matcher$
+      BEGIN RAISE EXCEPTION 'ISOLATED_MATCHER_FAILURE'; END; $qa_matcher$;
       CREATE TRIGGER qa_fail_matcher BEFORE UPDATE ON sport_center.bank_mutations
       FOR EACH ROW EXECUTE FUNCTION sport_center.qa_fail_matcher();`);
     try {
@@ -411,6 +418,12 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     } finally {
       await pool.query("DROP TRIGGER qa_fail_matcher ON sport_center.bank_mutations; DROP FUNCTION sport_center.qa_fail_matcher()");
     }
+    // With only the failure injection removed, the same correction must succeed.
+    const retried = await correctMembershipDate(booking.id);
+    expect(retried.status).toBe(200);
+    expect(retried.body.dateCorrectionReconciliation).toBe("completed");
+    expect((await pool.query("SELECT transaction_date::text FROM sport_center.bank_mutations WHERE mutation_key=$1", ["SC-PAY-" + payment.id])).rows)
+      .toEqual([{transaction_date:"2026-12-08"}]);
   });
 
   test("SC957: settled payment rejects date PATCH with no allocation and no date writes", async () => {
