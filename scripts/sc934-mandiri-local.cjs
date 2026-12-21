@@ -7,6 +7,7 @@ const cp = require('node:child_process');
 const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 
+const full = process.argv.includes('--full');
 const root = path.resolve(__dirname, '..');
 const api = path.join(root, 'artifacts/api-server');
 const ui = path.join(root, 'artifacts/sport-center/dist/public/index.html');
@@ -55,8 +56,8 @@ try {
     GYM_X904_PAID_GYM_FAST_WAKE_ENABLED:'false', FORCE_COLOR:'0'};
   const res=cp.spawnSync(process.execPath,['--experimental-vm-modules','--require',path.join(__dirname,'sc934-loopback-only.cjs'),
     'node_modules/jest/bin/jest.js','--runInBand','--runTestsByPath','src/routes/__tests__/gymPublicPinPipeline.realPg.test.ts',
-    '--testNamePattern','SC934 (browser|cancel|protected paid|guard)|finance-rejected receipt can subsequently be cancelled','--verbose=false','--testTimeout=90000'],{
-    cwd:api,env:testEnv,windowsHide:true,encoding:'utf8',timeout:240000,maxBuffer:4194304});
+    ...(full ? [] : ['--testNamePattern','SC934 (browser|cancel|protected paid|guard)|finance-rejected receipt can subsequently be cancelled']),'--verbose=false','--testTimeout=90000'],{
+    cwd:api,env:testEnv,windowsHide:true,encoding:'utf8',timeout:full ? 1200000 : 240000,maxBuffer:16777216});
   const logs=[res.stdout||'',res.stderr||''].join('\n').replace(/https?:\/\/[^\s"']+|postgres(?:ql)?:\/\/[^\s"']+/g,'<URL>')
     .replace(/(ticket|authorization|bearer|secret|token)[=: ]+[\w.=/-]{12,}/ig,'[redacted]')
     .replaceAll(disposablePassword,'[local]').replaceAll(testEnv.SESSION_SECRET,'[local]');
@@ -64,7 +65,7 @@ try {
   console.log(evidence.join('\n'));
   if(res.status!==0) console.log(logs.slice(-3200));
   if(res.error) throw new Error('Test process failed: '+res.error.code);
-  const ok = res.status===0 && /\b15 passed,/.test(logs) && (logs.match(/CANCEL_PASS/g)||[]).length===6 &&
+  const ok = res.status===0 && (full ? /Tests:\s+312 passed, 312 total/.test(logs) : /\b15 passed,/.test(logs)) && (logs.match(/CANCEL_PASS/g)||[]).length===6 &&
     (logs.match(/PAID_LIFECYCLE_PASS/g)||[]).length===4 && (logs.match(/BROWSER_PASS/g)||[]).length===2 &&
     logs.includes('SC934 ROLLBACK_PASS') && logs.includes('SC934 KEEP_HISTORY_PASS') &&
     logs.includes('ISOLATED_CLOCK_RESTORED') && logs.includes('"restored":true');
