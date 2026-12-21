@@ -1,0 +1,35 @@
+name: SC957 payment date correction isolated checks
+
+on:
+  pull_request:
+    paths:
+      - "artifacts/api-server/src/lib/paymentDateCorrectionPolicy*"
+      - "artifacts/api-server/src/routes/bookings.ts"
+      - ".github/workflows/sc957-date-correction-checks.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  policy-typecheck:
+    name: Synthetic policy tests and API typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NODE_ENV: test
+      APP_ENV: development
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Policy tests with synthetic inputs only
+        run: NODE_OPTIONS=--experimental-vm-modules pnpm --filter @workspace/api-server exec jest --runInBand --runTestsByPath src/lib/paymentDateCorrectionPolicy.test.ts
+      - name: Typecheck API and workspace libraries
+        run: pnpm --filter @workspace/api-server run typecheck
