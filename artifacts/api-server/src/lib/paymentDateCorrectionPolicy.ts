@@ -9,7 +9,7 @@ export type DateCorrectionBankEvidence = {
   matchedPaymentId?: number | null;
   status?: string | null;
   accountingPosted?: boolean | null;
-  journalId?: number | null;
+  journalId?: string | null;
 };
 
 export function paymentDateCorrectionBlocker(input: {
