@@ -717,6 +717,61 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       .toEqual([{transaction_date:"2026-12-08"}]);
   });
 
+  test.each(["approved", "posted_evidence", "approved_match"])(
+    "SC957: concurrent finality %s cannot be overwritten by an already-started matcher",
+    async (finality) => {
+      const mutation = (await pool.query(`INSERT INTO sport_center.bank_mutations
+        (company_id,bank_account_id,transaction_date,description,credit_amount,debit_amount,amount,direction,mutation_key,status)
+        VALUES (1,'fixture-bank','2026-12-04','ISOLATED biaya admin',0,15000,15000,'OUT',$1,'unmatched') RETURNING id`,
+        ["SC958-RACE-"+finality])).rows[0];
+      const id = Number(mutation.id);
+      const {runMatching} = await import("../../lib/bankMatcher.js");
+      const writer = await pool.connect();
+      let matching: ReturnType<typeof runMatching> | undefined;
+      let matchingError: unknown;
+      let locked = false;
+      try {
+        await writer.query("BEGIN");
+        locked = true;
+        const pid = (await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        await writer.query("SELECT id FROM sport_center.bank_mutations WHERE id=$1 FOR UPDATE", [id]);
+        // Start the real matcher before the independent finalizer commits.
+        // Wait for actual PostgreSQL lock contention, not timing guesses.
+        matching = runMatching([id]);
+        void matching.catch(error => { matchingError = error; });
+        const deadline=Date.now()+8000;
+        let blocked=false;
+        while(Date.now()<deadline) {
+          if(matchingError) throw matchingError;
+          const waiting=(await writer.query("SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE $1 = ANY(pg_blocking_pids(a.pid))) AS blocked",[pid])).rows[0].blocked;
+          if(waiting){blocked=true;break;}
+          await new Promise(resolve=>setTimeout(resolve,25));
+        }
+        expect(blocked).toBe(true);
+        if(finality==="approved") {
+          await writer.query("UPDATE sport_center.bank_mutations SET status='approved' WHERE id=$1",[id]);
+        } else if(finality==="posted_evidence") {
+          await writer.query("UPDATE sport_center.bank_mutations SET accounting_posted=true WHERE id=$1",[id]);
+        } else {
+          await writer.query(`INSERT INTO sport_center.bank_reconciliation_matches
+            (mutation_id,candidate_type,candidate_id,match_score,status)
+            VALUES ($1,'expense',900001,100,'approved')`,[id]);
+        }
+        const finalMutation=(await writer.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1",[id])).rows;
+        const finalMatches=(await writer.query("SELECT * FROM sport_center.bank_reconciliation_matches WHERE mutation_id=$1 ORDER BY id",[id])).rows;
+        await writer.query("COMMIT"); locked=false;
+        await matching;
+        expect((await pool.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1",[id])).rows).toEqual(finalMutation);
+        expect((await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches WHERE mutation_id=$1 ORDER BY id",[id])).rows).toEqual(finalMatches);
+        console.info("SC958_MATCHER_CONCURRENT_"+String(finality).toUpperCase()+"=PASS");
+      } finally {
+        if(locked) await writer.query("ROLLBACK");
+        writer.release();
+        if(matching) await matching.catch(()=>undefined);
+      }
+    }, 20000,
+  );
+
   test("SC957: settled payment rejects date PATCH with no allocation and no date writes", async () => {
     const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
     const booking = await seedMembershipDateBooking(membership.id, "ISOLATED-SC-SETTLED-DATE");
