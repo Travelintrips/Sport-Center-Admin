@@ -22,6 +22,7 @@ if (isolatedUrl && (
 
 suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
   let request: any;
+  let isolatedRouteApp: any;
   let nextOrder = 0;
   let rescheduleToken: string;
   const dialect = new PgDialect();
@@ -151,6 +152,7 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     app.use("/api", paymentsRouter);
     app.use("/api", router);
     request = supertest(app);
+    isolatedRouteApp = app;
   }, 30000);
 
   afterAll(async () => {
@@ -364,6 +366,151 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       .set("Authorization", "Bearer " + rescheduleToken)
       .send({ paymentDate: "2026-12-08", paymentDateOnly: true });
   }
+
+
+  // Manual UI preview: this test is opt-in, never part of ordinary CI. The
+  // isolatedUrl guard above and the disposable schema setup remain mandatory.
+  const manualPreview = process.env.SC958_MANUAL_PREVIEW === "true" ? test : test.skip;
+  manualPreview("SC958 manual isolated booking-date preview", async () => {
+    if (process.env.SC958_MANUAL_PREVIEW !== "true" ||
+        process.env.NODE_ENV !== "test" ||
+        isolatedUrl !== "postgresql://postgres@127.0.0.1:55444/multifacility_checkout_isolated") {
+      throw new Error("SC958_MANUAL_PREVIEW_REQUIRES_DISPOSABLE_DB");
+    }
+    const { default: express } = await import("express");
+    const frontend = "/candidate/artifacts/sport-center/dist/public";
+    const index = readFileSync(frontend + "/index.html", "utf8");
+    if (!index.includes("/assets/")) throw new Error("SC958_BUILT_FRONTEND_REQUIRED");
+    await pool.query("UPDATE sport_center.sport_facilities SET name='Gym / Fitness Center (QA)' WHERE id=5");
+    const openM = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    const openB = await seedMembershipDateBooking(openM.id, "QA-SC-1854");
+    const openP = await seedMembershipDateMirror(openB.id, openM.id, "2026-12-07", "fixture-preview-open");
+    const finalM = await seedMembershipDateReceipt("2027-01-11", "2027-02-11", "2026-12-07");
+    const finalB = await seedMembershipDateBooking(finalM.id, "QA-SC-1819");
+    const finalP = await seedMembershipDateMirror(finalB.id, finalM.id, "2026-12-07", "fixture-preview-final");
+    const batch = (await pool.query("INSERT INTO sport_center.payment_settlement_batches(status) VALUES ('posted') RETURNING id")).rows[0];
+    await pool.query("INSERT INTO sport_center.payment_settlement_items(settlement_id,payment_id,item_status) VALUES ($1,$2,'active')", [batch.id, finalP.id]);
+    const finalSnapshot = async () => JSON.stringify({
+      booking: (await pool.query("SELECT * FROM sport_center.sport_bookings WHERE id=$1", [finalB.id])).rows,
+      receipt: (await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [finalP.id])).rows,
+      membership: (await pool.query("SELECT * FROM sport_center.sport_membership_payments WHERE id=$1", [finalM.id])).rows,
+      batch: (await pool.query("SELECT * FROM sport_center.payment_settlement_batches WHERE id=$1", [batch.id])).rows,
+      allocation: (await pool.query("SELECT * FROM sport_center.payment_settlement_items WHERE payment_id=$1", [finalP.id])).rows,
+    });
+    const lockedBefore = await finalSnapshot();
+    const token = rescheduleToken; // synthetic-only test identity
+    const ids = new Set([String(openB.id), String(finalB.id)]);
+    const preview = express();
+    preview.disable("x-powered-by");
+    preview.use(express.json({ limit: "8kb" }));
+    let corrected = false;
+    let lockedRejected = false;
+    let resolveDone: () => void = () => undefined;
+    let rejectDone: (error: Error) => void = () => undefined;
+    const done = new Promise<void>((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
+    preview.use((req: any, res: any, next: any) => {
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("X-SC958-Preview", "synthetic-only");
+      if (!["127.0.0.1:3239", "localhost:3239"].includes(req.get("host") ?? "")) {
+        return res.status(403).json({ error: "QA_LOOPBACK_HOST_REQUIRED" });
+      }
+      next();
+    });
+    preview.get("/__qa/start", (_req: any, res: any) => {
+      res.type("html").send("<!doctype html><title>SC958 synthetic preview</title><script>localStorage.setItem('sport_center_token'," +
+        JSON.stringify(token) + ");location.replace('/admin/bookings');</script><p>Opening isolated QA preview...</p>");
+    });
+    // Static build is served unmodified except a visible synthetic banner on the
+    // SPA entry document. No external browser connection is admitted by CSP.
+    preview.get("/admin/bookings", (_req: any, res: any) => res.type("html").send(index.replace("</body>",
+      '<div style="position:fixed;bottom:0;left:0;z-index:2147483647;background:#fef3c7;color:#78350f;padding:4px 12px;font:12px sans-serif">SC958 QA — DATABASE SINTETIS — BUKAN CST-DEV/PROD</div></body>')));
+    preview.get("/__qa/status", (_req: any, res: any) => res.json({ syntheticOnly: true, corrected, lockedRejected, openOrder: "QA-SC-1854", lockedOrder: "QA-SC-1819" }));
+    preview.get("/__qa/finish", async (_req: any, res: any) => {
+      try {
+        const receipt = (await pool.query("SELECT (paid_at AT TIME ZONE 'Asia/Jakarta')::date::text AS date,amount::text AS amount FROM sport_center.sport_payments WHERE id=$1", [openP.id])).rows[0];
+        const membership = (await pool.query("SELECT payment_date FROM sport_center.sport_membership_payments WHERE id=$1", [openM.id])).rows[0];
+        const mutation = (await pool.query("SELECT transaction_date::text AS date FROM sport_center.bank_mutations WHERE mutation_key=$1", ["SC-PAY-" + openP.id])).rows;
+        const filter = async (day: string) => {
+          const response = await request.get("/api/bookings").query({ page: 1, pageSize: 25, paidDateFrom: day, paidDateTo: day }).set("Authorization", "Bearer " + token);
+          if (response.status !== 200 || !Array.isArray(response.body)) throw new Error("SC958_PREVIEW_LIST_READBACK_FAILED");
+          return response.body.map((b: any) => Number(b.id));
+        };
+        const oldIds = await filter("2026-12-07");
+        const newIds = await filter("2026-12-08");
+        const results = {
+          corrected, lockedRejected,
+          canonical: receipt?.date === "2026-12-08" && receipt?.amount === "300000.00",
+          membership: membership?.payment_date === "2026-12-08",
+          bankCandidate: mutation.length === 1 && mutation[0]?.date === "2026-12-08",
+          oldFilter: !oldIds.includes(Number(openB.id)) && oldIds.includes(Number(finalB.id)),
+          newFilter: newIds.includes(Number(openB.id)) && !newIds.includes(Number(finalB.id)),
+          finalUnchanged: await finalSnapshot() === lockedBefore,
+        };
+        if (Object.values(results).some(value => !value)) return res.status(409).json({ result: "NOT_VERIFIED", ...results });
+        res.on("finish", resolveDone);
+        res.json({ result: "PASS", ...results });
+      } catch {
+        res.status(500).json({ result: "NOT_VERIFIED", error: "SC958_PREVIEW_READBACK_FAILED" });
+      }
+    });
+    // The real route under test is mounted only for its two fixture IDs and
+    // exactly one permitted date correction. All other writes are rejected.
+    preview.use("/api", (req: any, res: any, next: any) => {
+      if (req.method === "GET" && req.path === "/facilities") return res.json([{ id: 5, name: "Gym / Fitness Center (QA)", isActive: true }]);
+      if (req.method === "GET" && req.path === "/settings") return res.json({});
+      if (req.get("authorization") !== "Bearer " + token) return res.status(401).json({ error: "QA_TOKEN_REQUIRED" });
+      if (req.method === "GET" && req.path === "/auth/me") return res.json({ id: 1, name: "SYNTHETIC QA ADMIN", role: "admin", accountStatus: "active" });
+      if (req.method === "GET" && ["/bookings/groups", "/admin/bookings/wa-unnotified"].includes(req.path)) return res.json([]);
+      if (req.method === "GET" && req.path === "/admin/paylabs/settings") return res.json({ paymentMethodsConfig: [] });
+      if (req.method === "GET" && (req.path === "/bookings" || /^\/bookings\/[0-9]+$/.test(req.path) && ids.has(req.path.split("/")[2]))) return next();
+      const match = /^\/bookings\/([0-9]+)\/dates$/.exec(req.path);
+      if (req.method === "PATCH" && match && ids.has(match[1]) &&
+          req.body?.paymentDateOnly === true && req.body?.paymentDate === "2026-12-08" &&
+          Object.keys(req.body).length === 2) {
+        res.on("finish", () => {
+          if (match[1] === String(openB.id) && res.statusCode === 200) corrected = true;
+          if (match[1] === String(finalB.id) && res.statusCode === 423) lockedRejected = true;
+        });
+        return next();
+      }
+      return res.status(403).json({ error: "QA_OPERATION_NOT_ALLOWED" });
+    });
+    preview.use(isolatedRouteApp);
+    preview.use(express.static(frontend, { index: false, fallthrough: true }));
+    const server = await new Promise<any>((resolve, reject) => {
+      const listener = preview.listen(3239, "127.0.0.1", () => resolve(listener));
+      listener.once("error", reject);
+    });
+    let socketServer: any;
+    const timer = setTimeout(() => rejectDone(new Error("SC958_PREVIEW_MANUAL_WINDOW_EXPIRED")), 15 * 60 * 1000);
+    try {
+      // No published container port or external interface: the host may relay
+      // only through this explicitly mounted Unix socket to its own loopback.
+      socketServer = await new Promise<any>((resolve, reject) => {
+        const listener = preview.listen("/qa-socket/sc958.sock", () => resolve(listener));
+        listener.once("error", reject);
+      });
+      const probe = await fetch("http://127.0.0.1:3239/api/bookings", { headers: { Authorization: "Bearer " + token } });
+      expect(probe.status).toBe(200);
+      expect((await probe.json() as any[]).map(b => b.orderNumber).sort()).toEqual(["QA-SC-1819", "QA-SC-1854"]);
+      const html = await fetch("http://127.0.0.1:3239/admin/bookings");
+      expect(html.status).toBe(200);
+      expect(await html.text()).toContain("DATABASE SINTETIS");
+      console.info("SC958_MANUAL_PREVIEW_READY=PASS");
+      await done;
+      console.info("SC958_MANUAL_ISOLATED_PREVIEW=PASS");
+    } finally {
+      clearTimeout(timer);
+      if (socketServer) {
+        socketServer.closeAllConnections();
+        await new Promise<void>(resolve => socketServer.close(() => resolve()));
+      }
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 17 * 60 * 1000);
 
   test.each(["posted", "reconciled", "draft"])(
     "SC957: %s allocation rejects date PATCH and preserves all persisted evidence",
