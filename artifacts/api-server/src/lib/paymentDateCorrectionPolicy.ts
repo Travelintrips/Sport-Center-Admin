@@ -30,7 +30,7 @@ export function paymentDateCorrectionBlocker(input: {
   )) return "bank_ambiguous";
 
   if (rows.some((row) =>
-    ["matched", "approved", "rejected"].includes(String(row.status ?? "").trim().toLowerCase()) ||
+    ["auto_matched", "matched", "approved", "rejected"].includes(String(row.status ?? "").trim().toLowerCase()) ||
     row.accountingPosted || row.journalId != null || input.approvedMutationIds?.has(row.id)
   )) return "bank_final";
   return null;
