@@ -236,8 +236,8 @@ async function creditExposure(tx:Tx,companyId:number) {
       (i.invoice_status==="paid")!==(i.status==="paid") ||
       (i.invoice_status==="paid" && remaining!==0) || (i.invoice_status!=="paid" && remaining===0))
       throw new DraftError(409,"Rekonsiliasi piutang perusahaan diperlukan");
-    // Until an official settlement exists, corporate receivable remains gross.
-    openInvoiceExposure+=Math.ceil(i.corporate_gross!=null&&remaining>0?Number(i.corporate_gross):remaining);
+    // Only reconciled cash reduces the corporate gross exposure; unverified PPh remains AR.
+    openInvoiceExposure+=Math.ceil(i.corporate_gross!=null&&remaining>0?Number(i.corporate_gross)-paid:remaining);
   }
   const pending=await tx.execute(sql`SELECT COALESCE(sum(reserved_gross),0)::text AS amount
     FROM sport_center.corporate_gym_finance_requests f WHERE f.company_id=${companyId}
@@ -257,7 +257,7 @@ router.get(root+"/:id/credit",async(req,res)=>{
         b.invoice_id,i.invoice_number,b.issued_on::text,b.due_on::text,i.grand_total::text,i.net_amount::text,p.public_entry_id,i.invoice_status::text AS payment_status,i.remaining_amount::text,st.mutation_id AS settlement_mutation_id
         FROM sport_center.corporate_gym_finance_requests f LEFT JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id
         LEFT JOIN sport_center.company_invoices i ON i.id=b.invoice_id LEFT JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=f.id
-        LEFT JOIN sport_center.corporate_gym_settlements st ON st.finance_request_id=f.id
+        LEFT JOIN LATERAL (SELECT mutation_id FROM sport_center.corporate_gym_settlements WHERE finance_request_id=f.id ORDER BY created_at DESC,mutation_id DESC LIMIT 1) st ON true
         WHERE f.contract_id=${id} ORDER BY f.id`);
       const replacements=await tx.execute(sql`SELECT id,old_roster_id,new_employee_code,new_employee_name,
         new_membership_id,desired_effective_date::text,CASE WHEN EXISTS(SELECT 1 FROM sport_center.corporate_gym_replacement_completions x WHERE x.replacement_id=corporate_gym_replacement_requests.id) THEN 'completed' ELSE 'pending_access_review' END AS status
@@ -431,14 +431,14 @@ router.post(root+"/:id/finance-request/:requestId/issue",async(req,res)=>{
 
 router.post(root+"/:id/finance-request/:requestId/settlement-review",async(req,res)=>{
  try{ownerOnly(req);const id=contractId(req),requestId=integer(Number(req.params.requestId),1,2147483647,"Permintaan"),mutationId=integer(body(req).mutationId,1,2147483647,"Mutasi bank");
- const result=await db.transaction(async tx=>{await lockContract(tx,id,false);const previous=await readCorporateSettlement(tx,id,requestId);if(previous)return {kind:"settled",...previous};return {kind:"review",...await reviewCorporateSettlement(tx,id,requestId,mutationId,false)};});
+ const result=await db.transaction(async tx=>{await lockContract(tx,id,false);const previous=await readCorporateSettlement(tx,id,requestId,mutationId);if(previous)return {kind:"settled",...previous};return {kind:"review",...await reviewCorporateSettlement(tx,id,requestId,mutationId,false)};});
  res.json(result);}catch(err){respondError(req,res,err);}
 });
 router.post(root+"/:id/finance-request/:requestId/settle",async(req,res)=>{
  try{ownerOnly(req);const id=contractId(req),requestId=integer(Number(req.params.requestId),1,2147483647,"Permintaan"),input=body(req),userId=actor(req),mutationId=integer(input.mutationId,1,2147483647,"Mutasi bank");
  const result=await db.transaction(async tx=>{await lockContract(tx,id,true);
-  const previous=await readCorporateSettlement(tx,id,requestId);
-  if(previous){if(Number(previous.mutation_id)!==mutationId||previous.review_revision!==input.reviewRevision)throw new DraftError(409,"Invoice sudah dilunasi dengan bukti lain");return {...previous,reused:true};}
+  const previous=await readCorporateSettlement(tx,id,requestId,mutationId);
+  if(previous){if(Number(previous.mutation_id)!==mutationId||previous.review_revision!==input.reviewRevision)throw new DraftError(409,"Mutasi sudah dialokasikan dengan revisi berbeda");return {...previous,reused:true};}
   const review=await reviewCorporateSettlement(tx,id,requestId,mutationId,true);
   if(review.reviewRevision!==input.reviewRevision)throw new DraftError(409,"Review rekonsiliasi berubah; tinjau ulang");
   return postCorporateSettlement(tx,review,userId);});

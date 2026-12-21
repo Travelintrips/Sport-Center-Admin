@@ -161,7 +161,7 @@ export async function contractEligibility(tx:IssueTx,contractId:number,day:strin
  JOIN sport_center.company_invoices i ON i.id=b.invoice_id
  JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=f.id
  LEFT JOIN public.accounting_entries e ON e.id=p.public_entry_id
- LEFT JOIN sport_center.corporate_gym_settlements s ON s.finance_request_id=f.id
+ LEFT JOIN LATERAL (SELECT finance_request_id FROM sport_center.corporate_gym_settlements WHERE finance_request_id=f.id GROUP BY finance_request_id HAVING sum(settled_amount)=i.net_amount) s ON true
  WHERE f.contract_id=${contractId} ORDER BY f.period_start`);
  const pastDue=f.rows.some(x=>Number(x.remaining_amount)>0&&day>addDays(String(x.due_on),grace));
  if(day<String(c.start_date)||day>String(c.end_date)||pastDue)return "suspend" as const;

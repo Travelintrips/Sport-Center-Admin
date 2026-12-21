@@ -48,17 +48,17 @@ CREATE TABLE public.gl_tax_lines(id serial PRIMARY KEY,company_id int,accounting
 CREATE TABLE public.company_bank_accounts(id serial PRIMARY KEY,company_id int,coa_id int);
 CREATE TABLE public.accounting_settings(company_id int,bank_journal_id int);
 INSERT INTO public.chart_of_accounts(company_id,code,name,type,is_active,is_postable) VALUES(1,'1-1020-CST','Bank Mandiri CST','asset',true,true);
-INSERT INTO public.accounting_journals(company_id,code,type,is_active) VALUES(1,'BANK-CST','bank',true);
+INSERT INTO public.accounting_journals(company_id,code,type,is_active) VALUES(1,'BNK-CST','bank',true);
 INSERT INTO public.company_bank_accounts(company_id,coa_id) SELECT 1,id FROM public.chart_of_accounts WHERE code='1-1020-CST';
-INSERT INTO public.accounting_settings SELECT 1,id FROM public.accounting_journals WHERE code='BANK-CST';
-CREATE TABLE public.bank_mutations(id serial PRIMARY KEY,company_id int,bank_account_id int,transaction_date date,description text,mutation_key text,
+INSERT INTO public.accounting_settings SELECT 1,id FROM public.accounting_journals WHERE code='BNK-CST';
+CREATE TABLE public.bank_mutations(id serial PRIMARY KEY,company_id int,bank_account_id text,transaction_date text,description text,mutation_key text,
  amount numeric,credit_amount numeric,debit_amount numeric,direction text,status text,source text,import_batch_id int,import_row_id int,
  journal_entry_id int,accounting_posted bool DEFAULT false,linked_transaction_type text,linked_transaction_id int,suspected_duplicate bool DEFAULT false,
  canonical_key text UNIQUE,matched_payment_id int,matched_order_id int,reconciliation_status text,approved_by text,approved_at timestamptz,
  posted_by text,posted_at timestamptz,updated_at timestamptz);
 CREATE TABLE public.bank_mutation_imports(id serial PRIMARY KEY,import_batch_id int,unique_key text,transaction_date date,credit numeric,debit numeric,
  journal_entry_id int,status text,reconciliation_status text,linked_transaction_type text,linked_transaction_id int);
-CREATE TABLE public.bank_reconciliation_matches(id serial PRIMARY KEY,mutation_id int,candidate_type text,candidate_id int,candidate_source text,
+CREATE TABLE public.bank_reconciliation_matches(id serial PRIMARY KEY,mutation_id int,candidate_type text,candidate_id text,candidate_source text,
  match_score int,match_reason text,amount_match bool,date_match bool,status text);
 CREATE TABLE sport_center.bank_mutations(id serial PRIMARY KEY,mutation_key text,status text);
 ALTER TABLE sport_center.gym_x904_member_mapping ADD COLUMN user_pin text;
@@ -66,7 +66,7 @@ ALTER TABLE sport_center.sport_membership_payments ADD COLUMN membership_id int,
 ALTER TABLE sport_center.x904_user_commands ADD COLUMN command_id uuid DEFAULT gen_random_uuid() UNIQUE,
  ADD COLUMN device_serial text,ADD COLUMN command_type text,ADD COLUMN user_pin text,ADD COLUMN payload jsonb,
  ADD COLUMN requested_by int,ADD COLUMN idempotency_key text UNIQUE,ADD COLUMN state text DEFAULT 'queued',ADD COLUMN completed_at timestamptz,
- ADD COLUMN result jsonb, ADD COLUMN created_at timestamptz DEFAULT now();
+ ADD COLUMN result jsonb, ADD COLUMN attempts int NOT NULL DEFAULT 0, ADD COLUMN lease_token uuid, ADD COLUMN leased_until timestamptz, ADD COLUMN created_at timestamptz DEFAULT now();
 ALTER TABLE sport_center.x904_user_commands DROP COLUMN id;
 CREATE TABLE sport_center.gym_x904_lan_users(device_serial text,user_pin text,device_uid int,display_name text,device_role int,last_seen_snapshot text);
 CREATE TABLE sport_center.gym_x904_lan_state(device_serial text,last_snapshot_id text,user_count int,last_complete_at timestamptz);

@@ -1,8 +1,8 @@
 -- DEV candidate only. No live mutation, schedule, worker or device changes.
 BEGIN;
 CREATE TABLE sport_center.corporate_gym_settlements(
- finance_request_id integer PRIMARY KEY REFERENCES sport_center.corporate_gym_invoice_bindings(finance_request_id) ON DELETE RESTRICT,
- mutation_id integer NOT NULL UNIQUE REFERENCES public.bank_mutations(id) ON DELETE RESTRICT,
+ finance_request_id integer NOT NULL REFERENCES sport_center.corporate_gym_invoice_bindings(finance_request_id) ON DELETE RESTRICT,
+ mutation_id integer PRIMARY KEY REFERENCES public.bank_mutations(id) ON DELETE RESTRICT,
  mutation_key text NOT NULL UNIQUE,
  bank_date date NOT NULL,
  settled_amount bigint NOT NULL CHECK(settled_amount>0),
@@ -17,10 +17,10 @@ REVOKE ALL ON sport_center.corporate_gym_settlements FROM PUBLIC,anon,authentica
 GRANT SELECT,INSERT ON sport_center.corporate_gym_settlements TO sport_center_app;
 CREATE POLICY cg_settlement_read ON sport_center.corporate_gym_settlements FOR SELECT TO sport_center_app USING(true);
 CREATE POLICY cg_settlement_insert ON sport_center.corporate_gym_settlements FOR INSERT TO sport_center_app WITH CHECK(true);
--- Only one exact immutable unpaid -> fully settled transition is allowed.
+-- Every payment must match cumulative immutable cash allocations; no direct status edit.
 CREATE OR REPLACE FUNCTION sport_center.guard_corporate_gym_invoice_mutation() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $$
-DECLARE old_id integer; new_id integer; settlement record;
+DECLARE old_id integer; new_id integer; cash_total numeric;
 BEGIN
  IF TG_TABLE_NAME='company_invoices' THEN
    IF TG_OP<>'INSERT' THEN old_id=OLD.id; END IF;
@@ -34,14 +34,15 @@ BEGIN
  ELSE RAISE EXCEPTION 'CG_UNEXPECTED_TRIGGER_TABLE'; END IF;
  IF EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b WHERE b.invoice_id=old_id OR b.invoice_id=new_id) THEN
    IF TG_TABLE_NAME='company_invoices' AND TG_OP='UPDATE' THEN
-     SELECT s.settled_amount INTO settlement FROM sport_center.corporate_gym_settlements s
-       JOIN sport_center.corporate_gym_invoice_bindings b USING(finance_request_id)
-       WHERE b.invoice_id=OLD.id;
-     IF FOUND AND OLD.invoice_status::text='unpaid' AND OLD.status='unpaid' AND OLD.paid_amount=0
-       AND OLD.pph_amount=0 AND OLD.net_amount=OLD.grand_total
-       AND settlement.settled_amount=OLD.net_amount
-       AND NEW.invoice_status::text='paid' AND NEW.status='paid' AND NEW.paid_amount=OLD.net_amount
-       AND NEW.remaining_amount=0
+     SELECT COALESCE(sum(s.settled_amount),0) INTO cash_total FROM sport_center.corporate_gym_settlements s
+       JOIN sport_center.corporate_gym_invoice_bindings b USING(finance_request_id) WHERE b.invoice_id=OLD.id;
+     IF OLD.invoice_status::text IN('unpaid','partial_paid') AND OLD.status=OLD.invoice_status::text
+       AND OLD.net_amount+OLD.pph_amount=OLD.grand_total
+       AND OLD.paid_amount+OLD.remaining_amount=OLD.net_amount
+       AND cash_total>OLD.paid_amount AND cash_total<=OLD.net_amount
+       AND NEW.paid_amount=cash_total AND NEW.remaining_amount=OLD.net_amount-cash_total
+       AND ((NEW.remaining_amount>0 AND NEW.invoice_status::text='partial_paid' AND NEW.status='partial_paid')
+         OR (NEW.remaining_amount=0 AND OLD.pph_amount=0 AND NEW.invoice_status::text='paid' AND NEW.status='paid'))
        AND (to_jsonb(NEW)-ARRAY['invoice_status','status','paid_amount','remaining_amount','updated_at']) =
            (to_jsonb(OLD)-ARRAY['invoice_status','status','paid_amount','remaining_amount','updated_at']) THEN
        RETURN NEW;
@@ -93,11 +94,14 @@ BEGIN
    JOIN sport_center.company_invoices i ON i.id=b.invoice_id
    JOIN public.bank_mutations m ON m.id=NEW.mutation_id
    JOIN public.accounting_entries e ON e.id=NEW.public_entry_id
-   WHERE b.finance_request_id=NEW.finance_request_id AND i.invoice_status::text='paid' AND i.status='paid'
-    AND i.paid_amount=NEW.settled_amount AND i.remaining_amount=0
+   WHERE b.finance_request_id=NEW.finance_request_id
+    AND i.status=i.invoice_status::text
+    AND i.paid_amount=(SELECT sum(s.settled_amount) FROM sport_center.corporate_gym_settlements s WHERE s.finance_request_id=b.finance_request_id)
+    AND i.paid_amount+i.remaining_amount=i.net_amount
+    AND ((i.invoice_status::text='partial_paid' AND i.remaining_amount>0) OR (i.invoice_status::text='paid' AND i.remaining_amount=0 AND i.pph_amount=0))
     AND m.status='posted' AND m.journal_entry_id=e.id AND m.accounting_posted
     AND m.linked_transaction_type='sport_center_invoice' AND m.linked_transaction_id=i.id
-    AND m.mutation_key=NEW.mutation_key AND m.transaction_date=NEW.bank_date
+    AND m.mutation_key=NEW.mutation_key AND m.transaction_date::text=NEW.bank_date::text AND m.amount=NEW.settled_amount
     AND e.status::text='posted' AND e.source::text='bank_reconciliation' AND e.source_id=m.id
     AND e.total_debit=NEW.settled_amount AND e.total_credit=NEW.settled_amount) THEN
    RAISE EXCEPTION 'CG_SETTLEMENT_EVIDENCE_REQUIRED' USING ERRCODE='23514';
@@ -156,10 +160,10 @@ CREATE POLICY cg_replace_insert ON sport_center.corporate_gym_replacement_comple
 -- source-qualified reconciliation match (not generic bank access grants).
 CREATE POLICY cg_settlement_ledger_read ON public.fleet_ledger_entries FOR SELECT TO sport_center_app
  USING(company_id=1 AND source_type='bank_reconciliation' AND EXISTS(
-  SELECT 1 FROM public.bank_reconciliation_matches m JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id=m.candidate_id
+  SELECT 1 FROM public.bank_reconciliation_matches m JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id::text=m.candidate_id::text
   WHERE m.mutation_id=fleet_ledger_entries.source_id AND m.candidate_type='invoice' AND m.candidate_source='sport_center.company_invoices' AND m.status='approved'));
 CREATE POLICY cg_settlement_ledger_insert ON public.fleet_ledger_entries FOR INSERT TO sport_center_app
  WITH CHECK(company_id=1 AND source_type='bank_reconciliation' AND EXISTS(
-  SELECT 1 FROM public.bank_reconciliation_matches m JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id=m.candidate_id
+  SELECT 1 FROM public.bank_reconciliation_matches m JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id::text=m.candidate_id::text
   WHERE m.mutation_id=fleet_ledger_entries.source_id AND m.candidate_type='invoice' AND m.candidate_source='sport_center.company_invoices' AND m.status='approved'));
 COMMIT;

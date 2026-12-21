@@ -3,6 +3,7 @@ import { isX904AutoSuspendExempt } from "./x904NonmemberAccessPolicy";
 import {db} from "@workspace/db";
 import {sql} from "drizzle-orm";
 import {resolvePaidX904Automation} from "./gymMembershipEntitlement";
+import {corporateX904QueueEnabled,processCorporateGymAccessCycle} from "./corporateGymX904";
 
 /** Start only under explicit production opt-in; never run in isolated E2E mode. */
 export function startX904AutomaticCommandWorker(): void {
@@ -56,6 +57,13 @@ export async function processX904AutomaticCommands(store: Pick<typeof db,'execut
        AND account_status='inactive' AND email IS NULL AND password_hash IS NULL
   `);
   if(verifiedActor.rows.length!==1)return;
+  // Reuse the existing verified system actor and cycle without starting another
+  // scheduler. The corporate gate is still the exact disposable PG gate.
+  if(corporateX904QueueEnabled()){
+    await processCorporateGymAccessCycle(actor,store);
+    const corporatePending=await store.execute(sql`SELECT 1 FROM sport_center.x904_user_commands WHERE device_serial='TDBD234200545' AND payload->>'source'='CORPORATE_GYM_CONTRACT' AND state IN('queued','claimed') LIMIT 1`);
+    if(corporatePending.rows.length)return;
+  }
   const today=new Date(Date.now()+7*3600000).toISOString().slice(0,10);
   // In single-PIN mode, unrelated older pending events must not starve the
   // allowlisted member. This query only reads events; command safeguards below
