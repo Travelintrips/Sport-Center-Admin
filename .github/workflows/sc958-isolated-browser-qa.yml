@@ -1,0 +1,152 @@
+name: SC958 isolated browser date correction
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/sc958-isolated-browser-qa.yml"
+      - "artifacts/api-server/src/routes/__tests__/adminMultiFacility.realPg.test.ts"
+      - "artifacts/api-server/src/routes/bookings.ts"
+      - "artifacts/api-server/src/lib/paymentDateCorrectionPolicy*"
+      - "artifacts/api-server/src/lib/preparePaymentReconciliation.ts"
+      - "artifacts/api-server/src/lib/bankMatcher.ts"
+      - "artifacts/sport-center/src/pages/admin/Bookings.tsx"
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    name: Browser UI with synthetic bookings and disposable PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: multifacility_checkout_isolated
+        ports:
+          - 127.0.0.1:55444:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d multifacility_checkout_isolated"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build actual frontend without environment secrets
+        run: >-
+          env -i PATH="$PATH" HOME="$HOME"
+          VITE_SC_BOOKING_QA=true VITE_PUBLIC_URL=https://dev.cstlogistic.co.id:8443
+          pnpm --filter @workspace/sport-center run build
+      - name: Install bundled-version Chromium for visual QA
+        run: pnpm --filter @workspace/api-server exec playwright install --with-deps chromium
+      - name: Actual browser interactions, fixture-only server and DB
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e /candidate
+          test ! -e /qa-socket
+          sudo ln -s "$GITHUB_WORKSPACE" /candidate
+          sudo install -d -m 0700 -o "$(id -u)" /qa-socket
+          cd artifacts/api-server
+          URL=postgresql://postgres@127.0.0.1:55444/multifacility_checkout_isolated
+          LOG="$RUNNER_TEMP/sc958-browser-preview.log"
+          env -i PATH="$PATH" HOME="$HOME" \
+            NODE_ENV=test APP_ENV=development WA_DRY_RUN=true \
+            SC958_MANUAL_PREVIEW=true SESSION_SECRET=sc958-browser-fixture-only \
+            SUPABASE_DATABASE_URL_DEV="$URL" ADMIN_MULTIFACILITY_ISOLATED_PG_URL="$URL" \
+            node --experimental-vm-modules ./node_modules/jest/bin/jest.js \
+            --runInBand src/routes/__tests__/adminMultiFacility.realPg.test.ts \
+            --testNamePattern="SC958 manual isolated booking-date preview" >"$LOG" 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true; tail -n 40 "$LOG"' EXIT
+          for i in $(seq 1 60); do
+            grep -q 'SC958_MANUAL_PREVIEW_READY=PASS' "$LOG" && break
+            kill -0 "$PID" || exit 1
+            sleep 1
+          done
+          grep -q 'SC958_MANUAL_PREVIEW_READY=PASS' "$LOG"
+          env -i PATH="$PATH" HOME="$HOME" node --input-type=module <<'JS'
+          import { chromium } from "playwright";
+          import assert from "node:assert/strict";
+          const base = "http://127.0.0.1:3239";
+          const browser = await chromium.launch({ headless: true });
+          try {
+            const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1600, height: 1000 } });
+            // No external browser traffic; all interaction is with synthetic preview only.
+            await context.route("**/*", route => {
+              const u = new URL(route.request().url());
+              return u.origin === base ? route.continue() : route.abort();
+            });
+            const page = await context.newPage();
+            page.setDefaultTimeout(30000);
+            await page.goto(base + "/__qa/start");
+            await page.waitForURL(base + "/admin/bookings");
+            await page.getByText("QA-SC-1854", { exact: true }).first().waitFor();
+            await page.getByText("QA-SC-1819", { exact: true }).first().waitFor();
+            async function correct(order, status) {
+              await page.goto(base + "/admin/bookings?search=" + order);
+              const card = page.getByText("Koreksi tanggal & jam", { exact: true }).locator("..");
+              await card.waitFor();
+              const date = card.locator('input[type="date"]').nth(1);
+              await date.fill("2026-12-08");
+              const response = page.waitForResponse(r => r.request().method() === "PATCH" &&
+                /^\/api\/bookings\/\d+\/dates$/.test(new URL(r.url()).pathname));
+              await card.getByRole("button", { name: "Simpan tanggal" }).click();
+              const result = await response;
+              assert.equal(result.status(), status, order + " HTTP status");
+              if (status === 423) {
+                assert.equal((await result.json()).code, "RECONCILIATION_LOCKED");
+                await page.getByText("Tanggal tidak dapat diperbarui", { exact: true }).first().waitFor();
+              } else {
+                assert.equal((await result.json()).dateCorrectionReconciliation, "completed");
+                await page.getByText("Tanggal berhasil diperbarui", { exact: true }).first().waitFor();
+              }
+              console.log(order + "_BROWSER_PATCH=" + status);
+            }
+            await correct("QA-SC-1819", 423);
+            await correct("QA-SC-1854", 200);
+            async function filter(day, expected, forbidden) {
+              await page.goto(base + "/admin/bookings");
+              const from = page.getByLabel("Tanggal pembayaran dari");
+              const to = page.getByLabel("Tanggal pembayaran sampai");
+              await from.fill(day);
+              const response = page.waitForResponse(r => {
+                const u = new URL(r.url());
+                return u.pathname === "/api/bookings" && u.searchParams.get("paidDateFrom") === day &&
+                  u.searchParams.get("paidDateTo") === day;
+              });
+              await to.fill(day);
+              const result = await response;
+              assert.equal(result.status(), 200);
+              const rows = await result.json();
+              assert.ok(rows.some(row => row.orderNumber === expected));
+              assert.ok(!rows.some(row => row.orderNumber === forbidden));
+              await page.getByText(expected, { exact: true }).first().waitFor({ state: "visible" });
+              await page.getByText(forbidden, { exact: true }).first().waitFor({ state: "hidden" });
+              console.log("VISIBLE_FILTER_" + day + "=PASS");
+            }
+            await filter("2026-12-07", "QA-SC-1819", "QA-SC-1854");
+            await filter("2026-12-08", "QA-SC-1854", "QA-SC-1819");
+            const response = await page.goto(base + "/__qa/finish");
+            assert.equal(response.status(), 200);
+            const result = JSON.parse(await page.locator("body").innerText());
+            assert.equal(result.result, "PASS");
+            assert.ok(Object.entries(result).filter(([key]) => key !== "result").every(([,value]) => value === true));
+            console.log("SC958_BROWSER_AND_DATABASE=PASS");
+          } finally {
+            await browser.close();
+          }
+          JS
+          wait "$PID"
+          grep -q 'SC958_MANUAL_ISOLATED_PREVIEW=PASS' "$LOG"
+          echo "SC958_BROWSER_QA=PASS"
