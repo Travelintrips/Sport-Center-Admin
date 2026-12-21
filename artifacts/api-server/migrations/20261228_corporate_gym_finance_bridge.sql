@@ -181,4 +181,19 @@ BEGIN
 END $cg$;
 REVOKE ALL ON FUNCTION sport_center.cg_finance_settlement_provenance() FROM PUBLIC,anon,authenticated,sport_center_app;
 CREATE CONSTRAINT TRIGGER cg_finance_source_complete AFTER INSERT ON sport_center.corporate_gym_settlements DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION sport_center.cg_finance_settlement_provenance();
+-- Read-only verification for the existing queue eligibility path; no
+-- finance role switching or accounting writes during the X904 policy check.
+CREATE FUNCTION sport_center.cg_finance_posted_invoice(p_invoice integer,p_entry integer) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $cg$
+ SELECT session_user='sport_center_app' AND EXISTS(
+ SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b
+ JOIN sport_center.corporate_gym_invoice_postings p USING(finance_request_id)
+ JOIN public.accounting_entries e ON e.id=p.public_entry_id
+ JOIN public.ar_subledger a ON a.sc_corporate_invoice_id=b.invoice_id AND a.company_id=1 AND a.gl_entry_id=e.id AND a.notes='sport_center:corporate-gym:v1'
+ WHERE b.invoice_id=p_invoice AND e.id=p_entry AND e.company_id=1 AND e.source::text='sport_center_invoice'
+ AND e.source_module='corporate_gym' AND e.source_id=b.invoice_id AND e.status::text='posted'
+ AND e.is_voided IS FALSE AND e.is_reversed IS FALSE AND e.void_entry_id IS NULL AND e.total_debit=b.gross_amount AND e.total_credit=b.gross_amount)
+$cg$;
+REVOKE ALL ON FUNCTION sport_center.cg_finance_posted_invoice(integer,integer) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION sport_center.cg_finance_posted_invoice(integer,integer) TO sport_center_app;
 COMMIT;
