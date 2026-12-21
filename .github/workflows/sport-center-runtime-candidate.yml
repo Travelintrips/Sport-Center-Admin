@@ -1,0 +1,53 @@
+name: Sport Center isolated runtime package
+on:
+  pull_request:
+    branches: [qa/vis-custody-base-3cdcd38]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      NODE_ENV: test
+      SKIP_SECRET_MANAGER: 'true'
+      GYM_X904_NONMEMBER_ACCESS_ENABLED: 'false'
+      GYM_X904_MANUAL_ACCESS_ENABLED: 'false'
+      GYM_X904_USER_WRITE_ENABLED: 'false'
+      GYM_X904_PAID_GYM_FAST_WAKE_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Verify package identity and integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s dist/bootstrap.mjs
+          test -s dist/index.js
+          test -s dist/public/index.html
+          test -s dist/eng.traineddata
+          node -e 'const x=require("./dist/build-info.json"); if(x.git_commit!==process.argv[1]) process.exit(1)' "$(git rev-parse HEAD)"
+          node --check dist/bootstrap.mjs
+          node --check dist/index.js
+          mkdir -p candidate
+          tar -czf candidate/sport-center-dist.tar.gz dist
+          (cd candidate && sha256sum sport-center-dist.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+          cp dist/build-info.json candidate/
+          echo "PACKAGE_ONLY_PASS; no runtime start, no deployment" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sport-center-runtime-candidate-${{ github.run_id }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
