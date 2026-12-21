@@ -10,11 +10,26 @@ jobs:
     timeout-minutes: 35
     env:
       NODE_ENV: test
+      TZ: Asia/Jakarta
+      SUPABASE_DATABASE_URL_DEV: postgresql://postgres:local_ci_only@127.0.0.1:5432/sport_center_ci
       SKIP_SECRET_MANAGER: 'true'
       GYM_X904_PAID_GYM_FAST_WAKE_ENABLED: 'false'
       GYM_X904_NONMEMBER_ACCESS_ENABLED: 'false'
       GYM_X904_MANUAL_ACCESS_ENABLED: 'false'
       GYM_X904_USER_WRITE_ENABLED: 'false'
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: local_ci_only
+          POSTGRES_DB: sport_center_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -25,5 +40,7 @@ jobs:
           node-version: 22
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec tsc --build
+      - name: Generate ephemeral test session secret
+        run: echo "SESSION_SECRET=$(openssl rand -hex 48)" >> "$GITHUB_ENV"
       - name: Run existing API CI regression without external credentials
         run: pnpm --filter @workspace/api-server run test:ci
