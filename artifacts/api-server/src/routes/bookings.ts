@@ -44,6 +44,8 @@ import { syncBookingGroupTotal } from "../lib/groupTotals";
 import { hasAdminCartOverlap, adminCartLockKeys } from "../lib/adminMultiFacilityCart";
 import { evaluateBookingCancellation } from "../lib/bookingCancellationPolicy";
 import { paymentDateCorrectionBlocker } from "../lib/paymentDateCorrectionPolicy";
+import { preparePaymentReconciliation, ReconciliationSyncError } from "../lib/preparePaymentReconciliation";
+import { runMatching } from "../lib/bankMatcher";
 import {
   FINAL_BANK_MATCH_STATUSES,
   getReconciledPaymentIds,
@@ -5453,8 +5455,23 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
           })
           .where(inArray(bookingsTable.id, [...relatedBookingIds]));
       }
+      // Candidate preparation and matching must commit with the dates, or
+      // all changes roll back together. The synthetic QA fixture stays isolated.
+      const syncPaymentId = paymentTimestamp && payment &&
+        (payment.status === "confirmed" || payment.status === "pending") ? payment.id : null;
+      if (syncPaymentId !== null && !qaDateCorrection) {
+        try {
+          const prepared = await preparePaymentReconciliation(tx, syncPaymentId);
+          await runMatching(prepared.matchingMutationIds, tx);
+        } catch (error) {
+          if (error instanceof ReconciliationSyncError) throw error;
+          req.log.error({ err: error, paymentId: syncPaymentId }, "Atomic payment-date reconciliation failed");
+          throw new Error("PAYMENT_DATE_RECONCILIATION_FAILED");
+        }
+      }
       return {
         booking,
+        dateCorrectionReconciliation: syncPaymentId !== null && !qaDateCorrection ? "completed" : null,
         payment: companyInvoicePayment
           ? {
               ...companyInvoicePayment,
@@ -5518,8 +5535,20 @@ router.patch("/bookings/:id/dates", adminMiddleware, async (req, res) => {
 
     const result = await getBookingWithPayment(id);
     res.json({ ...result, dateCorrectionPaymentId: updated.dateCorrectionPaymentId,
+      dateCorrectionReconciliation: updated.dateCorrectionReconciliation,
       ...(qaDateCorrection ? { devDateCorrectionQaOnly: true } : {}) });
   } catch (err: any) {
+    if (err instanceof ReconciliationSyncError) {
+      res.status(err.statusCode).json({ code: err.code, error: "Tanggal pembayaran tidak diubah. " + err.message });
+      return;
+    }
+    if (String(err?.message) === "PAYMENT_DATE_RECONCILIATION_FAILED") {
+      res.status(500).json({
+        code: "PAYMENT_DATE_RECONCILIATION_FAILED",
+        error: "Tanggal pembayaran tidak diubah karena sinkronisasi rekonsiliasi gagal. Silakan periksa rekonsiliasi dan coba lagi.",
+      });
+      return;
+    }
     if (String(err?.message) === "DEV_DATE_CORRECTION_QA_SCOPE") {
       res.status(403).json({
         code: "DEV_DATE_CORRECTION_QA_SCOPE",
