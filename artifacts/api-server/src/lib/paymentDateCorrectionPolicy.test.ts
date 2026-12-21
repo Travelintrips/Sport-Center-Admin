@@ -13,7 +13,7 @@ describe("payment date correction preflight", () => {
   test("payment-level settled state blocks even without an allocation", () => {
     expect(paymentDateCorrectionBlocker({ ...unallocated, settlementStatus: " SETTLED " })).toBe("settled");
   });
-  test.each(["matched", "approved", "rejected"])("bank status %s blocks", (status) => {
+  test.each(["auto_matched", "matched", "approved", "rejected"])("bank status %s blocks", (status) => {
     expect(paymentDateCorrectionBlocker({ ...unallocated, bankRows: [{ id: 1, status }] })).toBe("bank_final");
   });
   test("posting, journal link or an approved match blocks even stale unmatched status", () => {
