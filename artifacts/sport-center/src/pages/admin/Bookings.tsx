@@ -4910,8 +4910,7 @@ export default function AdminBookings() {
         : current,
     );
     setSelectedBooking(data);
-    // The date PATCH is already committed. Refresh every paginated/filtered
-    // list even if the separate reconciliation request is locked or fails.
+    // Refresh every paginated/filtered list after a committed date correction.
     await queryClient.invalidateQueries({ queryKey: getListBookingsQueryKey() });
     // The explicit staging fixture test verifies dates and list filtering only.
     // Never trigger the separately protected reconciliation endpoint in this QA mode.
@@ -4925,6 +4924,11 @@ export default function AdminBookings() {
     // The PATCH returns the exact sport receipt changed by the server.
     // Never choose a different receipt from the drawer's payment ordering.
     const paymentId = data.dateCorrectionPaymentId;
+    if (data.dateCorrectionReconciliation === "completed") {
+      await queryClient.invalidateQueries({ queryKey: ["bank-reconciliation"] });
+      toast({ title: "Tanggal berhasil diperbarui", description: "Rekonsiliasi telah disinkronkan dengan tanggal pembayaran terbaru." });
+      return;
+    }
     if (typeof paymentId === "number" && Number.isInteger(paymentId) && paymentId > 0) {
       setPaymentDateChangedIds((current) => {
         const next = new Set(current);
