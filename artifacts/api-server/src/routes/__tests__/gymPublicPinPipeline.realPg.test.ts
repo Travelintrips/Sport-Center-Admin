@@ -3454,6 +3454,10 @@ suite(
           const first = await prepared(); expect((await verifyRefund(first.refund.id, first.evidence)).status).toBe(200);
           // The unrelated Admin VIS booking must satisfy the SQL current-day INSERT policy.
           matrixDay = financialDay;
+          // The refund suite uses the real SQL transaction clock. Refresh the
+          // synthetic machine observation against that clock before selecting VIS.
+          const sqlObservation = (await pool.query("SELECT now() AS at")).rows[0].at;
+          await matrixSnapshot(new Date(sqlObservation.getTime() - 1000));
           const id = await matrixCheckout(variants[1]); await original(id); const refund = await makeRefund(id); const before = await financeState();
           expect((await verifyRefund(refund.id, first.evidence)).status).toBe(409); expect(await financeState()).toEqual(before);
         });
@@ -3462,6 +3466,10 @@ suite(
           const first = await matrixCheckout(variants[0], false);
           // Admin VIS cannot be booked retroactively under its real INSERT policy.
           matrixDay = financialDay;
+          // The refund suite uses the real SQL transaction clock. Refresh the
+          // synthetic machine observation against that clock before selecting VIS.
+          const sqlObservation = (await pool.query("SELECT now() AS at")).rows[0].at;
+          await matrixSnapshot(new Date(sqlObservation.getTime() - 1000));
           const second = await matrixCheckout(variants[1], false);
           await matrixConfirm(first); await matrixConfirm(second);
           const one = await payment(first), two = await payment(second); const groupRef = "TEST-GROUP-" + first;
@@ -3605,6 +3613,10 @@ suite(
           expect((await legacyWrite("UPDATE sport_center.booking_groups SET notes='FOLLOW UP' WHERE group_ref=$1", [groupRef])).rowCount).toBe(1);
           // This outside Admin VIS booking is current-day; the refunded booking remains historical.
           matrixDay = financialDay;
+          // The refund suite uses the real SQL transaction clock. Refresh the
+          // synthetic machine observation against that clock before selecting VIS.
+          const sqlObservation = (await pool.query("SELECT now() AS at")).rows[0].at;
+          await matrixSnapshot(new Date(sqlObservation.getTime() - 1000));
           const outside = await matrixCreateUnpaidBooking(variants[1]);
           const before = await financeState();
           for (const [statement, args] of [
