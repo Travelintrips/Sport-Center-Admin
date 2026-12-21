@@ -1,0 +1,9 @@
+# Corporate GYM — DEV finance preflight, 2026-12-21
+Candidate only; do not migrate or deploy. Read-only verification in CST-DEV.
+
+- 16 existing shared finance relations have RLS enabled. The application role sport_center_app currently has no SELECT, INSERT or UPDATE access to these relations. Existing unrelated refund policies can become effective if blanket grants are added. Do not grant broad privileges or disable RLS.
+- Central public.ar_subledger currently contains zero rows; legacy uniqueness is (company_id, invoice_id), where invoice_id is not null. The BizPortal AR source uses its own invoice ID namespace.
+- 28 incoming bank mutations inspected: 27 google_sheet and one with no source. None supplied the canonical key, import batch/row identifiers and matching import-row evidence required by the candidate reconciliation path. Do not manufacture provenance or mutate these legacy incoming records.
+- Candidate central AR projection uses separate corporate invoice/customer columns, one row per immutable issuance receipt, source-restricted RLS and a transaction-level integrity guard. The amount reflects gross minus actual bank allocations minus a validated PPh certificate allocation. Legacy invoice/customer columns remain null. OPEN/PARTIAL/PAID states derive from the evidence. No synthetic fixture is an active finance event.
+- Candidate readiness guard rejects absent shared finance rights before attempting posting or settlement. A scoped finance service/adapter and actual data provenance are still mandatory before live DEV acceptance. Existing BizPortal report/read consumers must be verified against the new corporate namespace; reversals are held until a controlled reversal path exists.
+- No active DEV migration, no live bank posting, no production changes, no worker activation, no physical X904 commands. Isolated fixture and mock ACK only.

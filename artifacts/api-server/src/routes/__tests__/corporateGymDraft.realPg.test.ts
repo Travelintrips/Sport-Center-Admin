@@ -46,6 +46,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     await pool.query(readFileSync(new URL("../../../migrations/20261224_corporate_gym_settlement_lifecycle.sql",import.meta.url),"utf8"));
     await pool.query(readFileSync(new URL("../../../migrations/20261225_corporate_gym_deny_first_enrollment.sql",import.meta.url),"utf8"));
     await pool.query(readFileSync(new URL("../../../migrations/20261226_corporate_gym_claim_gate.sql",import.meta.url),"utf8"));
+    await pool.query(readFileSync(new URL("../../../migrations/20261227_corporate_gym_ar_subledger.sql",import.meta.url),"utf8"));
   });
   afterAll(async()=>{await appPool.end();await pool.end();});
   test("anonymous and customer refused; owner can list company",async()=>{
@@ -381,6 +382,10 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id JOIN sport_center.company_invoices i ON i.id=b.invoice_id
     WHERE i.pph_amount=10000`)).rows[0];
     expect(info).toBeDefined();
+    const ar=async()=> (await pool.query("SELECT company_id,invoice_id,customer_id,sc_corporate_invoice_id,sc_corporate_customer_id,status,gross_amount::int,paid_amount::int,outstanding_amount::int FROM public.ar_subledger WHERE sc_corporate_invoice_id=$1",[info.invoice_id])).rows[0];
+    expect(await ar()).toMatchObject({company_id:1,invoice_id:null,customer_id:null,sc_corporate_invoice_id:info.invoice_id,status:"OPEN",gross_amount:111000,paid_amount:0,outstanding_amount:111000});
+    expect((await appPool.query("SELECT count(*)::int n FROM public.ar_subledger WHERE invoice_id=1")).rows[0].n).toBe(0);
+    await expect(appPool.query("UPDATE public.ar_subledger SET paid_amount=1,outstanding_amount=gross_amount-1,status='PARTIAL' WHERE sc_corporate_invoice_id=$1",[info.invoice_id])).rejects.toMatchObject({code:"23514"});
     const day=(await pool.query("SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day")).rows[0].day;
     const ep=root+"/"+info.contract_id+"/finance-request/"+info.id;
     const seed=async(key:string,n:number)=>{
@@ -392,6 +397,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const review=await request(app).post(ep+"/settlement-review").set("Authorization",admin).send({mutationId:mutation});
     expect(review.status).toBe(200);expect(review.body).toMatchObject({amount:50000,pph:10000,remainingAfter:51000});
     expect((await request(app).post(ep+"/settle").set("Authorization",admin).send({mutationId:mutation,reviewRevision:review.body.reviewRevision})).status).toBe(201);
+    expect(await ar()).toMatchObject({status:"PARTIAL",gross_amount:111000,paid_amount:50000,outstanding_amount:61000});
     const last=await seed("QA-PPh-REMAINDER",51000);
     expect((await request(app).post(ep+"/settlement-review").set("Authorization",admin).send({mutationId:last})).status).toBe(400);
     expect((await pool.query("SELECT invoice_status,paid_amount::int,remaining_amount::int FROM sport_center.company_invoices WHERE id=$1",[info.invoice_id])).rows[0]).toEqual({invoice_status:"partial_paid",paid_amount:50000,remaining_amount:51000});
@@ -418,11 +424,30 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect((await pool.query("SELECT invoice_status,paid_amount::int,remaining_amount::int FROM sport_center.company_invoices WHERE id=$1",[info.invoice_id])).rows[0]).toEqual({invoice_status:"paid",paid_amount:101000,remaining_amount:0});
     const gl=await pool.query("SELECT c.code,l.debit::int,l.credit::int FROM public.accounting_entries e JOIN public.accounting_entry_lines l ON l.entry_id=e.id JOIN public.chart_of_accounts c ON c.id=l.account_id WHERE e.id=$1 ORDER BY c.code",[finish.body.withholdingEntryId]);
     expect(gl.rows).toEqual([{code:"1-1030-CST",debit:0,credit:10000},{code:"1-1075-CST",debit:10000,credit:0}]);
+    expect(await ar()).toMatchObject({status:"PAID",gross_amount:111000,paid_amount:111000,outstanding_amount:0});
     expect((await request(app).get(proofPath).set("Authorization",admin)).body.allocated).toBe(true);
     expect((await pool.query("SELECT count(*)::int n FROM sport_center.corporate_gym_withholding_allocations WHERE finance_request_id=$1",[info.id])).rows[0].n).toBe(1);
     expect((await request(app).post(ep+"/settle").set("Authorization",admin).send({mutationId:last,reviewRevision:finalReview.body.reviewRevision})).status).toBe(200);
     const secure=await pool.query("SELECT has_table_privilege('anon','sport_center.corporate_gym_withholding_documents','SELECT') a,has_table_privilege('authenticated','sport_center.corporate_gym_withholding_documents','SELECT') b,has_table_privilege('sport_center_app','sport_center.corporate_gym_withholding_documents','UPDATE') c");
     expect(secure.rows[0]).toEqual({a:false,b:false,c:false});
+  });
+
+  test("central AR is source-qualified, isolated and cannot be rewritten by legacy finance",async()=>{
+    const all=(await pool.query("SELECT company_id,invoice_id,sc_corporate_invoice_id,invoice_number,gross_amount::int,outstanding_amount::int,paid_amount::int,status FROM public.ar_subledger ORDER BY id")).rows;
+    const legacy=all.find(r=>r.invoice_number==="QA-BIZPORTAL-LEGACY");
+    expect(legacy).toEqual({company_id:1,invoice_id:1,sc_corporate_invoice_id:null,invoice_number:"QA-BIZPORTAL-LEGACY",gross_amount:999,outstanding_amount:999,paid_amount:0,status:"OPEN"});
+    const corporate=all.filter(r=>r.sc_corporate_invoice_id!==null);
+    expect(corporate.length).toBeGreaterThan(0);
+    expect(new Set(corporate.map(r=>r.sc_corporate_invoice_id)).size).toBe(corporate.length);
+    expect(corporate.every(r=>r.invoice_id===null&&r.gross_amount===r.paid_amount+r.outstanding_amount)).toBe(true);
+    const id=corporate[0].sc_corporate_invoice_id;
+    if(id!==1) await pool.query("INSERT INTO public.ar_subledger(company_id,invoice_id,customer_id,invoice_number,gross_amount,outstanding_amount,paid_amount,status) VALUES(1,$1,1,'QA-BIZPORTAL-COLLISION',999,999,0,'OPEN')",[id]);
+    expect((await pool.query("SELECT count(*)::int n FROM public.ar_subledger WHERE company_id=1 AND (invoice_id=$1 OR sc_corporate_invoice_id=$1)",[id])).rows[0].n).toBe(2);
+    await expect(pool.query("DELETE FROM public.ar_subledger WHERE sc_corporate_invoice_id=$1",[id])).rejects.toMatchObject({code:"23514"});
+    await expect(pool.query("UPDATE public.ar_subledger SET invoice_id=1 WHERE sc_corporate_invoice_id=$1",[id])).rejects.toMatchObject({code:"23514"});
+    await expect(pool.query("UPDATE public.accounting_entries SET status='draft' WHERE id=(SELECT gl_entry_id FROM public.ar_subledger WHERE sc_corporate_invoice_id=$1)",[id])).rejects.toMatchObject({code:"23514"});
+    const scope=(await pool.query("SELECT has_table_privilege('anon','public.ar_subledger','SELECT') a,has_table_privilege('authenticated','public.ar_subledger','SELECT') b,has_table_privilege('sport_center_app','public.ar_subledger','DELETE') c,has_column_privilege('sport_center_app','public.ar_subledger','invoice_id','UPDATE') d")).rows[0];
+    expect(scope).toEqual({a:false,b:false,c:false,d:false});
   });
 
 });

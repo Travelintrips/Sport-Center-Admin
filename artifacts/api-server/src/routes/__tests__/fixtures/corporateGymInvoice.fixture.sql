@@ -37,6 +37,7 @@ CREATE TABLE public.accounting_entries(
  id serial PRIMARY KEY,entry_number text UNIQUE,journal_id int REFERENCES public.accounting_journals(id),date date,ref text,description text,status text,
  entry_status text,source text,source_id int,total_debit numeric,total_credit numeric,company_id int,correlation_id text UNIQUE,created_by_id text,
  governance_flags jsonb,source_schema text,source_module text,source_table text,ledger_source_type text,ledger_source_id text,posted_at timestamptz,
+ is_voided boolean NOT NULL DEFAULT false,is_reversed boolean NOT NULL DEFAULT false,void_entry_id int,
  UNIQUE(company_id,source,source_id));
 CREATE TABLE public.accounting_entry_lines(
  id serial PRIMARY KEY,entry_id int REFERENCES public.accounting_entries(id),account_id int REFERENCES public.chart_of_accounts(id),description text,
@@ -104,3 +105,13 @@ GRANT SELECT,UPDATE ON public.financial_periods,public.accounting_period_locks,p
 GRANT SELECT ON public.accounting_journals,public.chart_of_accounts,public.cg_qa_projection_switch,sport_center.tax_settings TO sport_center_app;
 GRANT SELECT,INSERT,UPDATE ON public.accounting_entries,public.accounting_entry_lines,public.gl_tax_lines,public.fleet_ledger_entries TO sport_center_app;
 GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public,sport_center TO sport_center_app;
+
+-- Actual central AR shape including legacy partial unique invoice identity.
+CREATE TABLE public.ar_subledger(id serial PRIMARY KEY,company_id int NOT NULL,invoice_id int,customer_id int,
+ invoice_number text,invoice_date date,due_date date,currency text NOT NULL DEFAULT 'IDR',gross_amount numeric NOT NULL,
+ outstanding_amount numeric NOT NULL,paid_amount numeric NOT NULL,status text NOT NULL,gl_entry_id int,period text,notes text,
+ created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX idx_ar_sub_invoice ON public.ar_subledger(company_id,invoice_id) WHERE invoice_id IS NOT NULL;
+ALTER TABLE public.ar_subledger ENABLE ROW LEVEL SECURITY;
+INSERT INTO public.ar_subledger(company_id,invoice_id,customer_id,invoice_number,invoice_date,due_date,gross_amount,outstanding_amount,paid_amount,status,notes)
+ VALUES(1,1,1,'QA-BIZPORTAL-LEGACY','2026-01-01','2026-02-01',999,999,0,'OPEN','bizportal:customer-ar-source:v1');

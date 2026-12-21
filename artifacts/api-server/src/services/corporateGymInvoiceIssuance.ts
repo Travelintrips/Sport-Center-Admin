@@ -5,6 +5,8 @@ import { allocateCorporateInvoiceNumber } from "../lib/corporateInvoiceNumber";
 import { calculateWithholdingTax } from "../lib/tax";
 import { addDays, validDay, CorporateGymInputError } from "./corporateGymDraftPolicy";
 import { buildCorporateGymLedgerProposal } from "./corporateGymCreditPolicy";
+import {syncCorporateGymAR} from "./corporateGymAR";
+import {assertCorporateFinanceReady} from "./corporateGymFinanceReadiness";
 
 export type IssueTx=Parameters<Parameters<typeof db.transaction>[0]>[0];
 const CST=1;
@@ -64,6 +66,7 @@ export async function assertOpenIssuePeriod(tx:IssueTx,date:string) {
   if(result.rows[0]?.locked!==false||Number(result.rows[0]?.open_count)!==1) businessConflict("Periode Accounting CST belum terbuka atau terkunci");
 }
 export async function issueCorporateGymInvoice(tx:IssueTx,review:IssueReview,actorId:number) {
+  await assertCorporateFinanceReady(tx,"issue");
   const {tax,issueDate,periodStart,periodEnd}=review;
   if(!validDay(issueDate)||!validDay(periodStart)||!validDay(periodEnd)||issueDate<periodStart)
     businessConflict("Invoice pendapatan tidak boleh diterbitkan sebelum periode layanan mulai");
@@ -144,5 +147,6 @@ export async function issueCorporateGymInvoice(tx:IssueTx,review:IssueReview,act
     WHERE id=${entryId} AND status='draft' RETURNING id`,"Posting AR gagal");
   await tx.execute(sql`INSERT INTO sport_center.corporate_gym_invoice_postings(finance_request_id,public_entry_id,local_journal_id)
     VALUES(${review.requestId},${entryId},${localId})`);
+  await syncCorporateGymAR(tx,invoiceId);
   return {invoiceId,invoiceNumber,entryId,localId,issueDate,dueDate:review.dueDate,gross:tax.gross,net:tax.net,paymentStatus:"unpaid",accessStatus:"not_authorized",reused:false};
 }

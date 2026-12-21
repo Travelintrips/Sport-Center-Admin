@@ -1,6 +1,8 @@
 import {sql} from "drizzle-orm";
 import {assertOpenIssuePeriod,businessConflict,corporateGymReviewHash,type IssueTx} from "./corporateGymInvoiceIssuance";
 import {validDay} from "./corporateGymDraftPolicy";
+import {syncCorporateGymAR} from "./corporateGymAR";
+import {assertCorporateFinanceReady} from "./corporateGymFinanceReadiness";
 import {withholdingAllocationReview,postCorporateWithholding} from "./corporateGymWithholding";
 
 type Row=Record<string,unknown>;
@@ -16,6 +18,7 @@ export async function readCorporateSettlement(tx:IssueTx,contractId:number,reque
  return r.rows[0]??null;
 }
 export async function reviewCorporateSettlement(tx:IssueTx,contractId:number,requestId:number,mutationId:number,write:boolean){
+ await assertCorporateFinanceReady(tx,"settlement");
  const i=await one(tx,sql`SELECT i.id,i.invoice_number,i.net_amount::text,i.grand_total::text,i.pph_amount::text,i.paid_amount::text,
   i.remaining_amount::text,i.invoice_status::text,i.status,b.issued_on::text,p.public_entry_id
  FROM sport_center.corporate_gym_finance_requests f JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id
@@ -128,6 +131,7 @@ export async function postCorporateSettlement(tx:IssueTx,r:SettlementReview,acto
  await one(tx,sql`UPDATE sport_center.company_invoices SET invoice_status=${paymentStatus},status=${paymentStatus},
    paid_amount=${r.paidBefore+r.amount},remaining_amount=${r.remainingAfter}
    WHERE id=${r.invoiceId} AND invoice_status IN('unpaid','partial_paid') AND paid_amount=${r.paidBefore} AND remaining_amount=${r.remainingBefore} RETURNING id`,"Status invoice telah berubah");
+ await syncCorporateGymAR(tx,r.invoiceId);
  return {invoiceId:r.invoiceId,invoiceNumber:r.invoiceNumber,mutationId:r.mutationId,entryId:entry,localId:local,bankDate:r.bankDate,
    amount:r.amount,paymentStatus,remainingAmount:r.remainingAfter,withholdingEntryId,reused:false};
 }
