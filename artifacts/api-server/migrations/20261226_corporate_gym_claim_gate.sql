@@ -2,21 +2,27 @@
 BEGIN;
 -- The general VMSC claim RPC must re-evaluate corporate authorization using the
 -- current WIB date, committed invoice/AR and physical inventory, not a queued hint.
-CREATE FUNCTION sport_center.cg_claim_allowed(p_command_id uuid) RETURNS boolean
+CREATE FUNCTION sport_center.cg_claim_allowed(p_command_id uuid,p_lease uuid DEFAULT NULL,p_replan boolean DEFAULT false) RETURNS boolean
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $cg$
 DECLARE q record; a record; c record; i record; snap record; actual_user jsonb; target integer;
         today date := (clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date;
         n integer; past_due boolean; replacement_due boolean; company_active boolean; credit_enabled boolean;
 BEGIN
  SELECT * INTO q FROM sport_center.x904_user_commands WHERE command_id=p_command_id;
- IF NOT FOUND OR q.state<>'queued' OR q.attempts<>0 THEN RETURN false; END IF;
+ IF NOT FOUND THEN RETURN false; END IF;
+ IF p_lease IS NULL THEN
+    IF q.state<>'queued' OR q.attempts<>0 THEN RETURN false; END IF;
+ ELSE
+    IF p_replan OR q.state<>'claimed' OR q.attempts<>1 OR q.lease_token IS DISTINCT FROM p_lease
+       OR q.leased_until IS NULL OR q.leased_until<=clock_timestamp() THEN RETURN false; END IF;
+ END IF;
  IF q.payload->>'source' IS DISTINCT FROM 'CORPORATE_GYM_CONTRACT' THEN
    -- Corporate-only CREATE_USER remains held pending physical deny-first validation.
    IF q.payload ? 'corporateContractId' OR q.idempotency_key LIKE 'cg-%' OR EXISTS(
       SELECT 1 FROM sport_center.corporate_gym_device_assignments d WHERE d.device_serial=q.device_serial AND d.user_pin=q.user_pin
       UNION ALL SELECT 1 FROM sport_center.corporate_gym_new_enrollments d WHERE d.device_serial=q.device_serial AND d.user_pin=q.user_pin)
    THEN RETURN false; END IF;
-   RETURN true;
+   RETURN NOT p_replan AND p_lease IS NULL;
  END IF;
  IF q.device_serial<>'TDBD234200545' OR q.command_type NOT IN ('ACTIVATE_USER','SUSPEND_USER') THEN RETURN false; END IF;
  SELECT d.*,r.contract_id,r.replaced_at,x.target_group,x.replacement_id INTO a
@@ -80,10 +86,40 @@ BEGIN
      ELSE target:=2; END IF;
    END IF;
  END IF;
+ IF p_replan THEN RETURN COALESCE(target<>a.target_group,false); END IF;
  RETURN COALESCE(target=a.target_group AND ((target=1 AND q.command_type='ACTIVATE_USER' AND actual_user->>'enabled'='true')
     OR (target=2 AND q.command_type='SUSPEND_USER')),false);
 END $cg$;
-REVOKE ALL ON FUNCTION sport_center.cg_claim_allowed(uuid) FROM PUBLIC,anon,authenticated,sport_center_app;
+REVOKE ALL ON FUNCTION sport_center.cg_claim_allowed(uuid,uuid,boolean) FROM PUBLIC,anon,authenticated,sport_center_app;
+-- Only cancel a never-claimed action when the authoritative direction changed.
+-- Snapshot/identity failures alone do not permit cancellation or blind replay.
+CREATE FUNCTION sport_center.cg_cancel_stale_queued(p_command_id uuid,p_actor int) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $cg$
+BEGIN
+ IF NOT EXISTS(SELECT 1 FROM sport_center.users WHERE id=p_actor) THEN RETURN false; END IF;
+ PERFORM 1 FROM sport_center.x904_user_commands WHERE command_id=p_command_id AND state='queued' AND attempts=0 FOR UPDATE;
+ IF NOT FOUND OR NOT sport_center.cg_claim_allowed(p_command_id,NULL,true) THEN RETURN false; END IF;
+ UPDATE sport_center.x904_user_commands SET state='cancelled',completed_at=clock_timestamp(),
+  result=jsonb_build_object('errorCode','CG_ENTITLEMENT_CHANGED_BEFORE_CLAIM','readBackConfirmed',false,'deviceCommandIssued',false,'cancelledBy',p_actor)
+ WHERE command_id=p_command_id AND state='queued' AND attempts=0;
+ RETURN FOUND;
+END $cg$;
+REVOKE ALL ON FUNCTION sport_center.cg_cancel_stale_queued(uuid,int) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION sport_center.cg_cancel_stale_queued(uuid,int) TO sport_center_app;
+-- VMSC uses its existing evidence role over the separately configured DEV
+-- connection. The check is read-only and binds the exact still-valid lease.
+CREATE FUNCTION sport_center.cg_revalidate_claimed_command(p_command_id uuid,p_lease uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $cg$
+BEGIN
+ IF session_user NOT IN ('x904_vmsc_evidence_login','postgres') OR p_lease IS NULL THEN RETURN false; END IF;
+ RETURN sport_center.cg_claim_allowed(p_command_id,p_lease,false);
+END $cg$;
+REVOKE ALL ON FUNCTION sport_center.cg_revalidate_claimed_command(uuid,uuid) FROM PUBLIC,anon,authenticated,sport_center_app;
+DO $cg$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='x904_vmsc_evidence_login') THEN
+   GRANT EXECUTE ON FUNCTION sport_center.cg_revalidate_claimed_command(uuid,uuid) TO x904_vmsc_evidence_login;
+ END IF;
+END $cg$;
 -- Cover both existing claim overloads as well as any future direct state update.
 -- Skip stale candidates in generic claim so unrelated existing jobs can proceed.
 CREATE FUNCTION sport_center.cg_guard_claim_transition() RETURNS trigger

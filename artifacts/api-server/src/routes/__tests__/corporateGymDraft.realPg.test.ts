@@ -240,7 +240,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const invoice=await request(app).post(endpoint+"/issue").set("Authorization",admin).send({reviewRevision:review.body.reviewRevision});
     expect(invoice.status).toBe(201);
     const access=(rid:number)=>request(app).post(base+"/roster/"+rid+"/access-review").set("Authorization",admin);
-    const first=await access(oldId);expect(first.status).toBe(200);expect(first.body).toMatchObject({status:"awaiting_ack",targetGroup:1,eligibility:"eligible_top"});
+    let first=await access(oldId);expect(first.status).toBe(200);expect(first.body).toMatchObject({status:"awaiting_ack",targetGroup:1,eligibility:"eligible_top"});
     expect((await access(oldId)).body.commandId).toBe(first.body.commandId);
     // Claim authorization is not frozen at queue time.
     const claimAllowed=async(commandId:string)=>(await pool.query("SELECT sport_center.cg_claim_allowed($1) AS allowed",[commandId])).rows[0].allowed;
@@ -249,10 +249,23 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect(await claimAllowed(first.body.commandId)).toBe(false);
     const stale=await pool.query("UPDATE sport_center.x904_user_commands SET state='claimed' WHERE command_id=$1 RETURNING command_id",[first.body.commandId]);
     expect(stale.rowCount).toBe(0);
+    // A verified change of direction permits cancellation only before any claim.
+    expect((await pool.query("SELECT sport_center.cg_cancel_stale_queued($1,1) AS ok",[first.body.commandId])).rows[0].ok).toBe(true);
+    const firstId=first.body.commandId;
+    expect((await pool.query("SELECT state,attempts FROM sport_center.x904_user_commands WHERE command_id=$1",[firstId])).rows[0]).toEqual({state:"cancelled",attempts:0});
     await pool.query("UPDATE sport_center.corporate_gym_invoice_bindings SET issued_on=$2::date,due_on=$2::date WHERE finance_request_id=$1",[intent.body.id,day]);
+    first=await access(oldId);expect(first.body.commandId).not.toBe(firstId);
     expect(await claimAllowed(first.body.commandId)).toBe(true);
     const claimed=await pool.query("SELECT sport_center.x904_claim_user_command() AS receipt");
     expect(claimed.rows[0].receipt.commandId).toBe(first.body.commandId);
+    const lease=claimed.rows[0].receipt.leaseToken;
+    const revalidate=async()=> (await pool.query("SELECT sport_center.cg_revalidate_claimed_command($1,$2) AS allowed",[first.body.commandId,lease])).rows[0].allowed;
+    expect(await revalidate()).toBe(true);
+    await pool.query("UPDATE sport_center.corporate_gym_invoice_bindings SET issued_on=$2::date-1,due_on=$2::date-1 WHERE finance_request_id=$1",[intent.body.id,day]);
+    expect(await revalidate()).toBe(false);
+    expect((await pool.query("SELECT sport_center.cg_cancel_stale_queued($1,1) AS ok",[first.body.commandId])).rows[0].ok).toBe(false);
+    await pool.query("UPDATE sport_center.corporate_gym_invoice_bindings SET issued_on=$2::date,due_on=$2::date WHERE finance_request_id=$1",[intent.body.id,day]);
+    expect(await revalidate()).toBe(true);
     await ack(first.body.commandId,801,1,1,2);
     expect((await access(oldId)).body.status).toBe("ack_confirmed");
     const rep=await request(app).post(base+"/replacement-request").set("Authorization",admin).send({rosterRevision:rev,oldRosterId:oldId,employeeCode:"NEW",employeeName:"QA CORPORATE NEW",membershipId:21,effectiveDate:day});

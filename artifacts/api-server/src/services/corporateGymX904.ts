@@ -208,10 +208,18 @@ export async function queueCorporateAccess(tx:IssueTx,contractId:number,rosterId
    eligibility==="eligible_paid"||eligibility==="eligible_top"?1:null;
  if(target===null)return {rosterId,status:"review_required",eligibility};
  if(target===1&&!i.enabled)return {rosterId,status:"review_required",eligibility,reason:"ACCOUNT_DISABLED_NEEDS_EXISTING_ENROLLMENT_ENABLE_ACK"};
- const all=await tx.execute(sql`SELECT a.id AS action_id,a.target_group,a.replacement_id,q.command_id,q.command_type,q.state,q.completed_at,q.result,q.payload
+ const newest=await tx.execute(sql`SELECT a.id AS action_id,q.command_id FROM sport_center.corporate_gym_access_actions a
+ JOIN sport_center.x904_user_commands q ON q.command_id=a.command_id WHERE a.roster_id=${rosterId} ORDER BY a.id DESC LIMIT 1`);
+ const latestCommandId=newest.rows[0]?.command_id??null;
+ const readLast=()=>tx.execute(sql`SELECT a.id AS action_id,a.target_group,a.replacement_id,q.command_id,q.command_type,q.state,q.completed_at,q.result,q.payload
  FROM sport_center.corporate_gym_access_actions a JOIN sport_center.x904_user_commands q ON q.command_id=a.command_id
- WHERE a.roster_id=${rosterId} ORDER BY a.id DESC LIMIT 1`);
- const last=all.rows[0];
+ WHERE a.roster_id=${rosterId} AND NOT (q.state='cancelled' AND COALESCE(q.result->>'errorCode','')='CG_ENTITLEMENT_CHANGED_BEFORE_CLAIM' AND q.attempts=0)
+ ORDER BY a.id DESC LIMIT 1`);
+ let last=(await readLast()).rows[0];
+ if(last?.state==="queued"&&Number(last.target_group)!==target){
+   const cancelled=await exact(tx,sql`SELECT sport_center.cg_cancel_stale_queued(${String(last.command_id)}::uuid,${actor}) AS cancelled`,"Kelayakan command tidak dapat diperiksa ulang");
+   if(cancelled.cancelled===true)last=(await readLast()).rows[0];
+ }
  if(last){
    if(last.state==="queued"||last.state==="claimed")return {rosterId,status:"awaiting_ack",commandId:last.command_id,targetGroup:last.target_group};
    if(!confirmedCorporateAck(last,i,Number(last.target_group))){
@@ -227,13 +235,13 @@ export async function queueCorporateAccess(tx:IssueTx,contractId:number,rosterId
   AND (user_pin=${i.pin} OR payload->>'source'='CORPORATE_GYM_CONTRACT') AND state IN('queued','claimed') LIMIT 1`);
  if(pending.rows.length)return {rosterId,status:"awaiting_existing_command"};
  const previous=await tx.execute(sql`SELECT state,completed_at,result FROM sport_center.x904_user_commands
-  WHERE device_serial=${SERIAL} AND user_pin=${i.pin} AND command_type IN('SUSPEND_USER','ACTIVATE_USER') ORDER BY created_at DESC LIMIT 1`);
+  WHERE device_serial=${SERIAL} AND user_pin=${i.pin} AND command_type IN('SUSPEND_USER','ACTIVATE_USER') AND NOT (state='cancelled' AND COALESCE(result->>'errorCode','')='CG_ENTITLEMENT_CHANGED_BEFORE_CLAIM' AND attempts=0) ORDER BY created_at DESC LIMIT 1`);
  if(previous.rows.length){
    const p=previous.rows[0]!;const result=p.result as Record<string,unknown>|null;
    if(p.state!=="completed"||result?.readBackConfirmed!==true||Number(result.deviceUid)!==i.uid||
       Date.parse(i.snapshotAt)<=Date.parse(String(p.completed_at)))return {rosterId,status:"review_required",reason:"PREVIOUS_DEVICE_COMMAND_UNVERIFIED"};
  }
- const key="cg-"+createHash("sha256").update(JSON.stringify([rosterId,target,day,last?.command_id??null,replacementId])).digest("hex").slice(0,48);
+ const key="cg-"+createHash("sha256").update(JSON.stringify([rosterId,target,day,latestCommandId,replacementId])).digest("hex").slice(0,48);
  const command=await exact(tx,sql`INSERT INTO sport_center.x904_user_commands(device_serial,command_type,user_pin,payload,requested_by,idempotency_key)
  VALUES(${SERIAL},${target===1?"ACTIVATE_USER":"SUSPEND_USER"},${i.pin},${JSON.stringify({expectedUid:i.uid,expectedName:i.name,
  source:"CORPORATE_GYM_CONTRACT",contractId,rosterId,replacementId,eligibilityDate:day})}::jsonb,${actor},${key}) RETURNING command_id`,"Antrean X904 gagal");

@@ -45,6 +45,11 @@ try {
   $job=$text|ConvertFrom-Json -ErrorAction Stop
   $id=[string]$job.commandId; $lease=[string]$job.leaseToken
   if($id -notmatch '^[a-fA-F0-9-]{36}$' -or $lease -notmatch '^[a-fA-F0-9-]{36}$' -or $job.deviceSerial -ne 'TDBD234200545') {throw 'CLAIM_SHAPE_INVALID'}
+  # This existing runner has the production DB connection above. Corporate
+  # DEV commands must never enter an executor through it.
+  if([string]$job.payload.source -ceq 'CORPORATE_GYM_CONTRACT' -or $null -ne $job.payload.corporateContractId){
+    Report 'CORPORATE_DEV_ONLY_HOLD';exit 0
+  }
   $isGroup=@('SUSPEND_USER','ACTIVATE_USER') -ccontains [string]$job.commandType
   $isGymCreate=([string]$job.commandType -ceq 'CREATE_USER' -and
     [string]$job.payload.source -ceq 'gym_admin_new_member')
