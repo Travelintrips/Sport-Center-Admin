@@ -84,18 +84,22 @@ suite("SC958 exact preview projection and least privilege", () => {
       await expect(verifyReadOnlyProjectionRole(admin as unknown as Pool)).rejects.toThrow("ROLE_UNSAFE");
       await verifyReadOnlyProjectionRole(pool);
       await verifyReadOnlyPreviewConnection(pool);
-      await pool.query("SET default_transaction_read_only=off");
+      const aclClient=await pool.connect();
       try {
-        expect((await pool.query("SHOW transaction_read_only")).rows[0].transaction_read_only).toBe("off");
+        await aclClient.query("SET default_transaction_read_only=off");
+        expect((await aclClient.query("SHOW transaction_read_only")).rows[0].transaction_read_only).toBe("off");
         for(const sql of [
           "UPDATE sport_center.sport_bookings SET total_price=1 WHERE id=161",
           "DELETE FROM sport_center.sport_bookings WHERE id=161",
           "INSERT INTO sport_center.sport_bookings(id) VALUES(163)",
           "SELECT password_hash FROM sport_center.users WHERE id=9001",
           "SELECT id FROM sport_center.company_invoices",
-        ]) await expect(pool.query(sql)).rejects.toMatchObject({code:"42501"});
-        expect((await pool.query("SELECT id FROM sport_center.sport_bookings ORDER BY id")).rows).toEqual([{id:161}]);
-      } finally {await pool.query("SET default_transaction_read_only=on");}
+        ]) await expect(aclClient.query(sql)).rejects.toMatchObject({code:"42501"});
+        expect((await aclClient.query("SELECT id FROM sport_center.sport_bookings ORDER BY id")).rows).toEqual([{id:161}]);
+      } finally {
+        try {await aclClient.query("SET default_transaction_read_only=on");}
+        finally {aclClient.release();}
+      }
       console.log("SC958_PROJECTION_ACL_DENIES_WRITES_AND_SECRETS=PASS");
       const app=createReadOnlyProjectionApp(pool,9001), request=supertest(app);
       const token=createToken(9001,"admin_booking"), auth="Bearer "+token;
