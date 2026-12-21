@@ -255,7 +255,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const invoice=await request(app).post(endpoint+"/issue").set("Authorization",admin).send({reviewRevision:review.body.reviewRevision});
     expect(invoice.status).toBe(201);
     const access=(rid:number)=>request(app).post(base+"/roster/"+rid+"/access-review").set("Authorization",admin);
-    let first=await access(oldId);expect(first.status).toBe(200);expect(first.body).toMatchObject({status:"awaiting_ack",targetGroup:1,eligibility:"eligible_top"});
+    let first=await access(oldId);expect({status:first.status,body:first.body}).toMatchObject({status:200});expect(first.body).toMatchObject({status:"awaiting_ack",targetGroup:1,eligibility:"eligible_top"});
     expect((await access(oldId)).body.commandId).toBe(first.body.commandId);
     // Claim authorization is not frozen at queue time.
     const claimAllowed=async(commandId:string)=>(await pool.query("SELECT sport_center.cg_claim_allowed($1) AS allowed",[commandId])).rows[0].allowed;
@@ -387,7 +387,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect((await enqueue("803")).status).toBe(400);
     process.env.GYM_CORPORATE_X904_COMMANDS_ENABLED="true";
     expect((await enqueue("801")).status).toBe(400);
-    const made=await enqueue("803");expect(made.status).toBe(202);
+    const made=await enqueue("803");expect({status:made.status,body:made.body}).toMatchObject({status:202});
     expect((await enqueue("803")).status).toBe(200);
     const confirm=()=>request(app).post(base+"/enrollment/"+made.body.enrollmentId+"/confirm").set("Authorization",admin);
     expect((await confirm()).status).toBe(400);

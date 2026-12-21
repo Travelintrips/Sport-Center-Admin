@@ -17,7 +17,7 @@ export function corporateX904QueueEnabled(){
  return process.env.NODE_ENV==="test" && process.env.APP_ENV==="development" &&
    process.env.GYM_CORPORATE_X904_COMMANDS_ENABLED==="true" &&
    process.env.CORPORATE_GYM_ISOLATED_PG==="postgresql://postgres:isolated@127.0.0.1:55473/corporate_gym_isolated" &&
-   process.env.SUPABASE_DATABASE_URL_DEV==="postgresql://sport_center_app:isolated@127.0.0.1:55473/corporate_gym_isolated" &&
+   process.env.SUPABASE_DATABASE_URL_DEV==="postgresql://sc_booking_dev_writer:isolated@127.0.0.1:55473/corporate_gym_isolated" &&
    !process.env.SUPABASE_DATABASE_URL;
 }
 async function today(tx:IssueTx){return String((await exact(tx,sql`SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day`,"Tanggal WIB tidak tersedia")).day);}
