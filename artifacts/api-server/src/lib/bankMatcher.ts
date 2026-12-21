@@ -1127,12 +1127,13 @@ async function matchOneMutation(id: number, executor: MatchingDb): Promise<Match
       mutation.accountingPosted || mutation.journalId != null || mutation.approvedAt != null) return "skipped";
 
   // Approval evidence can exist before the parent status has been updated.
-  // Lock existing matches in a stable order, and never replace approved rows.
+  // Read approved evidence without requiring UPDATE rights on match rows.
+  // Candidate DELETE obtains its own row locks and excludes approved rows.
   const matches = await executor.select({
     id: bankReconciliationMatchesTable.id, status: bankReconciliationMatchesTable.status,
   }).from(bankReconciliationMatchesTable)
     .where(eq(bankReconciliationMatchesTable.mutationId, id))
-    .orderBy(bankReconciliationMatchesTable.id).for("update");
+    .orderBy(bankReconciliationMatchesTable.id);
   if (matches.some(match => match.status === "approved")) return "skipped";
 
   // Revalidate at the write boundary, including newly inserted approved evidence.

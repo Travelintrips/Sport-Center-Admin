@@ -743,6 +743,8 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
         let blocked=false;
         while(Date.now()<deadline) {
           if(matchingError) throw matchingError;
+          // pg_stat_activity may retain its transaction-local statistics snapshot.
+          await writer.query("SELECT pg_stat_clear_snapshot()");
           const waiting=(await writer.query("SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE $1 = ANY(pg_blocking_pids(a.pid))) AS blocked",[pid])).rows[0].blocked;
           if(waiting){blocked=true;break;}
           await new Promise(resolve=>setTimeout(resolve,25));
