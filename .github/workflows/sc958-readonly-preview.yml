@@ -1,0 +1,48 @@
+name: SC958 isolated read-only preview
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/sc958-readonly-preview.yml"
+      - "artifacts/api-server/src/devStaging.ts"
+      - "artifacts/api-server/src/lib/devReadOnlyPreview.ts"
+      - "artifacts/api-server/scripts/test-sc958-readonly-preview.mjs"
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sc958_readonly_isolated
+        ports:
+          - 127.0.0.1:55445:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d sc958_readonly_isolated"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Verify HTTP and actual PostgreSQL read-only guard (disposable only)
+        run: >-
+          env -i PATH="$PATH" HOME="$HOME"
+          SC958_DISPOSABLE_READONLY_QA=true
+          PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=15000"
+          node --experimental-strip-types artifacts/api-server/scripts/test-sc958-readonly-preview.mjs
+      - name: Build actual candidate launcher (no runtime credentials)
+        run: >-
+          env -i PATH="$PATH" HOME="$HOME"
+          pnpm --filter @workspace/api-server exec node build.mjs --dev-staging
+      - run: test -s artifacts/api-server/dev-staging-dist/devStaging.mjs
