@@ -6,7 +6,7 @@ import { calculateWithholdingTax } from "../lib/tax";
 import { addDays, validDay, CorporateGymInputError } from "./corporateGymDraftPolicy";
 import { buildCorporateGymLedgerProposal } from "./corporateGymCreditPolicy";
 import {syncCorporateGymAR} from "./corporateGymAR";
-import {assertCorporateFinanceReady} from "./corporateGymFinanceReadiness";
+import {assertCorporateFinanceReady,financeExec,financeOne} from "./corporateGymFinanceReadiness";
 
 export type IssueTx=Parameters<Parameters<typeof db.transaction>[0]>[0];
 const CST=1;
@@ -55,9 +55,9 @@ export async function configuredTaxForIssue(tx:IssueTx,companyId:number,subtotal
 export async function assertOpenIssuePeriod(tx:IssueTx,date:string) {
   // Same database as existing Sport Center and public Finance; protect absence
   // and presence of close rows against concurrent financial period closing.
-  await tx.execute(sql`LOCK TABLE public.financial_periods,public.accounting_period_locks,public.financial_closings,
-    sport_center.accounting_period_locks IN SHARE MODE NOWAIT`);
-  const result=await tx.execute(sql`SELECT
+  await financeExec(tx,sql`LOCK TABLE public.financial_periods,public.accounting_period_locks,public.financial_closings IN SHARE MODE NOWAIT`);
+  await tx.execute(sql`LOCK TABLE sport_center.accounting_period_locks IN SHARE MODE NOWAIT`);
+  const result=await financeExec(tx,sql`SELECT
     (SELECT count(*)::int FROM public.financial_periods WHERE company_id=1 AND year=EXTRACT(YEAR FROM ${date}::date) AND month=EXTRACT(MONTH FROM ${date}::date) AND NOT is_closed) AS open_count,
     EXISTS(SELECT 1 FROM public.financial_periods WHERE company_id=1 AND year=EXTRACT(YEAR FROM ${date}::date) AND month=EXTRACT(MONTH FROM ${date}::date) AND is_closed)
     OR EXISTS(SELECT 1 FROM public.accounting_period_locks WHERE company_id IN(0,1) AND year=EXTRACT(YEAR FROM ${date}::date) AND month=EXTRACT(MONTH FROM ${date}::date) AND lower(status)='locked')
@@ -72,8 +72,8 @@ export async function issueCorporateGymInvoice(tx:IssueTx,review:IssueReview,act
     businessConflict("Invoice pendapatan tidak boleh diterbitkan sebelum periode layanan mulai");
   const invoiceMonth=periodStart.slice(0,7);
   await assertOpenIssuePeriod(tx,issueDate);
-  const journal=await one(tx,sql`SELECT id FROM public.accounting_journals WHERE company_id=1 AND code='SAL-CST' AND type::text='sales' AND is_active`,"Jurnal Penjualan CST tidak aktif atau tidak unik");
-  const getCoa=async(code:string,type:string)=>one(tx,sql`SELECT id,code,name,type::text FROM public.chart_of_accounts
+  const journal=await financeOne(tx,sql`SELECT id FROM public.accounting_journals WHERE company_id=1 AND code='SAL-CST' AND type::text='sales' AND is_active`,"Jurnal Penjualan CST tidak aktif atau tidak unik");
+  const getCoa=async(code:string,type:string)=>financeOne(tx,sql`SELECT id,code,name,type::text FROM public.chart_of_accounts
     WHERE company_id=1 AND code=${code} AND is_active AND is_postable AND
     (type::text=${type} OR (${type}='revenue' AND type::text='income'))`,"COA "+code+" belum valid");
   const ar=await getCoa("1-1030-CST","asset");
@@ -106,7 +106,7 @@ export async function issueCorporateGymInvoice(tx:IssueTx,review:IssueReview,act
   const resolve=(purpose:string)=>purpose==="corporate_receivable"?ar:purpose==="gym_revenue"?revenue:vat;
   const lines=plan.issue.map(line=>{const coa=resolve(line.purpose);if(!coa)businessConflict("COA jurnal belum ditemukan");return {...line,accountId:idOf(coa),code:String(coa.code),name:String(coa.name)};});
   const entryNumber="SC-AR/"+issueDate.slice(0,4)+"/"+String(allocation.serialNo).padStart(6,"0");
-  const entry=await one(tx,sql`INSERT INTO public.accounting_entries
+  const entry=await financeOne(tx,sql`INSERT INTO public.accounting_entries
     (entry_number,journal_id,date,ref,description,status,entry_status,source,source_id,total_debit,total_credit,company_id,correlation_id,
      created_by_id,governance_flags,source_schema,source_module,source_table,ledger_source_type,ledger_source_id)
     VALUES(${entryNumber},${idOf(journal)},${issueDate}::date,${invoiceNumber},${marker},'draft','DRAFT','sport_center_invoice',${invoiceId},
@@ -114,11 +114,11 @@ export async function issueCorporateGymInvoice(tx:IssueTx,review:IssueReview,act
      ${JSON.stringify({corporateGym:true,financeRequestId:review.requestId})}::jsonb,'sport_center','corporate_gym','company_invoices','sport_center_invoice',${String(invoiceId)})
     RETURNING id`,"Entry AR gagal dibuat");
   const entryId=idOf(entry);
-  for(const line of lines) await tx.execute(sql`INSERT INTO public.accounting_entry_lines
+  for(const line of lines) await financeExec(tx,sql`INSERT INTO public.accounting_entry_lines
     (entry_id,account_id,description,debit,credit,company_id,source_module,source_table,source_id)
     VALUES(${entryId},${line.accountId},${marker},${line.debit},${line.credit},1,'corporate_gym','company_invoices',${invoiceId})`);
-  const actual=await tx.execute(sql`SELECT account_id,debit::text,credit::text FROM public.accounting_entry_lines WHERE entry_id=${entryId}`);
-  const projected=await tx.execute(sql`SELECT account_id,account_code,debit::text,credit::text,ledger_date::text,period,source_ref
+  const actual=await financeExec(tx,sql`SELECT account_id,debit::text,credit::text FROM public.accounting_entry_lines WHERE entry_id=${entryId}`);
+  const projected=await financeExec(tx,sql`SELECT account_id,account_code,debit::text,credit::text,ledger_date::text,period,source_ref
     FROM public.fleet_ledger_entries WHERE company_id=1 AND source_type='sport_center_invoice' AND source_id=${invoiceId}`);
   const expected=lines.map(l=>JSON.stringify([l.accountId,l.debit,l.credit])).sort();
   const compare=(rows:Row[])=>rows.map(l=>JSON.stringify([Number(l.account_id),Number(l.debit),Number(l.credit)])).sort();
@@ -140,10 +140,10 @@ export async function issueCorporateGymInvoice(tx:IssueTx,review:IssueReview,act
   if(tax.ppn>0) {
     await one(tx,sql`INSERT INTO sport_center.tax_transactions(reference_type,reference_id,reference_number,tax_code,tax_rate,dpp,dpp_nilai_lain,grand_total,tax_amount,transaction_date,status,transaction_type)
       VALUES('sport_center_invoice',${invoiceId},${invoiceNumber},${tax.taxCode},${tax.ppnRate},${tax.dpp},${tax.dppNilaiLain},${tax.gross},${tax.ppn},${issueDate.slice(0,7)},'posted','original') RETURNING id`,"PPN lokal gagal dicatat");
-    await one(tx,sql`INSERT INTO public.gl_tax_lines(company_id,accounting_entry_id,tax_type,rate,base_amount,tax_amount,direction,period,entity_type,entity_id,is_reported)
+    await financeOne(tx,sql`INSERT INTO public.gl_tax_lines(company_id,accounting_entry_id,tax_type,rate,base_amount,tax_amount,direction,period,entity_type,entity_id,is_reported)
       VALUES(1,${entryId},'PPN_OUT',${tax.ppnRate},${tax.dpp},${tax.ppn},'out',${issueDate.slice(0,7)},'company_invoice',${invoiceNumber},false) RETURNING id`,"PPN GL gagal dicatat");
   }
-  await one(tx,sql`UPDATE public.accounting_entries SET status='posted',entry_status='POSTED',posted_at=NOW()
+  await financeOne(tx,sql`UPDATE public.accounting_entries SET status='posted',entry_status='POSTED',posted_at=NOW()
     WHERE id=${entryId} AND status='draft' RETURNING id`,"Posting AR gagal");
   await tx.execute(sql`INSERT INTO sport_center.corporate_gym_invoice_postings(finance_request_id,public_entry_id,local_journal_id)
     VALUES(${review.requestId},${entryId},${localId})`);

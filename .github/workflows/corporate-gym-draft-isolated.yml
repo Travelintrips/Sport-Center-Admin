@@ -3,6 +3,7 @@ on:
   pull_request:
     branches: [qa/corporate-gym-base-3cdcd38]
     paths:
+      - 'artifacts/api-server/migrations/20261228_corporate_gym_finance_bridge.sql'
       - 'artifacts/api-server/migrations/20261227_corporate_gym_ar_subledger.sql'
       - 'artifacts/api-server/src/services/corporateGymAR.ts'
       - 'artifacts/api-server/src/services/corporateGymFinanceReadiness.ts'

@@ -405,6 +405,43 @@ async function buildIssueReview(tx:Tx,id:number,requestId:number,write:boolean):
     periodEnd:preview.periodEnd,issueDate,dueDate:addDays(issueDate,agreement.topDays),seatCount:roster.length,rosterRevision:rev,reservedGross,tax};
   return {...review,reviewRevision:corporateGymReviewHash(review)};
 }
+// Current-day AR Aging, anchored only to source-qualified central AR. No
+// historical as-of promise: this is a current snapshot, not a reconstructed ledger.
+router.get(root+"/:id/ar-aging",async(req,res)=>{
+ try{ownerOnly(req);const id=contractId(req);
+ const result=await db.transaction(async tx=>{
+  await lockContract(tx,id,false);
+  const q=await tx.execute(sql`WITH clock AS (SELECT (now() AT TIME ZONE 'Asia/Jakarta')::date AS day),
+  source AS (SELECT b.invoice_id,i.invoice_number,b.issued_on,b.due_on,i.grand_total,
+    a.gross_amount,a.outstanding_amount,a.paid_amount,a.status,a.gl_entry_id,p.public_entry_id,a.sc_corporate_invoice_id,
+    COALESCE(cash.amount,0) AS bank_cash,COALESCE(wh.amount,0) AS withheld,clock.day,
+    CASE WHEN a.outstanding_amount=0 THEN 'paid' WHEN clock.day<=b.due_on THEN 'not_due'
+     WHEN clock.day-b.due_on<=30 THEN '1_30' WHEN clock.day-b.due_on<=60 THEN '31_60'
+     WHEN clock.day-b.due_on<=90 THEN '61_90' ELSE 'over_90' END AS bucket
+   FROM sport_center.corporate_gym_finance_requests f
+   JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id
+   JOIN sport_center.company_invoices i ON i.id=b.invoice_id
+   JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=f.id
+   CROSS JOIN clock
+   LEFT JOIN public.ar_subledger a ON a.sc_corporate_invoice_id=b.invoice_id AND a.company_id=1 AND a.notes='sport_center:corporate-gym:v1'
+   LEFT JOIN LATERAL(SELECT sum(settled_amount) AS amount FROM sport_center.corporate_gym_settlements WHERE finance_request_id=f.id) cash ON true
+   LEFT JOIN LATERAL(SELECT sum(amount) AS amount FROM sport_center.corporate_gym_withholding_allocations WHERE finance_request_id=f.id) wh ON true
+   WHERE f.contract_id=${id})
+   SELECT (SELECT day::text FROM clock) AS as_of,
+    COALESCE(jsonb_agg(jsonb_build_object('invoiceId',invoice_id,'invoiceNumber',invoice_number,'issueDate',issued_on::text,'dueDate',due_on::text,
+      'gross',gross_amount::text,'bankCash',bank_cash::text,'withholding',withheld::text,'outstanding',outstanding_amount::text,'status',status,'bucket',bucket)
+     ORDER BY due_on,invoice_id) FILTER(WHERE invoice_id IS NOT NULL),'[]'::jsonb) AS invoices,
+    count(*) FILTER(WHERE sc_corporate_invoice_id IS NULL OR gl_entry_id IS DISTINCT FROM public_entry_id OR gross_amount IS DISTINCT FROM grand_total
+     OR paid_amount IS DISTINCT FROM bank_cash+withheld OR outstanding_amount IS DISTINCT FROM grand_total-bank_cash-withheld) AS invalid_count,
+    jsonb_build_object('gross',COALESCE(sum(gross_amount),0)::text,'bankCash',COALESCE(sum(bank_cash),0)::text,'withholding',COALESCE(sum(withheld),0)::text,
+     'outstanding',COALESCE(sum(outstanding_amount),0)::text,'notDue',COALESCE(sum(outstanding_amount) FILTER(WHERE bucket='not_due'),0)::text,
+     'days1to30',COALESCE(sum(outstanding_amount) FILTER(WHERE bucket='1_30'),0)::text,'days31to60',COALESCE(sum(outstanding_amount) FILTER(WHERE bucket='31_60'),0)::text,
+     'days61to90',COALESCE(sum(outstanding_amount) FILTER(WHERE bucket='61_90'),0)::text,'over90',COALESCE(sum(outstanding_amount) FILTER(WHERE bucket='over_90'),0)::text) AS totals
+   FROM source`);
+  const row=q.rows[0];if(!row||Number(row.invalid_count)!==0)throw new DraftError(409,"Proyeksi AR tidak lengkap; laporan tidak dapat diterbitkan");
+  return {asOf:row.as_of,contractId:id,currency:"IDR",totals:row.totals,invoices:row.invoices};
+ });res.json(result);}catch(err){respondError(req,res,err);}
+});
 router.get(root+"/:id/finance-request/:requestId/review",async(req,res)=>{
   try {
     ownerOnly(req);const id=contractId(req),requestId=integer(Number(req.params.requestId),1,2147483647,"Permintaan");

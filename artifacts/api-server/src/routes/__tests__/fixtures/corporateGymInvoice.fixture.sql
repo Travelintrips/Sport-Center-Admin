@@ -46,7 +46,7 @@ CREATE TABLE public.fleet_ledger_entries(id bigserial PRIMARY KEY,company_id int
  source_ref text,account_id int,account_code text,account_name text,account_type text,debit numeric,credit numeric,description text,created_by text);
 CREATE TABLE public.gl_tax_lines(id serial PRIMARY KEY,company_id int,accounting_entry_id int,tax_type text,rate numeric,base_amount numeric,
  tax_amount numeric,direction text,period text,entity_type text,entity_id text,is_reported boolean);
-CREATE TABLE public.company_bank_accounts(id serial PRIMARY KEY,company_id int,coa_id int);
+CREATE TABLE public.company_bank_accounts(id serial PRIMARY KEY,company_id int,coa_id int,is_active boolean NOT NULL DEFAULT true);
 CREATE TABLE public.accounting_settings(company_id int,bank_journal_id int);
 INSERT INTO public.chart_of_accounts(company_id,code,name,type,is_active,is_postable) VALUES(1,'1-1020-CST','Bank Mandiri CST','asset',true,true);
 INSERT INTO public.accounting_journals(company_id,code,type,is_active) VALUES(1,'BNK-CST','bank',true),(1,'GEN-CST','general',true);
@@ -57,9 +57,9 @@ CREATE TABLE public.bank_mutations(id serial PRIMARY KEY,company_id int,bank_acc
  amount numeric,credit_amount numeric,debit_amount numeric,direction text,status text,source text,import_batch_id int,import_row_id int,
  journal_entry_id int,accounting_posted bool DEFAULT false,linked_transaction_type text,linked_transaction_id int,suspected_duplicate bool DEFAULT false,
  canonical_key text UNIQUE,matched_payment_id int,matched_order_id int,reconciliation_status text,approved_by text,approved_at timestamptz,
- posted_by text,posted_at timestamptz,updated_at timestamptz);
+ posted_by text,posted_at timestamptz,updated_at timestamptz,sheet_config_id int,source_classification text NOT NULL DEFAULT 'unknown');
 CREATE TABLE public.bank_mutation_imports(id serial PRIMARY KEY,import_batch_id int,unique_key text,transaction_date date,credit numeric,debit numeric,
- journal_entry_id int,status text,reconciliation_status text,linked_transaction_type text,linked_transaction_id int);
+ journal_entry_id int,status text,reconciliation_status text,linked_transaction_type text,linked_transaction_id int,company_id int DEFAULT 1,bank_account_id int);
 CREATE TABLE public.bank_reconciliation_matches(id serial PRIMARY KEY,mutation_id int,candidate_type text,candidate_id text,candidate_source text,
  match_score int,match_reason text,amount_match bool,date_match bool,status text);
 CREATE TABLE sport_center.bank_mutations(id serial PRIMARY KEY,mutation_key text,status text);
@@ -115,3 +115,28 @@ CREATE UNIQUE INDEX idx_ar_sub_invoice ON public.ar_subledger(company_id,invoice
 ALTER TABLE public.ar_subledger ENABLE ROW LEVEL SECURITY;
 INSERT INTO public.ar_subledger(company_id,invoice_id,customer_id,invoice_number,invoice_date,due_date,gross_amount,outstanding_amount,paid_amount,status,notes)
  VALUES(1,1,1,'QA-BIZPORTAL-LEGACY','2026-01-01','2026-02-01',999,999,0,'OPEN','bizportal:customer-ar-source:v1');
+
+-- Match actual DEV source identity constraints and avoid fictitious broad
+-- application permissions in Phase 8 tests.
+CREATE UNIQUE INDEX qa_entry_company_source_ref ON public.accounting_entries(company_id,source,ref) WHERE status IN('posted','pending_approval','approved');
+CREATE UNIQUE INDEX qa_one_approved_match ON public.bank_reconciliation_matches(mutation_id) WHERE status='approved';
+CREATE TABLE public.bank_sheet_configs(id serial PRIMARY KEY,company_id int,bank_account_id int,tab_name text,is_active boolean,last_synced_at timestamptz,last_sync_status text,secret_sheet_id text);
+CREATE TABLE public.bank_reconciliation_audit(id serial PRIMARY KEY,mutation_id int,action text,actor text,meta jsonb,created_at timestamptz DEFAULT now());
+ALTER TABLE public.bank_mutations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bank_mutation_imports ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bank_reconciliation_matches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.accounting_entries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.accounting_entry_lines ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.accounting_journals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.chart_of_accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.gl_tax_lines ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.company_bank_accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.accounting_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bank_sheet_configs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bank_reconciliation_audit ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.bank_mutations,public.bank_mutation_imports,public.bank_reconciliation_matches,public.accounting_entries,
+ public.accounting_entry_lines,public.accounting_journals,public.chart_of_accounts,public.gl_tax_lines,public.company_bank_accounts,
+ public.accounting_settings,public.financial_periods,public.accounting_period_locks,public.financial_closings,public.fleet_ledger_entries FROM sport_center_app;
+-- Dormant app role policy simulates actual DEV refund grants: no table access
+-- can be reopened inadvertently via inherited role membership.
+CREATE POLICY qa_dormant_refund_policy ON public.accounting_entries FOR SELECT TO sport_center_app USING(true);

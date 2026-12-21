@@ -1,30 +1,38 @@
 import {sql} from "drizzle-orm";
 import type {IssueTx} from "./corporateGymInvoiceIssuance";
 import {CorporateGymInputError} from "./corporateGymDraftPolicy";
+const ROLE="sc_cg_finance_dev_v1";
+const notReady=()=>new CorporateGymInputError("Finance Corporate GYM belum siap: CG_FINANCE_ACCESS_NOT_READY. Transaksi belum diposting");
 
-// Privilege metadata only: never infer an available/approved reconciliation
-// from connectivity. Do not grant the missing shared-finance privileges here.
 export async function assertCorporateFinanceReady(tx:IssueTx,phase:"issue"|"settlement"){
- const common=[
-  ["public.financial_periods","SELECT"],["public.financial_periods","UPDATE"],
-  ["public.accounting_period_locks","SELECT"],["public.accounting_period_locks","UPDATE"],
-  ["public.financial_closings","SELECT"],["public.financial_closings","UPDATE"],
-  ["public.accounting_journals","SELECT"],["public.chart_of_accounts","SELECT"],
-  ["public.accounting_entries","SELECT"],["public.accounting_entries","INSERT"],["public.accounting_entries","UPDATE"],
-  ["public.accounting_entry_lines","SELECT"],["public.accounting_entry_lines","INSERT"],
-  ["public.fleet_ledger_entries","SELECT"],["public.ar_subledger","SELECT"]
- ];
- const requirements=phase==="issue"?[...common,["public.gl_tax_lines","INSERT"]]:[...common,
-  ["public.bank_mutations","SELECT"],["public.bank_mutations","UPDATE"],
-  ["public.bank_mutation_imports","SELECT"],["public.bank_mutation_imports","UPDATE"],
-  ["public.bank_reconciliation_matches","SELECT"],["public.bank_reconciliation_matches","INSERT"],
-  ["public.company_bank_accounts","SELECT"],["public.accounting_settings","SELECT"]];
+ const membership=await tx.execute(sql`SELECT current_user='sport_center_app' AND session_user='sport_center_app'
+ AND COALESCE(pg_has_role(session_user,to_regrole(${ROLE}),'SET'),false)
+ AND NOT COALESCE(pg_has_role(session_user,to_regrole(${ROLE}),'USAGE'),false) AS ready`);
+ if(membership.rows[0]?.ready!==true)throw notReady();
+ const common=["financial_periods","accounting_period_locks","financial_closings","accounting_journals","chart_of_accounts",
+ "accounting_entries","accounting_entry_lines","fleet_ledger_entries","gl_tax_lines"];
+ const required=phase==="issue"?common:[...common,"bank_reconciliation_matches","bank_mutation_imports","bank_reconciliation_audit"];
  const r=await tx.execute(sql`SELECT COALESCE(bool_and(ok),false) AS ready FROM (
-  SELECT COALESCE(has_table_privilege(current_user,to_regclass(x->>0),x->>1),false) AS ok
-   FROM jsonb_array_elements(${JSON.stringify(requirements)}::jsonb) AS x
-  UNION ALL SELECT COALESCE(has_column_privilege(current_user,to_regclass('public.ar_subledger'), 'sc_corporate_invoice_id','INSERT'),false)
-  UNION ALL SELECT COALESCE(has_column_privilege(current_user,to_regclass('public.ar_subledger'),'paid_amount','UPDATE'),false)
-  UNION ALL SELECT COALESCE(has_sequence_privilege(current_user,to_regclass('public.ar_subledger_id_seq'),'USAGE'),false)
+  SELECT COALESCE(has_table_privilege(to_regrole(${ROLE}),to_regclass('public.'||x),'SELECT'),false)
+    AND NOT COALESCE(has_table_privilege(current_user,to_regclass('public.'||x),'SELECT,INSERT,UPDATE,DELETE'),false)
+    AND EXISTS(SELECT 1 FROM pg_class WHERE oid=to_regclass('public.'||x) AND relrowsecurity) AS ok
+  FROM jsonb_array_elements_text(${JSON.stringify(required)}::jsonb) x
+  UNION ALL SELECT COALESCE(has_column_privilege(to_regrole(${ROLE}),to_regclass('public.bank_mutations'),'canonical_key','SELECT'),false)
+  UNION ALL SELECT COALESCE(has_column_privilege(current_user,to_regclass('public.ar_subledger'),'sc_corporate_invoice_id','INSERT'),false)
  ) checks`);
- if(r.rows[0]?.ready!==true)throw new CorporateGymInputError("Finance Corporate GYM belum siap: CG_FINANCE_ACCESS_NOT_READY. Hubungi Finance Owner; transaksi belum diposting");
+ if(r.rows[0]?.ready!==true)throw notReady();
+}
+
+// Explicit fixed role switch only around audited shared-finance SQL. Transaction
+// rollback resets role automatically if a SQL statement aborts; no pool-wide SET.
+export async function financeExec(tx:IssueTx,q:Parameters<IssueTx["execute"]>[0]){
+ await tx.execute(sql`SET LOCAL ROLE sc_cg_finance_dev_v1`);
+ const result=await tx.execute(q);
+ await tx.execute(sql`RESET ROLE`);
+ return result;
+}
+export async function financeOne(tx:IssueTx,q:Parameters<IssueTx["execute"]>[0],message:string){
+ const r=await financeExec(tx,q);
+ if(r.rows.length!==1)throw new CorporateGymInputError(message);
+ return r.rows[0]!;
 }

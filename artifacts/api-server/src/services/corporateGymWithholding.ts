@@ -1,4 +1,5 @@
 import {sql} from "drizzle-orm";
+import {financeExec,financeOne} from "./corporateGymFinanceReadiness";
 import {createHash} from "node:crypto";
 import {corporateGymReviewHash,businessConflict,assertOpenIssuePeriod,type IssueTx} from "./corporateGymInvoiceIssuance";
 import {validDay} from "./corporateGymDraftPolicy";
@@ -57,23 +58,23 @@ export async function withholdingAllocationReview(tx:IssueTx,contractId:number,r
  const p=await readCorporateWithholding(tx,contractId,requestId);
  if(!p||!p.reviewed||p.allocated||p.amount!==amount)businessConflict("Pelunasan terakhir memerlukan bukti potong customer yang telah diperiksa Owner");
  await readCorporateWithholdingFile(tx,contractId,requestId);
- const account=await one(tx,sql`SELECT id,code,name FROM public.chart_of_accounts WHERE company_id=1 AND code=${p.taxType==="pph22"?"1-1074-CST":"1-1075-CST"} AND type::text='asset' AND is_active AND is_postable`,"COA kredit pajak sesuai jenis bukti tidak ditemukan");
- const j=await one(tx,sql`SELECT id FROM public.accounting_journals WHERE company_id=1 AND code='GEN-CST' AND type::text='general' AND is_active`,"Jurnal umum CST tidak aktif");
+ const account=await financeOne(tx,sql`SELECT id,code,name FROM public.chart_of_accounts WHERE company_id=1 AND code=${p.taxType==="pph22"?"1-1074-CST":"1-1075-CST"} AND type::text='asset' AND is_active AND is_postable`,"COA kredit pajak sesuai jenis bukti tidak ditemukan");
+ const j=await financeOne(tx,sql`SELECT id FROM public.accounting_journals WHERE company_id=1 AND code='GEN-CST' AND type::text='general' AND is_active`,"Jurnal umum CST tidak aktif");
  await assertOpenIssuePeriod(tx,p.certificateDate);
  return {...p,taxCoa:coa(account),journalId:id(j.id)};
 }
 export type WithholdingReview=Awaited<ReturnType<typeof withholdingAllocationReview>>;
 export async function postCorporateWithholding(tx:IssueTx,r:WithholdingReview,requestId:number,ar:{id:number;code:string;name:string},actor:number){
  const memo="Alokasi bukti potong corporate GYM "+r.invoiceNumber,number="SC-CG-PPh/"+r.certificateDate.slice(0,4)+"/"+String(r.documentId).padStart(6,"0"),who="sport_center.user:"+actor;
- const e=id((await one(tx,sql`INSERT INTO public.accounting_entries(entry_number,journal_id,date,ref,description,status,entry_status,source,source_id,total_debit,total_credit,company_id,correlation_id,created_by_id,governance_flags,source_schema,source_module,source_table,ledger_source_type,ledger_source_id)
+ const e=id((await financeOne(tx,sql`INSERT INTO public.accounting_entries(entry_number,journal_id,date,ref,description,status,entry_status,source,source_id,total_debit,total_credit,company_id,correlation_id,created_by_id,governance_flags,source_schema,source_module,source_table,ledger_source_type,ledger_source_id)
  VALUES(${number},${r.journalId},${r.certificateDate}::date,${r.invoiceNumber},${memo},'draft','DRAFT','sport_center_corporate_withholding',${r.documentId},${r.amount},${r.amount},1,${"sc_cg_pph_"+r.documentId},${who},
  ${JSON.stringify({corporateGym:true,invoiceId:r.invoiceId,financeRequestId:requestId,proofHash:r.sha256})}::jsonb,'sport_center','corporate_gym','corporate_gym_withholding_documents','sport_center_corporate_withholding',${String(r.documentId)}) RETURNING id`,"Jurnal PPh gagal")).id);
  for(const l of [{c:r.taxCoa,d:r.amount,k:0},{c:ar,d:0,k:r.amount}]){
-  await tx.execute(sql`INSERT INTO public.accounting_entry_lines(entry_id,account_id,description,debit,credit,company_id,source_module,source_table,source_id)
+  await financeExec(tx,sql`INSERT INTO public.accounting_entry_lines(entry_id,account_id,description,debit,credit,company_id,source_module,source_table,source_id)
    VALUES(${e},${l.c.id},${memo},${l.d},${l.k},1,'corporate_gym','corporate_gym_withholding_documents',${r.documentId})`);
  }
- const actual=await tx.execute(sql`SELECT account_id,debit::text,credit::text FROM public.accounting_entry_lines WHERE entry_id=${e}`);
- const projected=await tx.execute(sql`SELECT account_id,debit::text,credit::text,ledger_date::text,source_ref FROM public.fleet_ledger_entries WHERE company_id=1 AND source_type='sport_center_corporate_withholding' AND source_id=${r.documentId}`);
+ const actual=await financeExec(tx,sql`SELECT account_id,debit::text,credit::text FROM public.accounting_entry_lines WHERE entry_id=${e}`);
+ const projected=await financeExec(tx,sql`SELECT account_id,debit::text,credit::text,ledger_date::text,source_ref FROM public.fleet_ledger_entries WHERE company_id=1 AND source_type='sport_center_corporate_withholding' AND source_id=${r.documentId}`);
  const expected=[[r.taxCoa.id,r.amount,0],[ar.id,0,r.amount]].map(x=>JSON.stringify(x)).sort();
  const convert=(rows:Row[])=>rows.map(x=>JSON.stringify([Number(x.account_id),Number(x.debit),Number(x.credit)])).sort();
  if(JSON.stringify(convert(actual.rows))!==JSON.stringify(expected)||JSON.stringify(convert(projected.rows))!==JSON.stringify(expected)||projected.rows.some(x=>x.ledger_date!==r.certificateDate||x.source_ref!==number))businessConflict("Proyeksi AR PPh tidak lengkap");
@@ -81,7 +82,7 @@ export async function postCorporateWithholding(tx:IssueTx,r:WithholdingReview,re
  VALUES(1,${r.invoiceNumber},'corporate_gym_withholding','posted',${r.taxCoa.name},${r.amount},${ar.name},${r.amount},0,${r.amount},0,0,0,${r.amount},0,${r.certificateDate},${memo}) RETURNING id`,"Jurnal lokal PPh gagal")).id);
  await tx.execute(sql`INSERT INTO sport_center.accounting_journal_lines(journal_id,line_type,account_code,account_name,amount,description)
  VALUES(${local},'debit',${r.taxCoa.code},${r.taxCoa.name},${r.amount},${memo}),(${local},'credit',${ar.code},${ar.name},${r.amount},${memo})`);
- await one(tx,sql`UPDATE public.accounting_entries SET status='posted',entry_status='POSTED',posted_at=now() WHERE id=${e} AND status='draft' RETURNING id`,"Posting PPh gagal");
+ await financeOne(tx,sql`UPDATE public.accounting_entries SET status='posted',entry_status='POSTED',posted_at=now() WHERE id=${e} AND status='draft' RETURNING id`,"Posting PPh gagal");
  await tx.execute(sql`INSERT INTO sport_center.corporate_gym_withholding_allocations(finance_request_id,document_id,amount,public_entry_id,local_journal_id,allocated_by)
  VALUES(${requestId},${r.documentId},${r.amount},${e},${local},${actor})`);
  return e;
