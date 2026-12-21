@@ -23,7 +23,7 @@ export function corporateX904QueueEnabled(){
 async function today(tx:IssueTx){return String((await exact(tx,sql`SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day`,"Tanggal WIB tidak tersedia")).day);}
 const safeName=(x:unknown)=>typeof x==="string"&&/^[A-Za-z0-9 ._-]{1,24}$/.test(x);
 const norm=(x:unknown)=>String(x??"").trim().replace(/\s+/g," ").toUpperCase();
-export type Identity={membershipId:number;pin:string;uid:number;name:string;group:number;enabled:boolean;snapshotAt:string};
+export type Identity={membershipId:number|null;enrollmentId?:number;pin:string;uid:number;name:string;group:number;enabled:boolean;snapshotAt:string};
 async function verifiedIdentity(tx:IssueTx,membershipId:number,employeeName:unknown):Promise<Identity>{
  const row=await exact(tx,sql`SELECT m.name,mp.user_pin,u.device_uid,u.display_name,u.device_role
  FROM sport_center.sport_memberships m JOIN sport_center.gym_x904_member_mapping mp ON mp.membership_id=m.id AND mp.status='verified'
@@ -42,18 +42,101 @@ async function verifiedIdentity(tx:IssueTx,membershipId:number,employeeName:unkn
  const regular=await tx.execute(sql`SELECT 1 FROM sport_center.sport_membership_payments WHERE membership_id=${membershipId}
   AND (status IN('pending_payment','waiting_confirmation') OR (status='confirmed' AND period_end::text>=${day})) LIMIT 1`);
  if(regular.rows.length)businessConflict("Membership reguler masih memiliki hak atau tagihan; review diperlukan");
+ return {membershipId,pin,uid,name,...await accessSnapshot(tx,pin,name)};
+}
+async function accessSnapshot(tx:IssueTx,pin:string,name:string){
  const snapshot=await exact(tx,sql`SELECT observed_at::text,user_count,users,EXTRACT(EPOCH FROM (now()-observed_at))::text AS age
  FROM sport_center.gym_x904_access_snapshots WHERE device_serial=${SERIAL} ORDER BY snapshot_id DESC LIMIT 1`,"Snapshot akses X904 tidak tersedia");
  const age=Number(snapshot.age),users=Array.isArray(snapshot.users)?snapshot.users:[],matches=users.filter((u:any)=>String(u.pin)===pin);
  if(!Number.isFinite(age)||age<0||age>300||users.length!==Number(snapshot.user_count)||matches.length!==1)businessConflict("Snapshot akses X904 tidak lengkap atau kedaluwarsa");
  const user=matches[0] as any;
  if(user.name!==name||Number(user.role)!==0||![1,2].includes(Number(user.group))||typeof user.enabled!=="boolean")businessConflict("Identitas/group pada snapshot berbeda");
- return {membershipId,pin,uid,name,group:Number(user.group),enabled:user.enabled,snapshotAt:String(snapshot.observed_at)};
+ return {group:Number(user.group),enabled:user.enabled,snapshotAt:String(snapshot.observed_at)};
 }
 async function insertAssignment(tx:IssueTx,rosterId:number,i:Identity,actor:number){
- await tx.execute(sql`INSERT INTO sport_center.corporate_gym_device_assignments(roster_id,membership_id,device_serial,user_pin,device_uid,device_name,registered_by)
- VALUES(${rosterId},${i.membershipId},${SERIAL},${i.pin},${i.uid},${i.name},${actor})`);
+ await tx.execute(sql`INSERT INTO sport_center.corporate_gym_device_assignments(roster_id,membership_id,device_serial,user_pin,device_uid,device_name,registered_by,new_enrollment_id)
+ VALUES(${rosterId},${i.membershipId},${SERIAL},${i.pin},${i.uid},${i.name},${actor},${i.enrollmentId??null})`);
 }
+
+async function noExistingMemberOrVisitor(tx:IssueTx,pin:string){
+ const conflicts=await tx.execute(sql`SELECT 1 FROM sport_center.gym_x904_member_mapping WHERE device_serial=${SERIAL} AND user_pin=${pin}
+ UNION ALL SELECT 1 FROM sport_center.x904_verified_nonmember_identities WHERE device_serial=${SERIAL} AND user_pin=${pin} AND verification_state='verified' AND revoked_at IS NULL`);
+ if(conflicts.rows.length)businessConflict("PIN sudah dimiliki member reguler atau identitas nonmember");
+}
+/** Existing CREATE_USER contract, only on the exact disposable QA database. */
+export async function queueCorporateNewEnrollment(tx:IssueTx,contractId:number,target:{rosterId:number|null;replacementId:number|null},pin:string,actor:number){
+ if(!corporateX904QueueEnabled())businessConflict("Enrollment command corporate hanya untuk pengujian terisolasi");
+ if(!/^[1-9][0-9]{2}$/.test(pin)||pin==="700")businessConflict("PIN 3 digit unik diperlukan");
+ if((target.rosterId===null)===(target.replacementId===null))businessConflict("Target enrollment tidak valid");
+ const existing=await tx.execute(sql`SELECT id,command_id,user_pin FROM sport_center.corporate_gym_new_enrollments WHERE contract_id=${contractId}
+ AND (roster_id=${target.rosterId} OR replacement_id=${target.replacementId})`);
+ if(existing.rows.length){if(existing.rows[0]?.user_pin!==pin)businessConflict("PIN enrollment sudah terkunci");return {enrollmentId:existing.rows[0]?.id,commandId:existing.rows[0]?.command_id,registered:false,reused:true};}
+ const row=target.rosterId!==null?await exact(tx,sql`SELECT r.employee_name AS name FROM sport_center.corporate_gym_roster_drafts r
+ JOIN sport_center.corporate_gym_credit_approvals a ON a.contract_id=r.contract_id
+ WHERE r.contract_id=${contractId} AND r.id=${target.rosterId} AND r.replaced_at IS NULL AND r.membership_id IS NULL`,"Roster belum disetujui atau sudah memiliki membership"):
+ await exact(tx,sql`SELECT r.new_employee_name AS name FROM sport_center.corporate_gym_replacement_requests r
+ WHERE r.contract_id=${contractId} AND r.id=${target.replacementId} AND r.new_membership_id IS NULL
+ AND NOT EXISTS(SELECT 1 FROM sport_center.corporate_gym_replacement_completions c WHERE c.replacement_id=r.id)`,"Calon pengganti tidak valid");
+ const name=String(row.name);
+ if(!safeName(name)||name.length<2||isX904AutoSuspendExempt(pin,0))businessConflict("Nama perangkat harus cocok dengan roster dan 2–24 karakter aman");
+ // Same lock, inventory and collision rules as /memberships/admin-x904-create-user.
+ await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('X904_GYM_NEW_USER_3_DIGIT'))`);
+ const snapshot=await exact(tx,sql`SELECT last_snapshot_id,user_count FROM sport_center.gym_x904_lan_state WHERE device_serial=${SERIAL}
+ AND last_complete_at<=now() AND last_complete_at>=now()-interval '15 minutes'`,"Inventaris mesin belum segar");
+ if(!snapshot.last_snapshot_id)businessConflict("Snapshot belum lengkap");
+ const count=await exact(tx,sql`SELECT count(*)::int n FROM sport_center.gym_x904_lan_users WHERE device_serial=${SERIAL}
+ AND last_seen_snapshot=${snapshot.last_snapshot_id}`,"Inventaris gagal dibaca");
+ if(Number(count.n)<1||Number(count.n)!==Number(snapshot.user_count))businessConflict("Snapshot roster tidak lengkap");
+ const occupied=await tx.execute(sql`SELECT 1 FROM sport_center.gym_x904_lan_users WHERE device_serial=${SERIAL} AND user_pin=${pin}
+ UNION ALL SELECT 1 FROM sport_center.x904_user_commands WHERE device_serial=${SERIAL} AND user_pin=${pin} AND command_type='CREATE_USER'
+ UNION ALL SELECT 1 FROM sport_center.corporate_gym_new_enrollments WHERE device_serial=${SERIAL} AND user_pin=${pin}
+ UNION ALL SELECT 1 FROM sport_center.corporate_gym_device_assignments WHERE device_serial=${SERIAL} AND user_pin=${pin}`);
+ if(occupied.rows.length)businessConflict("PIN sudah digunakan atau dipesan");
+ await noExistingMemberOrVisitor(tx,pin);
+ const outstanding=await tx.execute(sql`SELECT 1 FROM sport_center.x904_user_commands WHERE device_serial=${SERIAL} AND state IN('queued','claimed') LIMIT 1`);
+ if(outstanding.rows.length)businessConflict("Perintah X904 lain masih menunggu ACK");
+ const key="cg-create-"+createHash("sha256").update(JSON.stringify([contractId,target,pin,name])).digest("hex").slice(0,48);
+ const q=await exact(tx,sql`INSERT INTO sport_center.x904_user_commands(device_serial,command_type,user_pin,payload,requested_by,idempotency_key)
+ VALUES(${SERIAL},'CREATE_USER',${pin},${JSON.stringify({name,source:"gym_admin_new_member",corporateContractId:contractId,corporateRosterId:target.rosterId,corporateReplacementId:target.replacementId})}::jsonb,${actor},${key})
+ RETURNING command_id`,"Antrean CREATE_USER gagal");
+ const commandId=String(q.command_id);
+ const e=await exact(tx,sql`INSERT INTO sport_center.corporate_gym_new_enrollments(contract_id,roster_id,replacement_id,device_serial,user_pin,expected_name,command_id,requested_by)
+ VALUES(${contractId},${target.rosterId},${target.replacementId},${SERIAL},${pin},${name},${commandId}::uuid,${actor}) RETURNING id`,"Enrollment gagal disimpan");
+ return {enrollmentId:positive(e.id),commandId,registered:false,status:"awaiting_create_ack",reused:false};
+}
+async function verifiedNewEnrollment(tx:IssueTx,enrollmentId:number,employeeName:unknown,denyFirst:boolean):Promise<Identity>{
+ const e=await exact(tx,sql`SELECT e.*,q.state,q.result,q.completed_at,q.command_type,q.payload,q.user_pin AS command_pin
+ FROM sport_center.corporate_gym_new_enrollments e JOIN sport_center.x904_user_commands q ON q.command_id=e.command_id WHERE e.id=${enrollmentId}`,"Enrollment belum tersedia");
+ const name=String(e.expected_name),pin=String(e.user_pin),r=e.result as Record<string,unknown>|null,payload=e.payload as Record<string,unknown>|null;
+ if(name!==employeeName||e.command_pin!==pin||e.command_type!=="CREATE_USER"||payload?.source!=="gym_admin_new_member"||payload?.name!==name||
+   Number(payload?.corporateContractId)!==Number(e.contract_id)||payload?.corporateRosterId!==e.roster_id||payload?.corporateReplacementId!==e.replacement_id||
+   e.state!=="completed"||r?.readBackConfirmed!==true||Number(r.beforeCount)<1||Number(r.afterCount)!==Number(r.beforeCount)+1||!e.completed_at)
+   businessConflict("ACK CREATE_USER deny-first belum terverifikasi");
+ const uid=positive(r?.deviceUid);
+ if(uid>=65535)businessConflict("UID enrollment tidak valid");
+ const dev=await exact(tx,sql`SELECT device_uid,display_name,device_role FROM sport_center.gym_x904_lan_users WHERE device_serial=${SERIAL} AND user_pin=${pin}`,"User baru belum ada pada inventaris");
+ if(Number(dev.device_uid)!==uid||dev.display_name!==name||Number(dev.device_role)!==0)businessConflict("UID, nama atau role enrollment tidak cocok");
+ await noExistingMemberOrVisitor(tx,pin);
+ const a=await accessSnapshot(tx,pin,name);
+ if(Date.parse(a.snapshotAt)<=Date.parse(String(e.completed_at))||(denyFirst&&(a.group!==2||a.enabled!==false)))
+   businessConflict("Snapshot baru setelah ACK harus membuktikan Group 2 dan akun disabled");
+ return {membershipId:null,enrollmentId,pin,uid,name,...a};
+}
+export async function confirmCorporateNewEnrollment(tx:IssueTx,contractId:number,enrollmentId:number,actor:number){
+ const e=await exact(tx,sql`SELECT roster_id,replacement_id,expected_name FROM sport_center.corporate_gym_new_enrollments WHERE id=${enrollmentId} AND contract_id=${contractId}`,"Enrollment kontrak tidak ditemukan");
+ if(e.roster_id!=null){
+  const found=await tx.execute(sql`SELECT roster_id FROM sport_center.corporate_gym_device_assignments WHERE new_enrollment_id=${enrollmentId}`);
+  if(found.rows.length)return {rosterId:found.rows[0]?.roster_id,registered:true,reused:true,status:"registered_held"};
+ }
+ const i=await verifiedNewEnrollment(tx,enrollmentId,e.expected_name,true);
+ if(e.roster_id!=null){
+  const r=await exact(tx,sql`SELECT id FROM sport_center.corporate_gym_roster_drafts WHERE id=${positive(e.roster_id)} AND contract_id=${contractId} AND replaced_at IS NULL AND membership_id IS NULL`,"Roster sudah berubah");
+  await insertAssignment(tx,positive(r.id),i,actor);
+  return {rosterId:positive(r.id),registered:true,reused:false,status:"registered_held_group_2",accountEnabled:false};
+ }
+ return {replacementId:positive(e.replacement_id),registered:true,status:"replacement_candidate_held_group_2",accountEnabled:false};
+}
+
 export async function registerCorporateMappedEmployee(tx:IssueTx,contractId:number,rosterId:number,actor:number){
  const r=await exact(tx,sql`SELECT r.membership_id,r.employee_name FROM sport_center.corporate_gym_roster_drafts r
  JOIN sport_center.corporate_gym_credit_approvals a ON a.contract_id=r.contract_id WHERE r.contract_id=${contractId} AND r.id=${rosterId}
@@ -97,7 +180,7 @@ export async function contractEligibility(tx:IssueTx,contractId:number,day:strin
 async function assignedIdentity(tx:IssueTx,contractId:number,rosterId:number){
  const row=await exact(tx,sql`SELECT a.*,r.employee_name,r.replaced_at FROM sport_center.corporate_gym_device_assignments a
   JOIN sport_center.corporate_gym_roster_drafts r ON r.id=a.roster_id WHERE r.id=${rosterId} AND r.contract_id=${contractId}`,"Karyawan belum terdaftar pada mapping corporate");
- const i=await verifiedIdentity(tx,positive(row.membership_id),row.employee_name);
+ const i=row.membership_id==null?await verifiedNewEnrollment(tx,positive(row.new_enrollment_id),row.employee_name,false):await verifiedIdentity(tx,positive(row.membership_id),row.employee_name);
  if(i.pin!==row.user_pin||i.uid!==Number(row.device_uid)||i.name!==row.device_name)businessConflict("Identitas terdaftar berubah; review diperlukan");
  return {row,i};
 }
@@ -168,8 +251,7 @@ export async function verifyReplacementSuspension(tx:IssueTx,contractId:number,r
  JOIN sport_center.x904_user_commands q ON q.command_id=a.command_id WHERE a.roster_id=${oldRosterId} AND a.replacement_id=${replacementId}
  AND a.target_group=2 ORDER BY a.id DESC LIMIT 1`,"ACK penonaktifan karyawan lama belum ada");
  if(!confirmedCorporateAck(action,i,2))businessConflict("ACK Group 2 karyawan lama dan snapshot baru wajib cocok");
- if(r.new_membership_id==null)businessConflict("Pengganti belum memiliki mapping X904 terverifikasi");
- const incoming=await verifiedIdentity(tx,positive(r.new_membership_id),r.new_employee_name);
+ const incoming=r.new_membership_id==null?await verifiedNewEnrollment(tx,positive((await exact(tx,sql`SELECT id FROM sport_center.corporate_gym_new_enrollments WHERE replacement_id=${replacementId}`,"Enrollment calon pengganti belum tersedia")).id),r.new_employee_name,true):await verifiedIdentity(tx,positive(r.new_membership_id),r.new_employee_name);
  if(incoming.group!==2||incoming.pin===i.pin||incoming.uid===i.uid)businessConflict("Pengganti wajib identitas baru yang masih Group 2");
  return {oldRosterId,actionId:positive(action.id),employeeCode:String(r.new_employee_code),employeeName:String(r.new_employee_name),incoming};
 }

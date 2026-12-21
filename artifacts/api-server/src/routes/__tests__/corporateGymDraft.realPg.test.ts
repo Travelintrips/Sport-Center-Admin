@@ -44,6 +44,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     await pool.query(readFileSync(new URL("../../../migrations/20261222_corporate_gym_credit_requests.sql",import.meta.url),"utf8"));
     await pool.query(readFileSync(new URL("../../../migrations/20261223_corporate_gym_invoice_issue.sql",import.meta.url),"utf8"));
     await pool.query(readFileSync(new URL("../../../migrations/20261224_corporate_gym_settlement_lifecycle.sql",import.meta.url),"utf8"));
+    await pool.query(readFileSync(new URL("../../../migrations/20261225_corporate_gym_deny_first_enrollment.sql",import.meta.url),"utf8"));
   });
   afterAll(async()=>{await appPool.end();await pool.end();});
   test("anonymous and customer refused; owner can list company",async()=>{
@@ -210,7 +211,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     await pool.query("INSERT INTO sport_center.users(id,name,company_name,role,account_status,account_type,payment_terms_days,allow_monthly_billing,monthly_credit_limit) VALUES(5,'QA Company 2','PT QA 2','customer','active','company',30,true,3000000)");
     await pool.query("INSERT INTO sport_center.sport_memberships VALUES(20,'QA CORPORATE OLD'),(21,'QA CORPORATE NEW')");
     await pool.query("INSERT INTO sport_center.gym_x904_member_mapping(membership_id,status,device_serial,user_pin) VALUES(20,'verified','TDBD234200545','801'),(21,'verified','TDBD234200545','802')");
-    await pool.query("INSERT INTO sport_center.gym_x904_lan_users VALUES('TDBD234200545','801',801,'QA CORPORATE OLD',0),('TDBD234200545','802',802,'QA CORPORATE NEW',0)");
+    await pool.query("INSERT INTO sport_center.gym_x904_lan_users(device_serial,user_pin,device_uid,display_name,device_role) VALUES('TDBD234200545','801',801,'QA CORPORATE OLD',0),('TDBD234200545','802',802,'QA CORPORATE NEW',0)");
     const snapshot=async(oldGroup:number,newGroup:number)=>{
       const users=[{pin:"801",name:"QA CORPORATE OLD",group:oldGroup,role:0,enabled:true},{pin:"802",name:"QA CORPORATE NEW",group:newGroup,role:0,enabled:true}];
       await pool.query("INSERT INTO sport_center.gym_x904_access_snapshots(device_serial,observed_at,user_count,users) VALUES('TDBD234200545',now(),2,$1::jsonb)",[JSON.stringify(users)]);
@@ -292,6 +293,52 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect((await pool.query("SELECT count(*)::int n FROM sport_center.sport_membership_payments")).rows[0].n).toBe(0);
     expect((await pool.query("SELECT count(*)::int n FROM public.bank_mutations")).rows[0].n).toBe(1);
     expect((await pool.query("SELECT count(*)::int n FROM sport_center.company_invoices WHERE company_customer_id=5")).rows[0].n).toBe(1);
+    delete process.env.GYM_CORPORATE_X904_COMMANDS_ENABLED;
+  });
+
+  test("new corporate employee uses existing deny-first CREATE_USER and cannot activate a disabled account",async()=>{
+    const day=String((await pool.query("SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day")).rows[0].day);
+    const month=day.slice(0,7),finish=new Date(Date.UTC(Number(day.slice(0,4)),Number(day.slice(5,7)),0)).toISOString().slice(0,10);
+    await pool.query("INSERT INTO sport_center.users(id,name,company_name,role,account_status,account_type,payment_terms_days,allow_monthly_billing,monthly_credit_limit) VALUES(6,'QA Company 3','PT QA 3','customer','active','company',30,true,3000000)");
+    await pool.query("UPDATE sport_center.gym_x904_lan_users SET last_seen_snapshot='QA-ENROLL-S1'");
+    await pool.query("INSERT INTO sport_center.gym_x904_lan_state VALUES('TDBD234200545','QA-ENROLL-S1',2,now())");
+    const c=await request(app).post(root).set("Authorization",admin).send({...proposal,companyId:6,contractNumber:"QA-NEW-ENROLL",startDate:month+"-01",endDate:finish,seatCount:1,ratePerSeat:200000,topDays:30});
+    expect(c.status).toBe(201);const base=root+"/"+c.body.id;
+    const emp=await request(app).post(base+"/roster").set("Authorization",admin).send({employeeCode:"NEW-DEVICE",employeeName:"QA NEW DEVICE"});
+    expect(emp.status).toBe(201);const rid=emp.body.id;
+    const rev=(await request(app).get(base+"/credit").set("Authorization",admin)).body.revision;
+    expect((await request(app).post(base+"/approve-credit").set("Authorization",admin).send({rosterRevision:rev,graceDays:7,proration:"full_period"})).status).toBe(201);
+    const enqueue=(pin:string)=>request(app).post(base+"/enrollment").set("Authorization",admin).send({rosterId:rid,pin});
+    expect((await enqueue("803")).status).toBe(400);
+    process.env.GYM_CORPORATE_X904_COMMANDS_ENABLED="true";
+    expect((await enqueue("801")).status).toBe(400);
+    const made=await enqueue("803");expect(made.status).toBe(202);
+    expect((await enqueue("803")).status).toBe(200);
+    const confirm=()=>request(app).post(base+"/enrollment/"+made.body.enrollmentId+"/confirm").set("Authorization",admin);
+    expect((await confirm()).status).toBe(400);
+    const command=(await pool.query("SELECT command_type,user_pin,payload FROM sport_center.x904_user_commands WHERE command_id=$1",[made.body.commandId])).rows[0];
+    expect(command).toMatchObject({command_type:"CREATE_USER",user_pin:"803",payload:{source:"gym_admin_new_member",name:"QA NEW DEVICE",corporateRosterId:rid}});
+    await pool.query("UPDATE sport_center.x904_user_commands SET state='completed',completed_at=now()-interval '1 second',result=$2::jsonb WHERE command_id=$1",
+     [made.body.commandId,JSON.stringify({readBackConfirmed:true,deviceUid:803,beforeCount:2,afterCount:3})]);
+    // ACK alone cannot register user until independent inventory and access snapshot.
+    expect((await confirm()).status).toBe(400);
+    await pool.query("INSERT INTO sport_center.gym_x904_lan_users VALUES('TDBD234200545','803',803,'QA NEW DEVICE',0,'QA-ENROLL-S2')");
+    const users=[{pin:"801",name:"QA CORPORATE OLD",group:2,role:0,enabled:true},{pin:"802",name:"QA CORPORATE NEW",group:1,role:0,enabled:true},{pin:"803",name:"QA NEW DEVICE",group:2,role:0,enabled:false}];
+    await pool.query("INSERT INTO sport_center.gym_x904_access_snapshots(device_serial,observed_at,user_count,users) VALUES('TDBD234200545',now(),3,$1::jsonb)",[JSON.stringify(users)]);
+    const ready=await confirm();expect(ready.status).toBe(200);expect(ready.body).toMatchObject({rosterId:rid,registered:true,status:"registered_held_group_2",accountEnabled:false});
+    expect((await confirm()).body.reused).toBe(true);
+    const assignment=(await pool.query("SELECT membership_id,new_enrollment_id FROM sport_center.corporate_gym_device_assignments WHERE roster_id=$1",[rid])).rows[0];
+    expect(assignment).toEqual({membership_id:null,new_enrollment_id:made.body.enrollmentId});
+    const intent=await request(app).post(base+"/finance-request").set("Authorization",admin).send({rosterRevision:rev,periodMonth:month,grossReservation:200000});
+    expect(intent.status).toBe(201);
+    const endpoint=base+"/finance-request/"+intent.body.id;
+    const review=await request(app).get(endpoint+"/review").set("Authorization",admin);
+    expect((await request(app).post(endpoint+"/issue").set("Authorization",admin).send({reviewRevision:review.body.reviewRevision})).status).toBe(201);
+    const access=await request(app).post(base+"/roster/"+rid+"/access-review").set("Authorization",admin);
+    expect(access.body).toMatchObject({status:"review_required",reason:"ACCOUNT_DISABLED_NEEDS_EXISTING_ENROLLMENT_ENABLE_ACK"});
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.x904_user_commands WHERE user_pin='803'")).rows[0].n).toBe(1);
+    await expect(appPool.query("INSERT INTO sport_center.x904_user_commands(device_serial,command_type,user_pin,payload,requested_by,idempotency_key) VALUES('TDBD234200545','ACTIVATE_USER','803','{}',1,'qa-forbidden')")).rejects.toMatchObject({code:"23514"});
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.sport_membership_payments")).rows[0].n).toBe(0);
     delete process.env.GYM_CORPORATE_X904_COMMANDS_ENABLED;
   });
 });

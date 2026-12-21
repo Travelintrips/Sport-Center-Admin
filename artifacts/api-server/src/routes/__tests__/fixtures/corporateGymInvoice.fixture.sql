@@ -68,7 +68,10 @@ ALTER TABLE sport_center.x904_user_commands ADD COLUMN command_id uuid DEFAULT g
  ADD COLUMN requested_by int,ADD COLUMN idempotency_key text UNIQUE,ADD COLUMN state text DEFAULT 'queued',ADD COLUMN completed_at timestamptz,
  ADD COLUMN result jsonb, ADD COLUMN created_at timestamptz DEFAULT now();
 ALTER TABLE sport_center.x904_user_commands DROP COLUMN id;
-CREATE TABLE sport_center.gym_x904_lan_users(device_serial text,user_pin text,device_uid int,display_name text,device_role int);
+CREATE TABLE sport_center.gym_x904_lan_users(device_serial text,user_pin text,device_uid int,display_name text,device_role int,last_seen_snapshot text);
+CREATE TABLE sport_center.gym_x904_lan_state(device_serial text,last_snapshot_id text,user_count int,last_complete_at timestamptz);
+CREATE TABLE sport_center.x904_verified_nonmember_identities(device_serial text,user_pin text,verification_state text,revoked_at timestamptz);
+GRANT SELECT ON sport_center.gym_x904_lan_state,sport_center.x904_verified_nonmember_identities TO sport_center_app;
 CREATE TABLE sport_center.gym_x904_access_snapshots(snapshot_id serial PRIMARY KEY,device_serial text,observed_at timestamptz,user_count int,users jsonb);
 GRANT SELECT,INSERT,UPDATE ON public.bank_mutations,public.bank_mutation_imports,public.bank_reconciliation_matches,sport_center.bank_mutations TO sport_center_app;
 GRANT SELECT ON public.company_bank_accounts,public.accounting_settings,sport_center.sport_membership_payments,sport_center.gym_x904_lan_users,sport_center.gym_x904_access_snapshots TO sport_center_app;

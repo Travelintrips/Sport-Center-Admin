@@ -9,6 +9,7 @@ on:
       - 'artifacts/api-server/src/services/corporateGymSettlement.ts'
       - 'artifacts/api-server/src/services/corporateGymX904.ts'
       - 'artifacts/api-server/migrations/20261224_corporate_gym_settlement_lifecycle.sql'
+      - 'artifacts/api-server/migrations/20261225_corporate_gym_deny_first_enrollment.sql'
       - 'artifacts/api-server/src/services/corporateGymInvoiceIssuance.ts'
       - 'artifacts/api-server/migrations/20261223_corporate_gym_invoice_issue.sql'
       - 'artifacts/api-server/src/routes/__tests__/fixtures/corporateGymInvoice.fixture.sql'

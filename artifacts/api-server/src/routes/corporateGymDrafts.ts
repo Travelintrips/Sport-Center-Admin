@@ -11,7 +11,7 @@ import { parseCreditTerms, creditBillingPreview, validateCreditExposure } from "
 import { configuredTaxForIssue,corporateGymReviewHash,issueCorporateGymInvoice,type IssueReview } from "../services/corporateGymInvoiceIssuance";
 
 import {readCorporateSettlement,reviewCorporateSettlement,postCorporateSettlement} from "../services/corporateGymSettlement";
-import {registerCorporateMappedEmployee,queueCorporateAccess,verifyReplacementSuspension,registerReplacementAssignment,processCorporateGymAccessCycle,corporateX904QueueEnabled} from "../services/corporateGymX904";
+import {registerCorporateMappedEmployee,queueCorporateAccess,verifyReplacementSuspension,registerReplacementAssignment,processCorporateGymAccessCycle,corporateX904QueueEnabled,queueCorporateNewEnrollment,confirmCorporateNewEnrollment} from "../services/corporateGymX904";
 const router = Router();
 const root = "/corporate-gym/drafts";
 class DraftError extends Error {
@@ -463,7 +463,8 @@ router.get(root+"/:id/access",async(req,res)=>{
  FROM sport_center.corporate_gym_roster_drafts r LEFT JOIN sport_center.corporate_gym_device_assignments a ON a.roster_id=r.id
  LEFT JOIN LATERAL(SELECT x.target_group,x.command_id FROM sport_center.corporate_gym_access_actions x WHERE x.roster_id=r.id ORDER BY id DESC LIMIT 1) act ON true
  LEFT JOIN sport_center.x904_user_commands q ON q.command_id=act.command_id WHERE r.contract_id=${id} ORDER BY r.id`);
- return {queueEnabled:corporateX904QueueEnabled(),rows:r.rows};});res.json(result);}catch(err){respondError(req,res,err);}
+ const enrollments=await tx.execute(sql`SELECT e.id,e.roster_id,e.replacement_id,e.user_pin,q.state,q.command_id FROM sport_center.corporate_gym_new_enrollments e JOIN sport_center.x904_user_commands q ON q.command_id=e.command_id WHERE e.contract_id=${id} ORDER BY e.id`);
+ return {queueEnabled:corporateX904QueueEnabled(),rows:r.rows,enrollments:enrollments.rows};});res.json(result);}catch(err){respondError(req,res,err);}
 });
 router.post(root+"/:id/replacement-request/:replacementId/complete",async(req,res)=>{
  try{ownerOnly(req);const id=contractId(req),rid=integer(Number(req.params.replacementId),1,2147483647,"Penggantian"),userId=actor(req);
@@ -475,7 +476,7 @@ router.post(root+"/:id/replacement-request/:replacementId/complete",async(req,re
  const before=rosterSnapshot(await readRoster(tx,id)),prior=revision(agreement,before);
  if((await approvedRevisions(tx,id,a.roster_revision)).at(-1)!==prior||before.length!==agreement.seatCount)throw new DraftError(409,"Roster tidak konsisten");
  const proof=await verifyReplacementSuspension(tx,id,rid);
- if(before.some(r=>r.employeeCode===proof.employeeCode||r.membershipId===proof.incoming.membershipId))throw new DraftError(409,"Identitas pengganti sudah terdaftar");
+ if(before.some(r=>r.employeeCode===proof.employeeCode||(proof.incoming.membershipId!==null&&r.membershipId===proof.incoming.membershipId)))throw new DraftError(409,"Identitas pengganti sudah terdaftar");
  const old=await tx.execute(sql`UPDATE sport_center.corporate_gym_roster_drafts SET replaced_at=now(),replaced_by=${userId}
  WHERE id=${proof.oldRosterId} AND contract_id=${id} AND replaced_at IS NULL RETURNING id`);
  if(old.rows.length!==1)throw new DraftError(409,"Slot lama telah berubah");
@@ -488,6 +489,22 @@ router.post(root+"/:id/replacement-request/:replacementId/complete",async(req,re
  VALUES(${rid},${proof.oldRosterId},${newId},${proof.actionId},${prior},${next},${userId})`);
  return {replacementId:rid,newRosterId:newId,status:"replacement_completed",accessStatus:"new_employee_held_group_2",invoiceChanged:false,reused:false};
  });res.status(result.reused?200:201).json(result);}catch(err){respondError(req,res,err);}
+});
+
+router.post(root+"/:id/enrollment",async(req,res)=>{
+ try{ownerOnly(req);const id=contractId(req),input=body(req),userId=actor(req);
+ const rosterId=input.rosterId==null?null:integer(input.rosterId,1,2147483647,"Roster");
+ const replacementId=input.replacementId==null?null:integer(input.replacementId,1,2147483647,"Penggantian");
+ const result=await db.transaction(async tx=>{const c=await lockContract(tx,id,true),a=await getApproval(tx,id);
+ if(!a||(await approvedRevisions(tx,id,a.roster_revision)).at(-1)!==revision(asAgreement(c),rosterSnapshot(await readRoster(tx,id))))throw new DraftError(409,"Roster belum sesuai persetujuan");
+ return queueCorporateNewEnrollment(tx,id,{rosterId,replacementId},String(input.pin??""),userId);});
+ res.status(result.reused?200:202).json(result);
+ }catch(err){respondError(req,res,err);}
+});
+router.post(root+"/:id/enrollment/:enrollmentId/confirm",async(req,res)=>{
+ try{ownerOnly(req);const id=contractId(req),eid=integer(Number(req.params.enrollmentId),1,2147483647,"Enrollment"),userId=actor(req);
+ const result=await db.transaction(async tx=>{await lockContract(tx,id,true);return confirmCorporateNewEnrollment(tx,id,eid,userId);});
+ res.json(result);}catch(err){respondError(req,res,err);}
 });
 // Invoke only on the exact disposable test DB, never through the live worker.
 router.post(root+"/qa/access-cycle",async(req,res)=>{
