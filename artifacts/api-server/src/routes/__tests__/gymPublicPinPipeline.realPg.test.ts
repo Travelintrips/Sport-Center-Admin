@@ -1450,6 +1450,11 @@ suite(
         }));
         await pool.query("INSERT INTO sport_center.gym_x904_access_snapshots(device_serial,observed_at,user_count,users) VALUES('TDBD234200545',$1,$2,$3)", [at, users.length, JSON.stringify(users)]);
       }
+      async function currentHandoverReview(id: number) {
+        const review=(await pool.query("SELECT identity_label,xmin::text AS revision FROM sport_center.x904_nonmember_daily_access WHERE booking_id=$1",[id])).rows[0];
+        expect(review).toBeDefined();
+        return {identityChecked:true,physicalCardHandedOver:true,expectedCardCode:String(review.identity_label),expectedGrantRevision:String(review.revision)};
+      }
       async function matrixBooking(id: number) {
         return (await pool.query("SELECT * FROM sport_center.sport_bookings WHERE id=$1", [id])).rows[0];
       }
@@ -1929,7 +1934,7 @@ suite(
           await matrixSnapshot(new Date(matrixStart.getTime()-1000));
           const id=await matrixCheckout(variants[1]);
           const before=await grant(id);
-          const r=await request.post("/api/bookings/"+id+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+          const r=await request.post("/api/bookings/"+id+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send(await currentHandoverReview(id));
           expect({status:r.status,code:r.body.code}).toEqual({status:c.expected,code:c.expected===200?undefined:"not_ready"});
           if(c.expected===409) expect(await grant(id)).toEqual(before);
           else expect(await grant(id)).toMatchObject({verification_state:"verified",access_state:"pending",activated_at:null});
@@ -1956,7 +1961,7 @@ suite(
               EXECUTE FUNCTION sport_center.isolated_suppress_admin_vis_handover()`);
             const response=await request.post("/api/bookings/"+id+"/x904-admin-card-handover")
               .set("Authorization","Bearer "+matrixAdminToken)
-              .send({identityChecked:true,physicalCardHandedOver:true});
+              .send(await currentHandoverReview(id));
             expect(response.status).toBe(503);
             expect(response.body.success).toBeUndefined();
             expect((await custody()).rows).toHaveLength(0);
@@ -1973,7 +1978,7 @@ suite(
           // a legitimate retry after the database can authorize the transition.
           const retry=await request.post("/api/bookings/"+id+"/x904-admin-card-handover")
             .set("Authorization","Bearer "+matrixAdminToken)
-            .send({identityChecked:true,physicalCardHandedOver:true});
+            .send(await currentHandoverReview(id));
           expect({status:retry.status,error:retry.body.error}).toEqual({status:200,error:undefined});
           expect((await custody()).rows).toHaveLength(1);
           expect((await custody()).rows[0]).toMatchObject({state:"collected",collected_at:expect.any(Date)});
@@ -1986,7 +1991,7 @@ suite(
           const nextDay=new Date(matrixStart.getTime()+24*3600000);
           await setTestTime(nextDay);
           await matrixSnapshot(new Date(nextDay.getTime()-1000));
-          const r=await request.post("/api/bookings/"+id+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+          const r=await request.post("/api/bookings/"+id+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send(await currentHandoverReview(id));
           expect({status:r.status,code:r.body.code}).toEqual({status:409,code:"not_ready"});
           expect(await grant(id)).toEqual(before);
           expect(await commands()).toHaveLength(0);
@@ -2917,7 +2922,7 @@ suite(
         await Promise.all([matrixConfirm(pinBookingId), matrixConfirm(cardBookingId)]);
         expect(await grant(cardBookingId)).toMatchObject({verification_state:"pending",access_state:"pending"});
         expect((await commands()).filter((c:any)=>c.user_pin===adminCard.pin)).toHaveLength(0);
-        const handed=await request.post("/api/bookings/"+cardBookingId+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+        const handed=await request.post("/api/bookings/"+cardBookingId+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send(await currentHandoverReview(cardBookingId));
         expect({status:handed.status,error:handed.body.error}).toEqual({status:200,error:undefined});
         await tick(new Date(matrixStart.getTime()+2000));
         let queued: any[] = [];
