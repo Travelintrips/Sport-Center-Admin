@@ -129,6 +129,130 @@ def omit_patch_application(sql, setting, patch):
     return sql[:begin] + sql[finish:]
 
 
+RESTRICTED_ROLE_SQL = r'''
+-- Additional role probe, inside disposable fixture transaction only.
+DO $qa_guard$ BEGIN
+ IF current_database() <> 'sc954_schedule_isolated'
+ OR to_regclass('sport_center.fixture_journal_lines') IS NULL
+ OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname='sc954_fixture_date_writer')
+ THEN RAISE EXCEPTION 'DISPOSABLE_ROLE_PROBE_REQUIRED'; END IF;
+END $qa_guard$;
+CREATE ROLE sc954_fixture_date_writer NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+GRANT USAGE ON SCHEMA sport_center TO sc954_fixture_date_writer;
+-- No inherited refund role and no direct invocation of privileged settlement functions.
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sport_center FROM PUBLIC;
+GRANT SELECT ON sport_center.sport_bookings,sport_center.sport_payments,
+ sport_center.sport_membership_payments,sport_center.payment_settlement_items,
+ sport_center.payment_settlement_batches TO sc954_fixture_date_writer;
+GRANT UPDATE(paid_at) ON sport_center.sport_bookings TO sc954_fixture_date_writer;
+GRANT UPDATE(paid_at,confirmed_at) ON sport_center.sport_payments TO sc954_fixture_date_writer;
+GRANT UPDATE(payment_date,confirmed_at,updated_at) ON sport_center.sport_membership_payments TO sc954_fixture_date_writer;
+ALTER TABLE sport_center.sport_bookings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sport_center.sport_payments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sport_center.sport_membership_payments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sport_center.payment_settlement_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sport_center.payment_settlement_batches ENABLE ROW LEVEL SECURITY;
+CREATE POLICY qa_booking_read ON sport_center.sport_bookings FOR SELECT TO sc954_fixture_date_writer USING(id=1);
+CREATE POLICY qa_booking_date ON sport_center.sport_bookings FOR UPDATE TO sc954_fixture_date_writer USING(id=1) WITH CHECK(id=1);
+CREATE POLICY qa_receipt_read ON sport_center.sport_payments FOR SELECT TO sc954_fixture_date_writer USING(id=1 AND booking_id=1);
+CREATE POLICY qa_receipt_date ON sport_center.sport_payments FOR UPDATE TO sc954_fixture_date_writer USING(id=1 AND booking_id=1) WITH CHECK(id=1 AND booking_id=1);
+CREATE POLICY qa_member_read ON sport_center.sport_membership_payments FOR SELECT TO sc954_fixture_date_writer USING(id=1);
+CREATE POLICY qa_member_date ON sport_center.sport_membership_payments FOR UPDATE TO sc954_fixture_date_writer USING(id=1) WITH CHECK(id=1);
+-- All allocation states for the target receipt must remain visible, not only non-final rows.
+CREATE POLICY qa_allocation_read ON sport_center.payment_settlement_items FOR SELECT TO sc954_fixture_date_writer USING(payment_id=1);
+CREATE POLICY qa_batch_read ON sport_center.payment_settlement_batches FOR SELECT TO sc954_fixture_date_writer
+ USING(EXISTS(SELECT 1 FROM sport_center.payment_settlement_items i WHERE i.settlement_id=payment_settlement_batches.id AND i.payment_id=1));
+INSERT INTO sport_center.sport_bookings(id,status,paid_at) VALUES(999,'confirmed','2026-11-24 12:00+07');
+CREATE TEMP TABLE qa_role_financial_snapshot AS
+ SELECT to_jsonb(p)-ARRAY['paid_at','confirmed_at','settlement_rule_version','expected_settlement_date','provider_metadata'] AS capture,
+        to_jsonb(j)-'expected_settlement_date' AS journal
+ FROM sport_center.sport_payments p JOIN sport_center.accounting_journals j ON j.payment_id=p.id WHERE p.id=1;
+SET LOCAL ROLE sc954_fixture_date_writer;
+DO $qa_role$
+DECLARE changed integer; d date;
+BEGIN
+ IF current_user<>'sc954_fixture_date_writer' OR EXISTS(
+  SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls OR rolcanlogin OR rolinherit)
+ ) THEN RAISE EXCEPTION 'FIXTURE_ROLE_IDENTITY_INVALID'; END IF;
+ IF NOT row_security_active('sport_center.sport_bookings'::regclass)
+ OR NOT row_security_active('sport_center.sport_payments'::regclass)
+ OR NOT row_security_active('sport_center.sport_membership_payments'::regclass)
+ OR NOT row_security_active('sport_center.payment_settlement_items'::regclass)
+ OR NOT row_security_active('sport_center.payment_settlement_batches'::regclass)
+ THEN RAISE EXCEPTION 'FIXTURE_RLS_NOT_ACTIVE'; END IF;
+ IF EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON p.pronamespace=n.oid
+  WHERE n.nspname='sport_center' AND p.proname IN ('create_payment_settlement_batch','create_payment_settlement_batch_legacy','create_payment_settlement_supplemental_batch','resolve_and_persist_payment_metadata')
+  AND has_function_privilege(current_user,p.oid,'EXECUTE'))
+ THEN RAISE EXCEPTION 'PRIVILEGED_DIRECT_EXECUTE_ALLOWED'; END IF;
+ IF has_table_privilege(current_user,'sport_center.payment_settlement_batches','UPDATE')
+ OR has_table_privilege(current_user,'sport_center.payment_settlement_items','INSERT')
+ OR has_table_privilege(current_user,'sport_center.bank_mutations','UPDATE')
+ OR has_table_privilege(current_user,'sport_center.bank_reconciliation_matches','INSERT')
+ OR has_column_privilege(current_user,'sport_center.sport_payments','amount','UPDATE')
+ THEN RAISE EXCEPTION 'FIXTURE_ROLE_OVERPRIVILEGED'; END IF;
+ UPDATE sport_center.sport_bookings SET paid_at='2026-12-01 12:00+07' WHERE id=999;
+ GET DIAGNOSTICS changed=ROW_COUNT;
+ IF changed<>0 THEN RAISE EXCEPTION 'UNRELATED_BOOKING_WRITE_ALLOWED'; END IF;
+ PERFORM set_config('sport_center.allow_posted_payment_metadata_correction','on',true);
+ PERFORM set_config('sport_center.allow_posted_accounting_metadata_correction','on',true);
+ FOREACH d IN ARRAY ARRAY[DATE '2026-12-01',DATE '2026-11-24'] LOOP
+  UPDATE sport_center.sport_bookings SET paid_at=(d::text||' 12:00+07')::timestamptz WHERE id=1;
+  GET DIAGNOSTICS changed=ROW_COUNT;
+  IF changed<>1 THEN RAISE EXCEPTION 'FIXTURE_BOOKING_UPDATE_NOT_VISIBLE'; END IF;
+  UPDATE sport_center.sport_payments SET paid_at=(d::text||' 12:00+07')::timestamptz,confirmed_at=(d::text||' 12:00+07')::timestamptz WHERE id=1;
+  GET DIAGNOSTICS changed=ROW_COUNT;
+  IF changed<>1 THEN RAISE EXCEPTION 'FIXTURE_RECEIPT_UPDATE_NOT_VISIBLE'; END IF;
+  UPDATE sport_center.sport_membership_payments SET payment_date=d::text,confirmed_at=(d::text||' 12:00+07')::timestamptz,updated_at=now() WHERE id=1;
+  GET DIAGNOSTICS changed=ROW_COUNT;
+  IF changed<>1 OR NOT EXISTS(SELECT 1 FROM sport_center.sport_payments WHERE id=1 AND
+    (paid_at AT TIME ZONE 'Asia/Jakarta')::date=d AND
+    provider_metadata->'settlement_schedule'->>'config_id'=CASE WHEN d=DATE '2026-12-01' THEN '2' ELSE '1' END)
+  THEN RAISE EXCEPTION 'FIXTURE_ROLE_DATE_OR_SCHEDULE_MISMATCH'; END IF;
+ END LOOP;
+ BEGIN
+  UPDATE sport_center.sport_payments SET amount=42 WHERE id=1;
+  RAISE EXCEPTION 'FIXTURE_AMOUNT_WRITE_ALLOWED';
+ EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+END $qa_role$;
+RESET ROLE;
+DO $qa_owner$ BEGIN
+ IF EXISTS(SELECT 1 FROM sport_center.sport_payments p JOIN sport_center.accounting_journals j ON j.payment_id=p.id CROSS JOIN qa_role_financial_snapshot s
+  WHERE p.id=1 AND ((to_jsonb(p)-ARRAY['paid_at','confirmed_at','settlement_rule_version','expected_settlement_date','provider_metadata']) IS DISTINCT FROM s.capture OR (to_jsonb(j)-'expected_settlement_date') IS DISTINCT FROM s.journal))
+ OR NOT EXISTS(SELECT 1 FROM public.sport_payments p JOIN public.accounting_entries e ON e.id=p.entry_id
+  WHERE p.source_payment_id=1 AND (p.paid_at AT TIME ZONE 'Asia/Jakarta')::date=DATE '2026-11-24' AND e.date=DATE '2026-11-24' AND e.status='posted')
+ OR NOT EXISTS(SELECT 1 FROM sport_center.sport_bookings WHERE id=999 AND (paid_at AT TIME ZONE 'Asia/Jakarta')::date=DATE '2026-11-24')
+ THEN RAISE EXCEPTION 'FIXTURE_ROLE_CAPTURE_OR_PROJECTION_CHANGED'; END IF;
+END $qa_owner$;
+INSERT INTO sport_center.payment_settlement_batches(id,status) VALUES(999,'posted');
+INSERT INTO sport_center.payment_settlement_items(payment_id,item_status,settlement_id) VALUES(1,'active',999);
+SET LOCAL ROLE sc954_fixture_date_writer;
+DO $qa_final$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM sport_center.payment_settlement_items i JOIN sport_center.payment_settlement_batches b ON b.id=i.settlement_id
+  WHERE i.payment_id=1 AND i.item_status='active' AND b.status='posted')
+ THEN RAISE EXCEPTION 'FINAL_SETTLEMENT_EVIDENCE_HIDDEN_BY_RLS'; END IF;
+ -- Deliberately exercise the actual trigger rollback, even after the role saw final evidence.
+ BEGIN
+  UPDATE sport_center.sport_bookings SET paid_at='2026-12-01 12:00+07' WHERE id=1;
+  UPDATE sport_center.sport_payments SET paid_at='2026-12-01 12:00+07',confirmed_at='2026-12-01 12:00+07' WHERE id=1;
+  UPDATE sport_center.sport_membership_payments SET payment_date='2026-12-01',confirmed_at='2026-12-01 12:00+07' WHERE id=1;
+  RAISE EXCEPTION 'FIXTURE_FINAL_SETTLEMENT_CHANGED';
+ EXCEPTION WHEN raise_exception THEN
+  IF SQLERRM<>'MEMBERSHIP_DATE_CORRECTION_RECEIPT_MISMATCH' THEN RAISE; END IF;
+ END;
+ IF NOT EXISTS(SELECT 1 FROM sport_center.sport_payments WHERE id=1 AND (paid_at AT TIME ZONE 'Asia/Jakarta')::date=DATE '2026-11-24')
+ OR NOT EXISTS(SELECT 1 FROM sport_center.sport_bookings WHERE id=1 AND (paid_at AT TIME ZONE 'Asia/Jakarta')::date=DATE '2026-11-24')
+ OR NOT EXISTS(SELECT 1 FROM sport_center.sport_membership_payments WHERE id=1 AND payment_date='2026-11-24')
+ THEN RAISE EXCEPTION 'FIXTURE_FINAL_ROLLBACK_FAILED'; END IF;
+END $qa_final$;
+RESET ROLE;
+DELETE FROM sport_center.payment_settlement_items WHERE settlement_id=999;
+DELETE FROM sport_center.payment_settlement_batches WHERE id=999;
+DELETE FROM sport_center.sport_bookings WHERE id=999;
+-- The encompassing transaction rolls back the role, grants, RLS, fixtures and routines.
+\echo SC954_RESTRICTED_ACTUAL_TRIGGER_ROLE=PASS
+'''
+
+
 def build_fixture(directory, post_patch=False):
     sql = (directory / FILES[0]).read_text()
     if post_patch:
@@ -181,6 +305,8 @@ CREATE TRIGGER trg_sync_membership_payment_to_canonical AFTER INSERT OR UPDATE O
     if sql.count(anchor) != 1 or sql.count("\nROLLBACK;") != 1:
         raise RuntimeError("PARITY_ASSERTION_ANCHOR_MISMATCH")
     sql = sql.replace(anchor, check + anchor)
+    if post_patch:
+        sql = sql.replace("\nROLLBACK;", "\n" + RESTRICTED_ROLE_SQL + "\nROLLBACK;")
     sql = sql.replace("\nROLLBACK;", "\n" + r"\ir sc954-dev-parity-assertions.sql" + "\nROLLBACK;")
     (directory / "fixture.sql").write_text(sql)
 
@@ -215,6 +341,16 @@ def run(revision, project, post_patch=False):
                 if small:
                     args += ["-v", "sc954_qris_small=1"]
                 subprocess.run(args + ["-f", "/qa/fixture.sql"], check=True)
+                if post_patch:
+                    cleanup = subprocess.check_output(
+                        ["docker", "exec", name, "psql", "-X", "-U", "postgres", "-d", DATABASE,
+                         "-At", "-v", "ON_ERROR_STOP=1", "-c",
+                         "SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname=\'sc954_fixture_date_writer\') "
+                         "AND to_regnamespace(\'sport_center\') IS NULL"], text=True
+                    ).strip()
+                    if cleanup != "t":
+                        raise RuntimeError("FIXTURE_ROLE_CLEANUP_NOT_VERIFIED")
+                    print("SC954_RESTRICTED_ROLE_CLEANUP=PASS", flush=True)
             print("SC954_DEV_ROUTINE_PARITY=PASS", flush=True)
             if post_patch:
                 print("SC954_POST_PATCH_ROUTINE_PARITY=PASS", flush=True)
