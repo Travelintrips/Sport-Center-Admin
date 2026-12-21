@@ -130,6 +130,40 @@ export function assessSharedDevIntegrity({
 // Current live assessment uses the independently audited PR #912 production
 // definition reference, but still requires the exact registered DEV history.
 // No historical or reconciled state may grant new migration/release authority.
+// Independently reconstructed from the saved pre-patch rollback export and the
+// exact reviewed PR #955 source (merge 3cdcd38b7e907648b07563d73dd6d42c455a2029).
+// All five functions must match both hashes, and no unrelated drift is allowed.
+// This is a DEV-only definition inventory, never production parity or release authority.
+const SC954_PINS = [
+  ["create_payment_settlement_batch","p_settlement_reference text, p_company_id integer, p_provider_code text, p_bank_account_id text, p_settlement_date date, p_payment_ids integer[], p_actor text","d1221f0de73bb9f144d2ec334fd09a5b","583309b9c8b4f96d6e05c0f735ea155a","e4b1d1cf4105df08a9458cda226f374855ef6aea0c83e07277d1e8d5d2dd95c0"],
+  ["create_payment_settlement_batch_legacy","p_settlement_reference text, p_company_id integer, p_provider_code text, p_bank_account_id text, p_settlement_date date, p_payment_ids integer[], p_actor text","a5266921d02243db2712c031c7e9540c","0d05c327ca645fe814a691c772d75cf3","26c871d5c1df30d327e096555e647cd947deb1b854a96aaebfa3e236fa6de81c"],
+  ["create_payment_settlement_supplemental_batch","p_company_id integer, p_provider_code text, p_bank_account_id text, p_settlement_date date, p_base_rule_version text, p_payment_ids integer[], p_actor text","98d9b976961567211f95fe4ca97d0dd7","9b99c9715bc565dcac649b53f6ed09a0","d6c5524da64393bf51600e6a1ac8c7959ba9b23435b2392a2e8bf778945aae30"],
+  ["resolve_and_persist_payment_metadata","p_payment_id integer","fe98f398cc106394683e88d3c3e83277","23fbae0bf3f9c4aaa7eda25453c9c430","e41267c049fb0b0f1b8e03b4e418bd9d1032bc3e7848cc274f85657d3b71317f"],
+  ["sync_membership_payment_to_canonical","","110a77b42c7df15d94af47c6e000e9d8","2b89c9b0ffc0a7604d7aac58cf6bdeba","0a5dea95b32c2b1d7e11ef55a2348113041f0381ae36ed56bf27ac1e6549af91"]
+];
+const SC954_SOURCE_BLOBS = [
+  ["patch-settlement-schedule-provenance-954.sql", "8366c3bae4b9ef986a37b679c696662010b82bd1"],
+  ["patch-settlement-worker-correction-lock-954.sql", "f4fbdf7a15b5f717e2c3161891993cc8a517e4c5"],
+  ["patch-membership-date-preserve-capture-954.sql", "dbaa8ef3e3d940c9da4f04d2ca27b54912819879"],
+];
+function reviewedSc954Baseline(input) {
+  if (!Array.isArray(input.functions) || !unique(input.functions, objectId)) return null;
+  const replacements = new Map();
+  for (const [proname, args, before, after, sha256] of SC954_PINS) {
+    const id = objectId({proname,args});
+    const pinned = input.baseline.functions.filter(row => objectId(row) === id);
+    const actual = input.functions.find(row => objectId(row) === id);
+    if (pinned.length !== 1 || pinned[0].hash !== before ||
+        actual?.hash !== after || actual?.definition_sha256 !== sha256) return null;
+    replacements.set(id, after);
+  }
+  for (const [source, sha] of SC954_SOURCE_BLOBS) {
+    if (gitBlob(readFileSync(new URL("../" + source, import.meta.url), "utf8")) !== sha) return null;
+  }
+  return {...input.baseline, functions: input.baseline.functions.map(row =>
+    replacements.has(objectId(row)) ? {...row, hash: replacements.get(objectId(row))} : row)};
+}
+
 export function assessCurrentSharedDevIntegrity(input) {
   const historical = assessSharedDevIntegrity(input);
   const expected = withAuditedX904AdminVisCutover(input.baseline);
@@ -138,6 +172,22 @@ export function assessCurrentSharedDevIntegrity(input) {
   const parity = catalogValid
     ? compareParity(expected, input.functions, input.triggers)
     : null;
+  const sc954 = historical.reason === "ADDITIONAL_DEV_BASELINE_DRIFT"
+    ? reviewedSc954Baseline(input) : null;
+  if (sc954 && catalogValid) {
+    const stage = assessSharedDevIntegrity({...input, baseline: sc954});
+    const stageParity = compareParity(withAuditedX904AdminVisCutover(sc954), input.functions, input.triggers);
+    if (stage.sharedDevIntegrity && stage.knownDevMigration && stageParity.ok) {
+      return {...stage, sharedDevIntegrity: true, strictProdParity: false,
+        automaticMigrationsAllowed: false,
+        reason: "AUDITED_PR955_SHARED_DEV_DEFINITION_STAGE_HELD",
+        manualDevPatchPullRequest: 955,
+        manualDevPatchCommit: "3cdcd38b7e907648b07563d73dd6d42c455a2029",
+        definitionScope: "tracked_function_and_trigger_definitions_only",
+        aclParity: "not_evaluated",
+        missing: [], changed: parity.changed};
+    }
+  }
   const reconciled = historical.sharedDevIntegrity && historical.knownDevMigration &&
     parity?.ok === true;
   return {
