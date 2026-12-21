@@ -1,7 +1,7 @@
 import { describe, test, expect } from "@jest/globals";
 import pg, { type Pool } from "pg";
 import supertest from "supertest";
-import { createHmac } from "node:crypto";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import type { Server } from "node:http";
 
@@ -39,7 +39,7 @@ suite("SC958 exact preview projection and least privilege", () => {
           status text,paid_at timestamptz,confirmed_at timestamptz);
         CREATE TABLE sport_center.sport_membership_payments(id integer PRIMARY KEY,membership_id integer,status text,payment_date text,confirmed_at timestamptz);
         CREATE TABLE sport_center.company_invoices(id integer PRIMARY KEY);
-        INSERT INTO sport_center.users VALUES (9001,'admin_booking','active','synthetic-hash-never-read'),(9002,'admin_booking','active','synthetic-other');
+        INSERT INTO sport_center.users VALUES (9001,'admin_booking','preview_only','synthetic-hash-never-read'),(9002,'admin_booking','active','synthetic-other');
         INSERT INTO sport_center.sport_facilities VALUES (5,'Gym fixture'),(6,'Unrelated fixture');
         INSERT INTO sport_center.sport_bookings VALUES
           (161,'SC-0278','E2E-DEV-SYNTHETIC',5,'2026-11-01','00:00','01:00','confirmed',300000,'gym_membership_payment',644,3,NULL,NULL,NULL),
@@ -77,7 +77,7 @@ suite("SC958 exact preview projection and least privilege", () => {
       const db = await import("@workspace/db");
       pool = db.pool;
       const {createToken} = await import("./auth");
-      const {createReadOnlyProjectionApp,previewAdminId,verifyReadOnlyProjectionRole} = await import("./devReadOnlyProjectionApp");
+      const {createReadOnlyProjectionApp,previewAdminId,previewCredential,verifyReadOnlyProjectionRole} = await import("./devReadOnlyProjectionApp");
       const {verifyReadOnlyPreviewConnection} = await import("./devReadOnlyPreview");
       expect(() => previewAdminId({})).toThrow("ADMIN_ID_REQUIRED");
       expect(previewAdminId({SC_DEV_READONLY_PREVIEW_ADMIN_ID:"9001"})).toBe(9001);
@@ -101,19 +101,27 @@ suite("SC958 exact preview projection and least privilege", () => {
         finally {aclClient.release();}
       }
       console.log("SC958_PROJECTION_ACL_DENIES_WRITES_AND_SECRETS=PASS");
-      const app=createReadOnlyProjectionApp(pool,9001), request=supertest(app);
-      const token=createToken(9001,"admin_booking"), auth="Bearer "+token;
+      const token="a".repeat(64), auth="Bearer "+token;
+      const digest=createHash("sha256").update(token).digest("hex");
+      expect(() => previewCredential({})).toThrow("CREDENTIAL_REQUIRED");
+      expect(() => previewCredential({SC_DEV_READONLY_PREVIEW_TOKEN_SHA256:digest,SC_DEV_READONLY_PREVIEW_EXPIRES_AT:"1"})).toThrow("CREDENTIAL_REQUIRED");
+      expect(() => previewCredential({SC_DEV_READONLY_PREVIEW_TOKEN_SHA256:digest,SC_DEV_READONLY_PREVIEW_EXPIRES_AT:String(Date.now()+3600000)})).toThrow("CREDENTIAL_REQUIRED");
+      const credential=previewCredential({SC_DEV_READONLY_PREVIEW_TOKEN_SHA256:digest,SC_DEV_READONLY_PREVIEW_EXPIRES_AT:String(Date.now()+600000)});
+      const app=createReadOnlyProjectionApp(pool,9001,credential), request=supertest(app);
+      const {isSessionCurrent}=await import("./roleAuthorization");
+      expect(isSessionCurrent("admin_booking",{role:"admin_booking",status:"preview_only"})).toBe(false);
       const path="/api/sc958-preview/bookings";
       expect((await request.get(path)).status).toBe(401);
       expect((await request.get(path).set("Authorization","Bearer "+createToken(9002,"admin_booking"))).status).toBe(401);
-      const payload=JSON.stringify({userId:9001,role:"admin_booking",tenantId:null,exp:1});
-      const expired=Buffer.from(payload).toString("base64")+"."+createHmac("sha256","sc958-projection-disposable-only").update(payload).digest("hex");
-      expect((await request.get(path).set("Authorization","Bearer "+expired)).status).toBe(401);
+      expect((await request.get(path).set("Authorization","Bearer "+createToken(9001,"admin_booking"))).status).toBe(401);
+      expect((await request.get(path).set("Authorization","Bearer "+"b".repeat(64))).status).toBe(401);
       await admin.query("UPDATE sport_center.users SET role='customer' WHERE id=9001");
       expect((await request.get(path).set("Authorization",auth)).status).toBe(401);
       await admin.query("UPDATE sport_center.users SET role='admin_booking',account_status='disabled' WHERE id=9001");
       expect((await request.get(path).set("Authorization",auth)).status).toBe(401);
       await admin.query("UPDATE sport_center.users SET account_status='active' WHERE id=9001");
+      expect((await request.get(path).set("Authorization",auth)).status).toBe(401);
+      await admin.query("UPDATE sport_center.users SET account_status='preview_only' WHERE id=9001");
       const identity=await request.get("/api/sc958-preview/session").set("Authorization",auth);
       expect(identity.body).toEqual({role:"admin_booking",readOnlyPreview:true});
       expect((await request.get("/api/auth/me").set("Authorization",auth)).status).toBe(403);
@@ -143,9 +151,12 @@ suite("SC958 exact preview projection and least privilege", () => {
       await ctx.route("**/*", route=>new URL(route.request().url()).origin===base?route.continue():route.abort());
       const page=await ctx.newPage();
       await page.goto(base+"/api/sc958-preview");
-      await page.getByText("Sesi admin DEV yang disetujui diperlukan.").waitFor();
-      await page.evaluate(t=>localStorage.setItem("sport_center_token",t),token);
+      await page.getByText("Token preview sementara diperlukan.").waitFor();
+      await page.evaluate(t=>localStorage.setItem("sport_center_token",t),createToken(9001,"admin_booking"));
       await page.reload();
+      await page.getByText("Token preview sementara diperlukan.").waitFor();
+      await page.getByLabel("Token preview").fill(token);
+      await page.getByRole("button",{name:"Buka preview"}).click();
       await page.getByText("SC-0278",{exact:true}).waitFor();
       await page.getByLabel("Tanggal bayar dari").fill("2026-12-15");
       await page.getByLabel("Tanggal bayar sampai").fill("2026-12-15");
@@ -155,7 +166,10 @@ suite("SC958 exact preview projection and least privilege", () => {
       await page.getByLabel("Tanggal bayar sampai").fill("2026-12-08");
       await page.getByRole("button",{name:"Filter"}).click();
       await page.getByText("SC-0278",{exact:true}).waitFor();
-      expect((await page.getByRole("button").allTextContents())).toEqual(["Filter"]);
+      expect((await page.getByRole("button").allTextContents())).toEqual(["Buka preview","Filter"]);
+      expect(await page.getByLabel("Token preview").inputValue()).toBe("");
+      await page.reload();
+      await page.getByText("Token preview sementara diperlukan.").waitFor();
       expect((await admin.query("SELECT id,total_price FROM sport_center.sport_bookings ORDER BY id")).rows).toEqual([{id:161,total_price:"300000"},{id:162,total_price:"300000"}]);
       expect((await admin.query("SELECT count(*)::int AS count FROM sport_center.company_invoices")).rows[0].count).toBe(1);
       console.log("SC958_PROJECTION_BROWSER_AND_FIXTURE_UNCHANGED=PASS");

@@ -14,7 +14,7 @@ DB_POOL_MAX=1
 WA_DRY_RUN=true
 ```
 
-The mode permits only a narrow GET/HEAD allowlist for health, current auth session, booking and facility reads. All mutation methods, login/logout, invoice operations, sync, upload and device operations are denied before the application. Existing auth still applies. New login and full admin page functionality are not promised.
+The isolated projection serves only health/readiness and the dedicated fixture page/API. It does not accept the ordinary admin session or use browser storage. Configure a designated synthetic identity with `SC_DEV_READONLY_PREVIEW_ADMIN_ID` and the explicitly scoped account status `preview_only` (ordinary admin sessions reject this status). Disabled or active identities cannot use the projection. The operator generates a cryptographically random 32-byte hexadecimal token, supplies only its SHA-256 digest in `SC_DEV_READONLY_PREVIEW_TOKEN_SHA256`, and sets `SC_DEV_READONLY_PREVIEW_EXPIRES_AT` to an epoch-millisecond deadline no more than 15 minutes ahead. Enter the token into the preview page; it is held only in memory and is not a normal login. Never put the token in a URL, source, command-line argument or logs. Use a dedicated isolated browser origin over verified HTTPS or a local SSH tunnel, not the existing admin origin. No account activation or service changes are authorized by this document.
 
 Startup checks actual PostgreSQL settings before marking readiness. The isolated CI creates a disposable fixture database and proves the HTTP guard and read-only transaction rejection even when a synthetic role holds write privileges. It builds the actual dev launcher; it does not start that launcher against shared DEV.
 

@@ -21,10 +21,10 @@ const [
 
 let app: import("express").Express;
 if (readOnlyPreview) {
-  const { createReadOnlyProjectionApp, previewAdminId, verifyReadOnlyProjectionRole } = await import("./lib/devReadOnlyProjectionApp");
+  const { createReadOnlyProjectionApp, previewAdminId, previewCredential, verifyReadOnlyProjectionRole } = await import("./lib/devReadOnlyProjectionApp");
   await verifyReadOnlyPreviewConnection(pool);
   await verifyReadOnlyProjectionRole(pool);
-  app = createReadOnlyProjectionApp(pool, previewAdminId(process.env));
+  app = createReadOnlyProjectionApp(pool, previewAdminId(process.env), previewCredential(process.env));
 } else {
   app = (await import("./app")).default;
 }

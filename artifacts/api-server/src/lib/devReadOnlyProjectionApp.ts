@@ -1,7 +1,6 @@
 import express, { type Express, type Request, type Response, type NextFunction } from "express";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Pool } from "pg";
-import { adminMiddleware } from "./auth";
 import { isAllowedReadOnlyPreviewRequest, verifyReadOnlyPreviewConnection } from "./devReadOnlyPreview";
 
 export const PREVIEW_DB_ROLE = "sc_booking_dev_readonly_958";
@@ -11,6 +10,28 @@ export function previewAdminId(env: NodeJS.ProcessEnv): number {
     throw new Error("DEV_READONLY_PREVIEW_ADMIN_ID_REQUIRED");
   }
   return Number(raw);
+}
+
+export type PreviewCredential = Readonly<{ digest: string; expiresAt: number }>;
+const MAX_PREVIEW_LIFETIME_MS = 15 * 60 * 1000;
+function credentialValid(credential: PreviewCredential): boolean {
+  const now = Date.now();
+  return /^[a-f0-9]{64}$/.test(credential.digest) &&
+    Number.isSafeInteger(credential.expiresAt) &&
+    credential.expiresAt > now && credential.expiresAt <= now + MAX_PREVIEW_LIFETIME_MS;
+}
+export function previewCredential(env: NodeJS.ProcessEnv): PreviewCredential {
+  const raw = env.SC_DEV_READONLY_PREVIEW_EXPIRES_AT ?? "";
+  const credential = {digest: env.SC_DEV_READONLY_PREVIEW_TOKEN_SHA256 ?? "", expiresAt: Number(raw)};
+  if (!/^[1-9]\d*$/.test(raw) || !credentialValid(credential)) {
+    throw new Error("DEV_READONLY_PREVIEW_CREDENTIAL_REQUIRED");
+  }
+  return Object.freeze(credential);
+}
+function acceptsCredential(header: string | undefined, credential: PreviewCredential): boolean {
+  if (!credentialValid(credential) || !header || !/^Bearer [a-f0-9]{64}$/.test(header)) return false;
+  const actual = createHash("sha256").update(header.slice(7)).digest();
+  return timingSafeEqual(actual, Buffer.from(credential.digest, "hex"));
 }
 
 // Fail closed if connected with a shared writer or if the intended role gains
@@ -98,34 +119,40 @@ function page(nonce: string): string {
 <title>Sport Center DEV — Preview read-only</title>
 <style nonce="${nonce}">body{font:16px system-ui,sans-serif;background:#f5f7fa;color:#172536;margin:0}main{max-width:850px;margin:3rem auto;padding:1.3rem;background:white;border:1px solid #dde3eb;border-radius:12px}h1{font-size:1.6rem}form{display:flex;gap:1rem;flex-wrap:wrap;align-items:end;padding:1rem 0}label{display:grid;gap:.3rem}input,button{font:inherit;padding:.6rem;border:1px solid #a6b5c6;border-radius:6px}button{background:#173b62;color:white}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.6rem;border-bottom:1px solid #ddd}#status{min-height:1.5rem}.scroll{overflow:auto}</style></head>
 <body><main><h1>Sport Center DEV — Preview read-only</h1><p>Fixture uji SC-0278 saja. Tidak ada tindakan perubahan pembayaran.</p>
+<form id="connect"><label>Token preview<input id="credential" type="password" autocomplete="off" required></label><button type="submit">Buka preview</button></form>
 <form id="filters"><label>Tanggal bayar dari<input id="from" type="date"></label><label>Tanggal bayar sampai<input id="to" type="date"></label><button type="submit">Filter</button></form>
 <p id="status" role="status"></p><div class="scroll"><table><thead><tr><th>Order</th><th>Fasilitas</th><th>Tanggal booking</th><th>Jam</th><th>Tanggal bayar</th><th>Sumber tanggal</th><th>Total</th></tr></thead><tbody id="rows"></tbody></table></div></main>
 <script nonce="${nonce}">
 const status = document.getElementById("status"), rows = document.getElementById("rows");
+let token = null, requestId = 0;
 async function load() {
+  const id=++requestId;
   rows.replaceChildren();
-  let token; try { token = localStorage.getItem("sport_center_token"); } catch {}
-  if (!token) { status.textContent="Sesi admin DEV yang disetujui diperlukan."; return; }
+  if (!token) { status.textContent="Token preview sementara diperlukan."; return; }
   status.textContent="Memuat...";
   const q = new URLSearchParams();
   const from=document.getElementById("from").value,to=document.getElementById("to").value;
   if(from)q.set("paidDateFrom",from); if(to)q.set("paidDateTo",to);
   try {
-    const r=await fetch("/api/sc958-preview/bookings?"+q,{headers:{Authorization:"Bearer "+token},cache:"no-store",credentials:"same-origin"});
-    if(!r.ok){status.textContent=r.status===401||r.status===403?"Sesi preview tidak diizinkan.":"Preview tidak tersedia.";return;}
+    const r=await fetch("/api/sc958-preview/bookings?"+q,{headers:{Authorization:"Bearer "+token},cache:"no-store",credentials:"omit",redirect:"error"});
+    if(id!==requestId)return;
+    if(!r.ok){if(r.status===401||r.status===403)token=null;status.textContent=r.status===401||r.status===403?"Sesi preview tidak diizinkan.":"Preview tidak tersedia.";return;}
     const data=await r.json();
+    if(id!==requestId)return;
     for(const b of data.bookings){const tr=document.createElement("tr");
       for(const v of [b.orderNumber,b.facilityName,b.bookingDate,b.startTime+"–"+b.endTime,b.paymentDate,b.dateSource,b.totalPrice]){const td=document.createElement("td");td.textContent=v??"—";tr.append(td);}rows.append(tr);}
     status.textContent=data.bookings.length ? "1 booking fixture" : "Tidak ada booking pada filter.";
-  }catch{status.textContent="Preview tidak tersedia.";}
+  }catch{if(id===requestId)status.textContent="Preview tidak tersedia.";}
 }
+document.getElementById("connect").addEventListener("submit",e=>{e.preventDefault();const input=document.getElementById("credential");token=input.value;input.value="";load();});
 document.getElementById("filters").addEventListener("submit",e=>{e.preventDefault();load();});
 load();
 </script></body></html>`;
 }
 
-export function createReadOnlyProjectionApp(pool: Pool, allowedAdminId: number): Express {
+export function createReadOnlyProjectionApp(pool: Pool, allowedAdminId: number, credential: PreviewCredential): Express {
   if (!Number.isSafeInteger(allowedAdminId) || allowedAdminId <= 0) throw new Error("DEV_READONLY_PREVIEW_ADMIN_ID_REQUIRED");
+  if (!credentialValid(credential)) throw new Error("DEV_READONLY_PREVIEW_CREDENTIAL_REQUIRED");
   const app = express();
   app.disable("x-powered-by");
   app.use((req, res, next) => {
@@ -146,14 +173,20 @@ export function createReadOnlyProjectionApp(pool: Pool, allowedAdminId: number):
     res.set("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`);
     res.type("html").send(page(nonce));
   });
-  function designatedAdmin(req: Request, res: Response, next: NextFunction) {
-    adminMiddleware(req,res,() => {
-      const user=(req as Request & {user?: {userId?: number;role?: string}}).user;
-      if (user?.userId !== allowedAdminId || user.role !== "admin_booking") {
-        res.status(403).json({code:"DEV_READONLY_PREVIEW_ADMIN_REQUIRED"}); return;
+  async function designatedAdmin(req: Request, res: Response, next: NextFunction) {
+    if (!acceptsCredential(req.get("Authorization"), credential)) {
+      res.status(401).json({code:"DEV_READONLY_PREVIEW_ADMIN_REQUIRED"}); return;
+    }
+    try {
+      const result = await pool.query(
+        "SELECT id FROM sport_center.users WHERE id = $1 AND role = 'admin_booking' AND account_status = 'preview_only'",
+        [allowedAdminId],
+      );
+      if (result.rows.length !== 1 || !acceptsCredential(req.get("Authorization"), credential)) {
+        res.status(401).json({code:"DEV_READONLY_PREVIEW_ADMIN_REQUIRED"}); return;
       }
       next();
-    });
+    } catch(e) { fail(e,res); }
   }
   app.get("/api/sc958-preview/session", designatedAdmin, (_req,res) => {
     res.json({role:"admin_booking",readOnlyPreview:true});
