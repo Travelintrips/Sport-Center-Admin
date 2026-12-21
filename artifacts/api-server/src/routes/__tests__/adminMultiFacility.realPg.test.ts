@@ -393,6 +393,30 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     },
   );
 
+  test("SC957: absent optional UAT MDR table allows review-only QRIS correction", async () => {
+    const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    const booking = await seedMembershipDateBooking(membership.id, "ISOLATED-SC-NO-MDR");
+    const payment = await seedMembershipDateMirror(booking.id, membership.id, "2026-12-07", "fixture-no-mdr");
+    await pool.query(`UPDATE sport_center.sport_payments SET
+      payment_method='QRIS', payment_provider='mandiri_direct', provider_name='mandiri_direct',
+      company_id=1, expected_settlement_date='2026-12-08' WHERE id=$1`, [payment.id]);
+    await pool.query("ALTER TABLE sport_center.uat_qris_mdr_configs RENAME TO qa_hidden_mdr_config");
+    try {
+      const response = await correctMembershipDate(booking.id);
+      expect(response.status).toBe(200);
+      expect(response.body.dateCorrectionReconciliation).toBe("completed");
+      const mutation = (await pool.query(`SELECT id,status,transaction_date::text,
+        accounting_posted,journal_id FROM sport_center.bank_mutations WHERE mutation_key=$1`,
+        ["SC-PAY-" + payment.id])).rows[0];
+      expect(mutation).toMatchObject({status:"need_review",transaction_date:"2026-12-08",accounting_posted:false,journal_id:null});
+      const candidates = (await pool.query(`SELECT status,match_reason FROM sport_center.bank_reconciliation_matches
+        WHERE mutation_id=$1`, [mutation.id])).rows;
+      expect(candidates).toEqual([expect.objectContaining({status:"candidate",match_reason:expect.stringContaining("MDR_CONFIG_MISSING")})]);
+    } finally {
+      await pool.query("ALTER TABLE sport_center.qa_hidden_mdr_config RENAME TO uat_qris_mdr_configs");
+    }
+  });
+
   test("SC957: matcher database failure rolls back date and candidate writes", async () => {
     const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
     const booking = await seedMembershipDateBooking(membership.id, "ISOLATED-SC-ATOMIC");
