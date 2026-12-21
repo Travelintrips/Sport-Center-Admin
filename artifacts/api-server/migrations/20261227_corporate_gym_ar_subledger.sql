@@ -55,7 +55,7 @@ LANGUAGE sql STABLE SET search_path=pg_catalog,sport_center AS $cg$
       (i.remaining_amount=0 AND cash.total+wh.total=i.grand_total AND i.invoice_status::text='paid'))
  AND e.company_id=1 AND e.source::text='sport_center_invoice' AND e.source_id=i.id
  AND e.source_schema='sport_center' AND e.source_module='corporate_gym' AND e.source_table='company_invoices'
- AND e.status::text='posted' AND e.is_voided IS FALSE AND e.is_reversed IS FALSE AND e.void_entry_id IS NULL
+ AND e.date=b.issued_on AND e.status::text='posted' AND e.is_voided IS FALSE AND e.is_reversed IS FALSE AND e.void_entry_id IS NULL
  AND e.total_debit=i.grand_total AND e.total_credit=i.grand_total
  AND EXISTS(SELECT 1 FROM public.accounting_entry_lines l JOIN public.chart_of_accounts c ON c.id=l.account_id
      WHERE l.entry_id=e.id AND c.company_id=1 AND c.code='1-1030-CST' AND l.company_id=1 AND l.debit=i.grand_total AND l.credit=0)

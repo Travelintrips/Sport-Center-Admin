@@ -1,4 +1,4 @@
-import { test, expect, beforeAll, afterAll, describe } from "@jest/globals";
+import { test, expect, beforeAll, afterAll, afterEach, describe } from "@jest/globals";
 import express from "express";
 import request from "supertest";
 import pg from "pg";
@@ -28,6 +28,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
   const year=new Date().getUTCFullYear()+1;
   const proposal={companyId:2,contractNumber:"QA-001",startDate:`${year}-01-01`,endDate:`${year}-03-31`,seatCount:2,ratePerSeat:250000,topDays:30,billingCycle:"monthly"};
   let revision="";
+  afterEach(()=>{ delete process.env.GYM_CORPORATE_X904_COMMANDS_ENABLED; });
   beforeAll(async()=>{
     if((await pool.query("SELECT to_regnamespace('sport_center') AS existing")).rows[0].existing) throw Error("Database must be empty");
     await pool.query(`CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN;
@@ -294,6 +295,9 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect(overdue).toMatchObject({status:"awaiting_ack",targetGroup:2,eligibility:"suspend"});
     expect(await claimAllowed(overdue.commandId)).toBe(true);
     await ack(overdue.commandId,802,2,2,2);
+    // Restore the true invoice dates before finance posting. Prior test-only
+    // time travel is access-policy simulation, not an invoice amendment.
+    await pool.query("UPDATE sport_center.corporate_gym_invoice_bindings SET issued_on=$2::date,due_on=$2::date WHERE finance_request_id=$1",[intent.body.id,day]);
     // Imported canonical bank row only; never create a second bank mutation.
     const raw=(await pool.query("INSERT INTO public.bank_mutation_imports(import_batch_id,unique_key,transaction_date,credit,debit,status) VALUES(100,'QA-CG-BANK',$1,60000,0,'IMPORTED') RETURNING id",[day])).rows[0].id;
     const mutation=(await pool.query(`INSERT INTO public.bank_mutations(company_id,bank_account_id,transaction_date,description,mutation_key,amount,credit_amount,debit_amount,direction,status,source,import_batch_id,import_row_id,canonical_key)
@@ -314,8 +318,11 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const gl=await pool.query("SELECT c.code,l.debit::int,l.credit::int FROM public.accounting_entries e JOIN public.accounting_entry_lines l ON l.entry_id=e.id JOIN public.chart_of_accounts c ON c.id=l.account_id WHERE e.source='bank_reconciliation' AND e.source_id=$1 ORDER BY c.code",[mutation]);
     expect(gl.rows).toEqual([{code:"1-1020-CST",debit:60000,credit:0},{code:"1-1030-CST",debit:0,credit:60000}]);
     await expect(appPool.query("UPDATE public.bank_mutations SET status='unmatched' WHERE id=$1",[mutation])).rejects.toMatchObject({code:"23514"});
-    // An overdue partial invoice still requires Group 2; no access release.
+    // Simulate expired TOP only for the X904 policy check, then restore
+    // authoritative issue/due dates before the next finance transaction.
+    await pool.query("UPDATE sport_center.corporate_gym_invoice_bindings SET issued_on=$2::date-1,due_on=$2::date-1 WHERE finance_request_id=$1",[intent.body.id,day]);
     expect((await access(newId)).body).toMatchObject({status:"ack_confirmed",targetGroup:2,eligibility:"suspend"});
+    await pool.query("UPDATE sport_center.corporate_gym_invoice_bindings SET issued_on=$2::date,due_on=$2::date WHERE finance_request_id=$1",[intent.body.id,day]);
     const secondRaw=(await pool.query("INSERT INTO public.bank_mutation_imports(import_batch_id,unique_key,transaction_date,credit,debit,status) VALUES(100,'QA-CG-BANK-2',$1,90000,0,'IMPORTED') RETURNING id",[day])).rows[0].id;
     const secondMutation=(await pool.query(`INSERT INTO public.bank_mutations(company_id,bank_account_id,transaction_date,description,mutation_key,amount,credit_amount,debit_amount,direction,status,source,import_batch_id,import_row_id,canonical_key)
     VALUES(1,'1',$1,'QA Corporate remainder','QA-CG-BANK-2',90000,90000,0,'IN','unmatched','bank_import',100,$2,'QA-CG-CANONICAL-2') RETURNING id`,[day,secondRaw])).rows[0].id;
