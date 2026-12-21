@@ -63,7 +63,12 @@ try {
     .replaceAll(disposablePassword,'[local]').replaceAll(testEnv.SESSION_SECRET,'[local]');
   const evidence = logs.split('\n').filter(line=>/^\s*SC934 |ISOLATED_CLOCK_RESTORED|^Tests:|^Time:|^Test Suites:/.test(line));
   console.log(evidence.join('\n'));
-  if(res.status!==0) console.log(logs.slice(-3200));
+  if(res.status!==0) {
+    const lines=logs.split('\n');
+    const failures=lines.flatMap((line,i)=> /^\s*● .*›/.test(line) ? lines.slice(i,i+42) : []);
+    console.log(failures.join('\n'));
+    console.log(logs.slice(-3200));
+  }
   if(res.error) throw new Error('Test process failed: '+res.error.code);
   const ok = res.status===0 && (full ? /Tests:\s+312 passed, 312 total/.test(logs) : /\b15 passed,/.test(logs)) && (logs.match(/CANCEL_PASS/g)||[]).length===6 &&
     (logs.match(/PAID_LIFECYCLE_PASS/g)||[]).length===4 && (logs.match(/BROWSER_PASS/g)||[]).length===2 &&
