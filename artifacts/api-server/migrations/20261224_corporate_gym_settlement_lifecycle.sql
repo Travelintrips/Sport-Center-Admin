@@ -1,0 +1,165 @@
+-- DEV candidate only. No live mutation, schedule, worker or device changes.
+BEGIN;
+CREATE TABLE sport_center.corporate_gym_settlements(
+ finance_request_id integer PRIMARY KEY REFERENCES sport_center.corporate_gym_invoice_bindings(finance_request_id) ON DELETE RESTRICT,
+ mutation_id integer NOT NULL UNIQUE REFERENCES public.bank_mutations(id) ON DELETE RESTRICT,
+ mutation_key text NOT NULL UNIQUE,
+ bank_date date NOT NULL,
+ settled_amount bigint NOT NULL CHECK(settled_amount>0),
+ public_entry_id integer NOT NULL UNIQUE REFERENCES public.accounting_entries(id) ON DELETE RESTRICT,
+ local_journal_id integer NOT NULL UNIQUE REFERENCES sport_center.accounting_journals(id) ON DELETE RESTRICT,
+ review_revision text NOT NULL CHECK(length(review_revision)=64),
+ settled_by integer NOT NULL REFERENCES sport_center.users(id) ON DELETE RESTRICT,
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE sport_center.corporate_gym_settlements ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON sport_center.corporate_gym_settlements FROM PUBLIC,anon,authenticated,sport_center_app;
+GRANT SELECT,INSERT ON sport_center.corporate_gym_settlements TO sport_center_app;
+CREATE POLICY cg_settlement_read ON sport_center.corporate_gym_settlements FOR SELECT TO sport_center_app USING(true);
+CREATE POLICY cg_settlement_insert ON sport_center.corporate_gym_settlements FOR INSERT TO sport_center_app WITH CHECK(true);
+-- Only one exact immutable unpaid -> fully settled transition is allowed.
+CREATE OR REPLACE FUNCTION sport_center.guard_corporate_gym_invoice_mutation() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $$
+DECLARE old_id integer; new_id integer; settlement record;
+BEGIN
+ IF TG_TABLE_NAME='company_invoices' THEN
+   IF TG_OP<>'INSERT' THEN old_id=OLD.id; END IF;
+   IF TG_OP<>'DELETE' THEN new_id=NEW.id; END IF;
+ ELSIF TG_TABLE_NAME='company_invoice_items' THEN
+   IF TG_OP<>'INSERT' THEN old_id=OLD.invoice_id; END IF;
+   IF TG_OP<>'DELETE' THEN new_id=NEW.invoice_id; END IF;
+ ELSIF TG_TABLE_NAME='sport_bookings' THEN
+   IF TG_OP<>'INSERT' THEN old_id=OLD.company_invoice_id; END IF;
+   IF TG_OP<>'DELETE' THEN new_id=NEW.company_invoice_id; END IF;
+ ELSE RAISE EXCEPTION 'CG_UNEXPECTED_TRIGGER_TABLE'; END IF;
+ IF EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b WHERE b.invoice_id=old_id OR b.invoice_id=new_id) THEN
+   IF TG_TABLE_NAME='company_invoices' AND TG_OP='UPDATE' THEN
+     SELECT s.settled_amount INTO settlement FROM sport_center.corporate_gym_settlements s
+       JOIN sport_center.corporate_gym_invoice_bindings b USING(finance_request_id)
+       WHERE b.invoice_id=OLD.id;
+     IF FOUND AND OLD.invoice_status::text='unpaid' AND OLD.status='unpaid' AND OLD.paid_amount=0
+       AND OLD.pph_amount=0 AND OLD.net_amount=OLD.grand_total
+       AND settlement.settled_amount=OLD.net_amount
+       AND NEW.invoice_status::text='paid' AND NEW.status='paid' AND NEW.paid_amount=OLD.net_amount
+       AND NEW.remaining_amount=0
+       AND (to_jsonb(NEW)-ARRAY['invoice_status','status','paid_amount','remaining_amount','updated_at']) =
+           (to_jsonb(OLD)-ARRAY['invoice_status','status','paid_amount','remaining_amount','updated_at']) THEN
+       RETURN NEW;
+     END IF;
+   END IF;
+   RAISE EXCEPTION 'CG_INVOICE_IMMUTABLE_USE_OFFICIAL_FINANCE_ROUTE' USING ERRCODE='23514';
+ END IF;
+ IF TG_OP='DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END $$;
+-- Prevent post-settlement legacy mutation, unmatch/void, or rebinding.
+-- A later controlled reversal route must append reversal evidence, not edit history.
+CREATE FUNCTION sport_center.guard_corporate_gym_settlement_bank() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM sport_center.corporate_gym_settlements WHERE mutation_id=OLD.id) THEN
+   RAISE EXCEPTION 'CG_SETTLED_MUTATION_LOCKED' USING ERRCODE='23514';
+ END IF;
+ IF TG_OP='DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END $$;
+CREATE TRIGGER cg_settlement_bank_guard BEFORE UPDATE OR DELETE ON public.bank_mutations
+ FOR EACH ROW EXECUTE FUNCTION sport_center.guard_corporate_gym_settlement_bank();
+CREATE FUNCTION sport_center.guard_corporate_gym_settlement_entry() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $$
+DECLARE entry integer;
+BEGIN
+ IF TG_TABLE_NAME='accounting_entries' THEN entry=OLD.id;
+ ELSIF TG_OP='INSERT' THEN entry=NEW.entry_id;
+ ELSE entry=OLD.entry_id; END IF;
+ IF EXISTS(SELECT 1 FROM sport_center.corporate_gym_settlements WHERE public_entry_id=entry) THEN
+   RAISE EXCEPTION 'CG_SETTLEMENT_JOURNAL_LOCKED' USING ERRCODE='23514';
+ END IF;
+ IF TG_TABLE_NAME='accounting_entry_lines' AND TG_OP='UPDATE' THEN
+   IF EXISTS(SELECT 1 FROM sport_center.corporate_gym_settlements WHERE public_entry_id=NEW.entry_id) THEN
+     RAISE EXCEPTION 'CG_SETTLEMENT_JOURNAL_LOCKED' USING ERRCODE='23514';
+   END IF;
+ END IF;
+ IF TG_OP='DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+END $$;
+CREATE TRIGGER cg_settlement_entry_guard BEFORE UPDATE OR DELETE ON public.accounting_entries
+ FOR EACH ROW EXECUTE FUNCTION sport_center.guard_corporate_gym_settlement_entry();
+CREATE TRIGGER cg_settlement_lines_guard BEFORE INSERT OR UPDATE OR DELETE ON public.accounting_entry_lines
+ FOR EACH ROW EXECUTE FUNCTION sport_center.guard_corporate_gym_settlement_entry();
+-- A transaction must establish the posted, reconciled source and invoice status,
+-- not merely insert a receipt with arbitrary references.
+CREATE FUNCTION sport_center.check_corporate_gym_settlement() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $$
+BEGIN
+ IF NOT EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b
+   JOIN sport_center.company_invoices i ON i.id=b.invoice_id
+   JOIN public.bank_mutations m ON m.id=NEW.mutation_id
+   JOIN public.accounting_entries e ON e.id=NEW.public_entry_id
+   WHERE b.finance_request_id=NEW.finance_request_id AND i.invoice_status::text='paid' AND i.status='paid'
+    AND i.paid_amount=NEW.settled_amount AND i.remaining_amount=0
+    AND m.status='posted' AND m.journal_entry_id=e.id AND m.accounting_posted
+    AND m.linked_transaction_type='sport_center_invoice' AND m.linked_transaction_id=i.id
+    AND m.mutation_key=NEW.mutation_key AND m.transaction_date=NEW.bank_date
+    AND e.status::text='posted' AND e.source::text='bank_reconciliation' AND e.source_id=m.id
+    AND e.total_debit=NEW.settled_amount AND e.total_credit=NEW.settled_amount) THEN
+   RAISE EXCEPTION 'CG_SETTLEMENT_EVIDENCE_REQUIRED' USING ERRCODE='23514';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE CONSTRAINT TRIGGER cg_settlement_complete AFTER INSERT ON sport_center.corporate_gym_settlements
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION sport_center.check_corporate_gym_settlement();
+REVOKE ALL ON FUNCTION sport_center.guard_corporate_gym_settlement_bank(),sport_center.guard_corporate_gym_settlement_entry(),sport_center.check_corporate_gym_settlement() FROM PUBLIC,anon,authenticated;
+-- Corporate employees are separate from ordinary paid membership. Registration
+-- explicitly links a pre-existing verified membership mapping; no fake payment.
+CREATE TABLE sport_center.corporate_gym_device_assignments(
+ roster_id integer PRIMARY KEY REFERENCES sport_center.corporate_gym_roster_drafts(id) ON DELETE RESTRICT,
+ membership_id integer NOT NULL UNIQUE REFERENCES sport_center.sport_memberships(id) ON DELETE RESTRICT,
+ device_serial text NOT NULL CHECK(device_serial='TDBD234200545'), user_pin text NOT NULL CHECK(user_pin ~ '^[0-9]{1,8}$'),
+ device_uid integer NOT NULL CHECK(device_uid BETWEEN 1 AND 65534), device_name text NOT NULL,
+ registered_by integer NOT NULL REFERENCES sport_center.users(id) ON DELETE RESTRICT,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(device_serial,user_pin)
+);
+-- Commands are references to the existing durable X904 queue. ACK and snapshot
+-- remain authoritative; intent never overwrites a machine state.
+CREATE TABLE sport_center.corporate_gym_access_actions(
+ id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ roster_id integer NOT NULL REFERENCES sport_center.corporate_gym_device_assignments(roster_id) ON DELETE RESTRICT,
+ command_id uuid NOT NULL UNIQUE REFERENCES sport_center.x904_user_commands(command_id) ON DELETE RESTRICT,
+ action_key text NOT NULL UNIQUE,
+ target_group integer NOT NULL CHECK(target_group IN(1,2)),
+ replacement_id integer REFERENCES sport_center.corporate_gym_replacement_requests(id) ON DELETE RESTRICT,
+ actor_id integer NOT NULL REFERENCES sport_center.users(id) ON DELETE RESTRICT,
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE sport_center.corporate_gym_replacement_completions(
+ replacement_id integer PRIMARY KEY REFERENCES sport_center.corporate_gym_replacement_requests(id) ON DELETE RESTRICT,
+ old_roster_id integer NOT NULL UNIQUE REFERENCES sport_center.corporate_gym_roster_drafts(id) ON DELETE RESTRICT,
+ new_roster_id integer NOT NULL UNIQUE REFERENCES sport_center.corporate_gym_roster_drafts(id) ON DELETE RESTRICT,
+ suspension_action_id integer NOT NULL UNIQUE REFERENCES sport_center.corporate_gym_access_actions(id) ON DELETE RESTRICT,
+ prior_revision text NOT NULL CHECK(length(prior_revision)=64),
+ next_revision text NOT NULL CHECK(length(next_revision)=64),
+ completed_by integer NOT NULL REFERENCES sport_center.users(id) ON DELETE RESTRICT,
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE sport_center.corporate_gym_device_assignments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sport_center.corporate_gym_access_actions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sport_center.corporate_gym_replacement_completions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON sport_center.corporate_gym_device_assignments,sport_center.corporate_gym_access_actions,sport_center.corporate_gym_replacement_completions FROM PUBLIC,anon,authenticated,sport_center_app;
+GRANT SELECT,INSERT ON sport_center.corporate_gym_device_assignments,sport_center.corporate_gym_access_actions,sport_center.corporate_gym_replacement_completions TO sport_center_app;
+GRANT USAGE ON SEQUENCE sport_center.corporate_gym_access_actions_id_seq TO sport_center_app;
+CREATE POLICY cg_device_read ON sport_center.corporate_gym_device_assignments FOR SELECT TO sport_center_app USING(true);
+CREATE POLICY cg_device_insert ON sport_center.corporate_gym_device_assignments FOR INSERT TO sport_center_app WITH CHECK(true);
+CREATE POLICY cg_access_read ON sport_center.corporate_gym_access_actions FOR SELECT TO sport_center_app USING(true);
+CREATE POLICY cg_access_insert ON sport_center.corporate_gym_access_actions FOR INSERT TO sport_center_app WITH CHECK(true);
+CREATE POLICY cg_replace_read ON sport_center.corporate_gym_replacement_completions FOR SELECT TO sport_center_app USING(true);
+CREATE POLICY cg_replace_insert ON sport_center.corporate_gym_replacement_completions FOR INSERT TO sport_center_app WITH CHECK(true);
+-- Scope existing projection policies to settlement entries with the canonical
+-- source-qualified reconciliation match (not generic bank access grants).
+CREATE POLICY cg_settlement_ledger_read ON public.fleet_ledger_entries FOR SELECT TO sport_center_app
+ USING(company_id=1 AND source_type='bank_reconciliation' AND EXISTS(
+  SELECT 1 FROM public.bank_reconciliation_matches m JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id=m.candidate_id
+  WHERE m.mutation_id=fleet_ledger_entries.source_id AND m.candidate_type='invoice' AND m.candidate_source='sport_center.company_invoices' AND m.status='approved'));
+CREATE POLICY cg_settlement_ledger_insert ON public.fleet_ledger_entries FOR INSERT TO sport_center_app
+ WITH CHECK(company_id=1 AND source_type='bank_reconciliation' AND EXISTS(
+  SELECT 1 FROM public.bank_reconciliation_matches m JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id=m.candidate_id
+  WHERE m.mutation_id=fleet_ledger_entries.source_id AND m.candidate_type='invoice' AND m.candidate_source='sport_center.company_invoices' AND m.status='approved'));
+COMMIT;

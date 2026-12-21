@@ -5,6 +5,10 @@ on:
     paths:
       - 'artifacts/api-server/src/routes/corporateGymDrafts.ts'
       - 'artifacts/api-server/src/routes/companyInvoices.ts'
+      - 'artifacts/api-server/src/routes/bankReconciliation.ts'
+      - 'artifacts/api-server/src/services/corporateGymSettlement.ts'
+      - 'artifacts/api-server/src/services/corporateGymX904.ts'
+      - 'artifacts/api-server/migrations/20261224_corporate_gym_settlement_lifecycle.sql'
       - 'artifacts/api-server/src/services/corporateGymInvoiceIssuance.ts'
       - 'artifacts/api-server/migrations/20261223_corporate_gym_invoice_issue.sql'
       - 'artifacts/api-server/src/routes/__tests__/fixtures/corporateGymInvoice.fixture.sql'
@@ -64,4 +68,4 @@ jobs:
       - name: Source-only frontend and backend build
         run: pnpm build
       - name: Scope
-        run: echo "ISOLATED INVOICE / AR / GL ONLY; no active DEV/PROD database, bank settlement, device or worker activation" >> "$GITHUB_STEP_SUMMARY"
+        run: echo "ISOLATED INVOICE / RECONCILIATION / X904 QUEUE & MOCK ACK ONLY; no active DEV/PROD database, bank settlement, device or worker activation" >> "$GITHUB_STEP_SUMMARY"

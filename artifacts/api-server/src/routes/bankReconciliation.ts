@@ -33,6 +33,16 @@ import { getClientInfo, getUserFromReq, logAudit } from "../lib/auditLog";
 import { getPaymentReconciliationMissingFields } from "../lib/paymentReconciliationEligibility";
 import { assessVendorDirectionRecovery } from "../lib/vendorDirectionRecovery";
 
+
+// Corporate GYM uses source-qualified canonical bank settlement, not legacy
+// booking-income approval/posting. Guard before any match/mutation writes.
+async function isCorporateGymInvoice(candidateType:unknown,candidateId:unknown){
+ if(candidateType!=="invoice"||!Number.isSafeInteger(Number(candidateId))||Number(candidateId)<=0)return false;
+ const present=await db.execute(sql`SELECT to_regclass('sport_center.corporate_gym_invoice_bindings') AS tbl`);
+ if(!present.rows[0]?.tbl)return false;
+ return (await db.execute(sql`SELECT 1 FROM sport_center.corporate_gym_invoice_bindings WHERE invoice_id=${Number(candidateId)}`)).rows.length>0;
+}
+
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
@@ -384,6 +394,7 @@ async function postAccountingJournal(
   candidateId: number | undefined,
   postedBy?: string,
 ): Promise<string | null> {
+  if(await isCorporateGymInvoice(candidateType,candidateId))throw new Error("CORPORATE_GYM_CANONICAL_SETTLEMENT_REQUIRED");
   if (mutation.accountingPosted) return null;
 
   const amount = parseFloat(mutation.amount ?? "0");
@@ -1275,6 +1286,7 @@ router.post("/bank-reconciliation/:mutationId/approve", adminMiddleware, async (
 
     const selectedType = selectedMatch?.candidateType ?? candidateType;
     const selectedId = selectedMatch?.candidateId ?? candidateId;
+    if(await isCorporateGymInvoice(selectedType,selectedId)){res.status(409).json({error:"Gunakan rekonsiliasi resmi corporate GYM (AR), bukan jurnal pendapatan booking."});return;}
     if (selectedType === "payment" && selectedId) {
       const [payment] = await db
         .select({
@@ -2021,6 +2033,7 @@ router.post("/bank-reconciliation/mutations/:id/approve-candidate", adminMiddlew
     if (isNaN(mutationId)) { res.status(400).json({ error: "ID tidak valid" }); return; }
     const { candidateType, candidateId, note } = req.body as { candidateType: "payment" | "order" | "invoice" | "expense"; candidateId: number; note?: string };
     if (!candidateType || !candidateId) { res.status(400).json({ error: "candidateType dan candidateId diperlukan" }); return; }
+    if(await isCorporateGymInvoice(candidateType,candidateId)){res.status(409).json({error:"Gunakan rekonsiliasi resmi corporate GYM (AR)."});return;}
 
     const [mutation] = await db.select().from(bankMutationsTable).where(eq(bankMutationsTable.id, mutationId)).limit(1);
     if (!mutation) { res.status(404).json({ error: "Mutasi tidak ditemukan" }); return; }

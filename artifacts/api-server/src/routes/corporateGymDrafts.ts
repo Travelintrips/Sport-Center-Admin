@@ -10,6 +10,8 @@ import { parseCreditTerms, creditBillingPreview, validateCreditExposure } from "
 
 import { configuredTaxForIssue,corporateGymReviewHash,issueCorporateGymInvoice,type IssueReview } from "../services/corporateGymInvoiceIssuance";
 
+import {readCorporateSettlement,reviewCorporateSettlement,postCorporateSettlement} from "../services/corporateGymSettlement";
+import {registerCorporateMappedEmployee,queueCorporateAccess,verifyReplacementSuspension,registerReplacementAssignment,processCorporateGymAccessCycle,corporateX904QueueEnabled} from "../services/corporateGymX904";
 const router = Router();
 const root = "/corporate-gym/drafts";
 class DraftError extends Error {
@@ -195,6 +197,10 @@ function asAgreement(c:Record<string,unknown>) {
   return parseAgreement({companyId:Number(c.company_id),contractNumber:c.contract_number,startDate:c.start_date,
     endDate:c.end_date,seatCount:Number(c.seat_count),ratePerSeat:Number(c.rate_per_seat),topDays:Number(c.top_days),billingCycle:c.billing_cycle});
 }
+async function approvedRevisions(tx:Tx,id:number,initial:unknown) {
+ const history=await tx.execute(sql`SELECT prior_revision,next_revision FROM sport_center.corporate_gym_replacement_completions x JOIN sport_center.corporate_gym_replacement_requests r ON r.id=x.replacement_id WHERE r.contract_id=${id} ORDER BY x.new_roster_id`);
+ const chain=[String(initial)]; for(const h of history.rows){if(h.prior_revision!==chain[chain.length-1])throw new DraftError(409,"Histori revisi penggantian tidak konsisten");chain.push(String(h.next_revision));}return chain;
+}
 function rosterSnapshot(rows:Record<string,unknown>[]) {
   return rows.filter(r=>r.replaced_at==null).map(r=>({id:Number(r.id),employeeCode:String(r.employee_code),
     employeeName:String(r.employee_name),membershipId:r.membership_id==null?null:Number(r.membership_id)}));
@@ -248,12 +254,13 @@ router.get(root+"/:id/credit",async(req,res)=>{
       const requests=await tx.execute(sql`SELECT f.id,f.period_key,f.period_start::text,f.period_end::text,
         f.proposed_issue_date::text,f.proposed_due_date::text,f.subtotal_before_tax::text,f.reserved_gross::text,
         CASE WHEN b.invoice_id IS NULL THEN 'pending_finance_review' ELSE 'issued' END AS status,
-        b.invoice_id,i.invoice_number,b.issued_on::text,b.due_on::text,i.grand_total::text,i.net_amount::text,p.public_entry_id
+        b.invoice_id,i.invoice_number,b.issued_on::text,b.due_on::text,i.grand_total::text,i.net_amount::text,p.public_entry_id,i.invoice_status::text AS payment_status,i.remaining_amount::text,st.mutation_id AS settlement_mutation_id
         FROM sport_center.corporate_gym_finance_requests f LEFT JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id
         LEFT JOIN sport_center.company_invoices i ON i.id=b.invoice_id LEFT JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=f.id
+        LEFT JOIN sport_center.corporate_gym_settlements st ON st.finance_request_id=f.id
         WHERE f.contract_id=${id} ORDER BY f.id`);
       const replacements=await tx.execute(sql`SELECT id,old_roster_id,new_employee_code,new_employee_name,
-        new_membership_id,desired_effective_date::text,'pending_access_review' AS status
+        new_membership_id,desired_effective_date::text,CASE WHEN EXISTS(SELECT 1 FROM sport_center.corporate_gym_replacement_completions x WHERE x.replacement_id=corporate_gym_replacement_requests.id) THEN 'completed' ELSE 'pending_access_review' END AS status
         FROM sport_center.corporate_gym_replacement_requests WHERE contract_id=${id} ORDER BY id`);
       return {revision:revision(agreement,roster),approval,requests:requests.rows,replacements:replacements.rows,
         accessStatus:"not_authorized"};
@@ -293,7 +300,7 @@ router.post(root+"/:id/finance-request",async(req,res)=>{
       const approval=await getApproval(tx,id);
       if(!approval) throw new DraftError(409,"Persetujuan kredit diperlukan");
       const roster=rosterSnapshot(await readRoster(tx,id)),rev=revision(agreement,roster);
-      if(input.rosterRevision!==rev||approval.roster_revision!==rev) throw new DraftError(409,"Revisi roster/kontrak tidak sesuai");
+      if(input.rosterRevision!==rev||(await approvedRevisions(tx,id,approval.roster_revision)).at(-1)!==rev) throw new DraftError(409,"Revisi roster/kontrak tidak sesuai");
       const issueDate=nowWib();
       if(issueDate>agreement.endDate) throw new DraftError(409,"Kontrak sudah berakhir");
       const terms=parseCreditTerms({graceDays:Number(approval.grace_days),proration:approval.proration});
@@ -303,7 +310,7 @@ router.post(root+"/:id/finance-request",async(req,res)=>{
         WHERE f.contract_id=${id} AND f.period_key=${preview.periodKey}`);
       if(exists.rows.length) {
         const r=exists.rows[0]!;
-        if(Number(r.reserved_gross)!==gross||r.roster_revision!==rev) throw new DraftError(409,"Permintaan periode sudah terkunci dengan nilai berbeda");
+        if(Number(r.reserved_gross)!==gross||!(await approvedRevisions(tx,id,approval.roster_revision)).includes(String(r.roster_revision))) throw new DraftError(409,"Permintaan periode sudah terkunci dengan nilai berbeda");
         return {id:Number(r.id),reused:true,status:r.invoice_id==null?"pending_finance_review":"issued",accessStatus:"not_authorized"};
       }
       const companyLimit=Math.min(Number(approval.approved_company_limit),await companyCredit(tx,agreement.companyId,agreement.topDays));
@@ -328,7 +335,7 @@ router.post(root+"/:id/replacement-request",async(req,res)=>{
       const c=await lockContract(tx,id,true),agreement=asAgreement(c),approval=await getApproval(tx,id);
       if(!approval) throw new DraftError(409,"Kontrak belum disetujui");
       const roster=rosterSnapshot(await readRoster(tx,id)),rev=revision(agreement,roster);
-      if(input.rosterRevision!==rev||approval.roster_revision!==rev) throw new DraftError(409,"Revisi roster tidak sesuai");
+      if(input.rosterRevision!==rev||(await approvedRevisions(tx,id,approval.roster_revision)).at(-1)!==rev) throw new DraftError(409,"Revisi roster tidak sesuai");
       if(effective<agreement.startDate||effective>agreement.endDate||effective<nowWib()) throw new DraftError(409,"Tanggal penggantian di luar periode yang diizinkan");
       if(!roster.some(r=>r.id===oldId)||roster.some(r=>r.employeeCode===employee.employeeCode||
         (employee.membershipId!==null&&r.membershipId===employee.membershipId))) throw new DraftError(409,"Identitas pengganti harus berbeda dan slot lama harus aktif di kontrak");
@@ -367,10 +374,10 @@ async function buildIssueReview(tx:Tx,id:number,requestId:number,write:boolean):
   const f=rows.rows[0];
   if(!f)throw new DraftError(404,"Permintaan invoice tidak ditemukan");
   const roster=rosterSnapshot(await readRoster(tx,id)),rev=revision(agreement,roster);
-  if(approval.roster_revision!==rev||f.roster_revision!==rev||Number(f.company_id)!==agreement.companyId||roster.length!==agreement.seatCount||
+  const chain=await approvedRevisions(tx,id,approval.roster_revision);
+  if(chain.at(-1)!==rev||!chain.includes(String(f.roster_revision))||Number(f.company_id)!==agreement.companyId||roster.length!==agreement.seatCount||
     !Array.isArray(f.roster_snapshot)||f.roster_snapshot.length!==roster.length||
-    f.roster_snapshot.some((x:Record<string,unknown>,i:number)=>Number(x.id)!==roster[i]?.id||x.employeeCode!==roster[i]?.employeeCode||
-      x.employeeName!==roster[i]?.employeeName||x.membershipId!==roster[i]?.membershipId))
+    revision(agreement,f.roster_snapshot.map((x:Record<string,unknown>)=>({id:Number(x.id),employeeCode:String(x.employeeCode),employeeName:String(x.employeeName),membershipId:x.membershipId==null?null:Number(x.membershipId)})))!==f.roster_revision)
     throw new DraftError(409,"Snapshot roster yang disetujui tidak cocok");
   const day=await tx.execute(sql`SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day`);
   const issueDate=String(day.rows[0]?.day);
@@ -421,4 +428,70 @@ router.post(root+"/:id/finance-request/:requestId/issue",async(req,res)=>{
   }catch(err){respondError(req,res,err);}
 });
 
+
+router.post(root+"/:id/finance-request/:requestId/settlement-review",async(req,res)=>{
+ try{ownerOnly(req);const id=contractId(req),requestId=integer(Number(req.params.requestId),1,2147483647,"Permintaan"),mutationId=integer(body(req).mutationId,1,2147483647,"Mutasi bank");
+ const result=await db.transaction(async tx=>{await lockContract(tx,id,false);const previous=await readCorporateSettlement(tx,id,requestId);if(previous)return {kind:"settled",...previous};return {kind:"review",...await reviewCorporateSettlement(tx,id,requestId,mutationId,false)};});
+ res.json(result);}catch(err){respondError(req,res,err);}
+});
+router.post(root+"/:id/finance-request/:requestId/settle",async(req,res)=>{
+ try{ownerOnly(req);const id=contractId(req),requestId=integer(Number(req.params.requestId),1,2147483647,"Permintaan"),input=body(req),userId=actor(req),mutationId=integer(input.mutationId,1,2147483647,"Mutasi bank");
+ const result=await db.transaction(async tx=>{await lockContract(tx,id,true);
+  const previous=await readCorporateSettlement(tx,id,requestId);
+  if(previous){if(Number(previous.mutation_id)!==mutationId||previous.review_revision!==input.reviewRevision)throw new DraftError(409,"Invoice sudah dilunasi dengan bukti lain");return {...previous,reused:true};}
+  const review=await reviewCorporateSettlement(tx,id,requestId,mutationId,true);
+  if(review.reviewRevision!==input.reviewRevision)throw new DraftError(409,"Review rekonsiliasi berubah; tinjau ulang");
+  return postCorporateSettlement(tx,review,userId);});
+ res.status(result.reused?200:201).json(result);}catch(err){respondError(req,res,err);}
+});
+router.post(root+"/:id/roster/:rosterId/register-x904",async(req,res)=>{
+ try{ownerOnly(req);const id=contractId(req),rid=integer(Number(req.params.rosterId),1,2147483647,"Roster"),userId=actor(req);
+ const result=await db.transaction(async tx=>{const c=await lockContract(tx,id,true),a=await getApproval(tx,id);if(!a)throw new DraftError(409,"Kontrak belum disetujui");
+ const rev=revision(asAgreement(c),rosterSnapshot(await readRoster(tx,id)));
+ if((await approvedRevisions(tx,id,a.roster_revision)).at(-1)!==rev)throw new DraftError(409,"Roster tidak cocok");
+ return registerCorporateMappedEmployee(tx,id,rid,userId);});res.status(result.reused?200:201).json(result);}catch(err){respondError(req,res,err);}
+});
+router.post(root+"/:id/roster/:rosterId/access-review",async(req,res)=>{
+ try{ownerOnly(req);const id=contractId(req),rid=integer(Number(req.params.rosterId),1,2147483647,"Roster"),userId=actor(req);
+ const result=await db.transaction(async tx=>{await lockContract(tx,id,true);return queueCorporateAccess(tx,id,rid,userId);});res.json(result);
+ }catch(err){respondError(req,res,err);}
+});
+router.get(root+"/:id/access",async(req,res)=>{
+ try{ownerOnly(req);const id=contractId(req);const result=await db.transaction(async tx=>{await lockContract(tx,id,false);
+ const r=await tx.execute(sql`SELECT r.id AS roster_id,r.employee_code,r.employee_name,r.replaced_at,a.roster_id IS NOT NULL AS registered,
+ q.command_id,q.state AS command_state,q.result->>'afterGroup' AS ack_group,act.target_group
+ FROM sport_center.corporate_gym_roster_drafts r LEFT JOIN sport_center.corporate_gym_device_assignments a ON a.roster_id=r.id
+ LEFT JOIN LATERAL(SELECT x.target_group,x.command_id FROM sport_center.corporate_gym_access_actions x WHERE x.roster_id=r.id ORDER BY id DESC LIMIT 1) act ON true
+ LEFT JOIN sport_center.x904_user_commands q ON q.command_id=act.command_id WHERE r.contract_id=${id} ORDER BY r.id`);
+ return {queueEnabled:corporateX904QueueEnabled(),rows:r.rows};});res.json(result);}catch(err){respondError(req,res,err);}
+});
+router.post(root+"/:id/replacement-request/:replacementId/complete",async(req,res)=>{
+ try{ownerOnly(req);const id=contractId(req),rid=integer(Number(req.params.replacementId),1,2147483647,"Penggantian"),userId=actor(req);
+ const result=await db.transaction(async tx=>{
+ const c=await lockContract(tx,id,true),agreement=asAgreement(c),a=await getApproval(tx,id);
+ if(!a)throw new DraftError(409,"Persetujuan kredit belum ada");
+ const existing=await tx.execute(sql`SELECT new_roster_id FROM sport_center.corporate_gym_replacement_completions WHERE replacement_id=${rid}`);
+ if(existing.rows.length)return {replacementId:rid,newRosterId:existing.rows[0]?.new_roster_id,reused:true};
+ const before=rosterSnapshot(await readRoster(tx,id)),prior=revision(agreement,before);
+ if((await approvedRevisions(tx,id,a.roster_revision)).at(-1)!==prior||before.length!==agreement.seatCount)throw new DraftError(409,"Roster tidak konsisten");
+ const proof=await verifyReplacementSuspension(tx,id,rid);
+ if(before.some(r=>r.employeeCode===proof.employeeCode||r.membershipId===proof.incoming.membershipId))throw new DraftError(409,"Identitas pengganti sudah terdaftar");
+ const old=await tx.execute(sql`UPDATE sport_center.corporate_gym_roster_drafts SET replaced_at=now(),replaced_by=${userId}
+ WHERE id=${proof.oldRosterId} AND contract_id=${id} AND replaced_at IS NULL RETURNING id`);
+ if(old.rows.length!==1)throw new DraftError(409,"Slot lama telah berubah");
+ const created=await tx.execute(sql`INSERT INTO sport_center.corporate_gym_roster_drafts(contract_id,employee_code,employee_name,membership_id,added_by,replaces_id)
+ VALUES(${id},${proof.employeeCode},${proof.employeeName},${proof.incoming.membershipId},${userId},${proof.oldRosterId}) RETURNING id`);
+ const newId=Number(created.rows[0]?.id);await registerReplacementAssignment(tx,newId,proof.incoming,userId);
+ const nextRows=rosterSnapshot(await readRoster(tx,id));if(nextRows.length!==agreement.seatCount)throw new DraftError(409,"Kuota kontrak berubah");
+ const next=revision(agreement,nextRows);
+ await tx.execute(sql`INSERT INTO sport_center.corporate_gym_replacement_completions(replacement_id,old_roster_id,new_roster_id,suspension_action_id,prior_revision,next_revision,completed_by)
+ VALUES(${rid},${proof.oldRosterId},${newId},${proof.actionId},${prior},${next},${userId})`);
+ return {replacementId:rid,newRosterId:newId,status:"replacement_completed",accessStatus:"new_employee_held_group_2",invoiceChanged:false,reused:false};
+ });res.status(result.reused?200:201).json(result);}catch(err){respondError(req,res,err);}
+});
+// Invoke only on the exact disposable test DB, never through the live worker.
+router.post(root+"/qa/access-cycle",async(req,res)=>{
+ try{ownerOnly(req);if(!corporateX904QueueEnabled())throw new DraftError(404,"Isolated cycle unavailable");
+ res.json(await processCorporateGymAccessCycle(actor(req)));}catch(err){respondError(req,res,err);}
+});
 export default router;

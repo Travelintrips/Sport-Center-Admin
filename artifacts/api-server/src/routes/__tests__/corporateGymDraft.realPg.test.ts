@@ -43,6 +43,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     await pool.query(readFileSync(new URL("../../../migrations/20261221_corporate_gym_draft.sql",import.meta.url),"utf8"));
     await pool.query(readFileSync(new URL("../../../migrations/20261222_corporate_gym_credit_requests.sql",import.meta.url),"utf8"));
     await pool.query(readFileSync(new URL("../../../migrations/20261223_corporate_gym_invoice_issue.sql",import.meta.url),"utf8"));
+    await pool.query(readFileSync(new URL("../../../migrations/20261224_corporate_gym_settlement_lifecycle.sql",import.meta.url),"utf8"));
   });
   afterAll(async()=>{await appPool.end();await pool.end();});
   test("anonymous and customer refused; owner can list company",async()=>{
@@ -199,5 +200,98 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const repeated=await request(app).post(base+"/finance-request").set("Authorization",admin).send({rosterRevision:rev,periodMonth:month,grossReservation:120000});
     expect(repeated.status).toBe(200);expect(repeated.body.status).toBe("issued");
     expect(await counts()).toEqual({...before,bindings:1,receipts:1,entries:1,projection:3,invoices:2,local:1});
+  });
+
+  test("corporate bank settlement and X904 ACK-gated replacement, overdue cycle and reactivation",async()=>{
+    process.env.GYM_CORPORATE_X904_COMMANDS_ENABLED="true";
+    const day=String((await pool.query("SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day")).rows[0].day);
+    const month=day.slice(0,7),start=month+"-01";
+    const finish=new Date(Date.UTC(Number(day.slice(0,4)),Number(day.slice(5,7)),0)).toISOString().slice(0,10);
+    await pool.query("INSERT INTO sport_center.users(id,name,company_name,role,account_status,account_type,payment_terms_days,allow_monthly_billing,monthly_credit_limit) VALUES(5,'QA Company 2','PT QA 2','customer','active','company',30,true,3000000)");
+    await pool.query("INSERT INTO sport_center.sport_memberships VALUES(20,'QA CORPORATE OLD'),(21,'QA CORPORATE NEW')");
+    await pool.query("INSERT INTO sport_center.gym_x904_member_mapping(membership_id,status,device_serial,user_pin) VALUES(20,'verified','TDBD234200545','801'),(21,'verified','TDBD234200545','802')");
+    await pool.query("INSERT INTO sport_center.gym_x904_lan_users VALUES('TDBD234200545','801',801,'QA CORPORATE OLD',0),('TDBD234200545','802',802,'QA CORPORATE NEW',0)");
+    const snapshot=async(oldGroup:number,newGroup:number)=>{
+      const users=[{pin:"801",name:"QA CORPORATE OLD",group:oldGroup,role:0,enabled:true},{pin:"802",name:"QA CORPORATE NEW",group:newGroup,role:0,enabled:true}];
+      await pool.query("INSERT INTO sport_center.gym_x904_access_snapshots(device_serial,observed_at,user_count,users) VALUES('TDBD234200545',now(),2,$1::jsonb)",[JSON.stringify(users)]);
+    };
+    const ack=async(commandId:string,uid:number,target:number,oldGroup:number,newGroup:number)=>{
+      // Test-only VMSC-shaped ACK fixture; no simulated evidence ever leaves CI.
+      await pool.query("UPDATE sport_center.x904_user_commands SET state='completed',completed_at=now()-interval '1 second',result=$2::jsonb WHERE command_id=$1::uuid",[commandId,JSON.stringify({readBackConfirmed:true,deviceUid:uid,beforeCount:2,afterCount:2,afterGroup:target})]);
+      await snapshot(oldGroup,newGroup);
+    };
+    await snapshot(2,2);
+    const c=await request(app).post(root).set("Authorization",admin).send({...proposal,companyId:5,contractNumber:"QA-ACCESS",startDate:start,endDate:finish,seatCount:1,ratePerSeat:150000,topDays:0});
+    expect(c.status).toBe(201);
+    const base=root+"/"+c.body.id;
+    const old=await request(app).post(base+"/roster").set("Authorization",admin).send({employeeCode:"OLD",employeeName:"QA CORPORATE OLD",membershipId:20});
+    expect(old.status).toBe(201);const oldId=old.body.id;
+    let rev=(await request(app).get(base+"/credit").set("Authorization",admin)).body.revision;
+    expect((await request(app).post(base+"/approve-credit").set("Authorization",admin).send({rosterRevision:rev,graceDays:0,proration:"full_period"})).status).toBe(201);
+    const reg=await request(app).post(base+"/roster/"+oldId+"/register-x904").set("Authorization",admin);
+    expect(reg.status).toBe(201);expect(reg.body.accessStatus).toBe("held_group_2");
+    const intent=await request(app).post(base+"/finance-request").set("Authorization",admin).send({rosterRevision:rev,periodMonth:month,grossReservation:150000});
+    expect(intent.status).toBe(201);
+    const endpoint=base+"/finance-request/"+intent.body.id;
+    const review=await request(app).get(endpoint+"/review").set("Authorization",admin);
+    expect(review.status).toBe(200);
+    const invoice=await request(app).post(endpoint+"/issue").set("Authorization",admin).send({reviewRevision:review.body.reviewRevision});
+    expect(invoice.status).toBe(201);
+    const access=(rid:number)=>request(app).post(base+"/roster/"+rid+"/access-review").set("Authorization",admin);
+    const first=await access(oldId);expect(first.status).toBe(200);expect(first.body).toMatchObject({status:"awaiting_ack",targetGroup:1,eligibility:"eligible_top"});
+    expect((await access(oldId)).body.commandId).toBe(first.body.commandId);
+    await ack(first.body.commandId,801,1,1,2);
+    expect((await access(oldId)).body.status).toBe("ack_confirmed");
+    const rep=await request(app).post(base+"/replacement-request").set("Authorization",admin).send({rosterRevision:rev,oldRosterId:oldId,employeeCode:"NEW",employeeName:"QA CORPORATE NEW",membershipId:21,effectiveDate:day});
+    expect(rep.status).toBe(201);
+    const complete=()=>request(app).post(base+"/replacement-request/"+rep.body.id+"/complete").set("Authorization",admin);
+    expect((await complete()).status).toBe(400);
+    const suspend=await access(oldId);expect(suspend.body).toMatchObject({status:"awaiting_ack",targetGroup:2});
+    expect((await complete()).status).toBe(400);
+    await ack(suspend.body.commandId,801,2,2,2);
+    const completed=await complete();expect(completed.status).toBe(201);expect(completed.body.invoiceChanged).toBe(false);
+    const newId=completed.body.newRosterId;
+    expect((await complete()).status).toBe(200);
+    const history=(await request(app).get(base+"/roster").set("Authorization",admin)).body;
+    expect(history.filter((x:any)=>x.replaced_at==null)).toHaveLength(1);
+    expect(history.find((x:any)=>x.id===oldId).replaced_at).not.toBeNull();
+    rev=(await request(app).get(base+"/credit").set("Authorization",admin)).body.revision;
+    expect((await request(app).post(base+"/finance-request").set("Authorization",admin).send({rosterRevision:rev,periodMonth:month,grossReservation:150000})).body.status).toBe("issued");
+    const next=await access(newId);expect(next.body).toMatchObject({status:"awaiting_ack",targetGroup:1});
+    await ack(next.body.commandId,802,1,2,1);
+    // Move fixture issue/due dates to yesterday to simulate elapsed TOP without altering the wall clock.
+    await pool.query("UPDATE sport_center.corporate_gym_invoice_bindings SET issued_on=$2::date-1,due_on=$2::date-1 WHERE finance_request_id=$1",[intent.body.id,day]);
+    const cycle=await request(app).post(root+"/qa/access-cycle").set("Authorization",admin);
+    expect(cycle.status).toBe(200);
+    const overdue=cycle.body.find((x:any)=>x.rosterId===newId);
+    expect(overdue).toMatchObject({status:"awaiting_ack",targetGroup:2,eligibility:"suspend"});
+    await ack(overdue.commandId,802,2,2,2);
+    // Imported canonical bank row only; never create a second bank mutation.
+    const raw=(await pool.query("INSERT INTO public.bank_mutation_imports(import_batch_id,unique_key,transaction_date,credit,debit,status) VALUES(100,'QA-CG-BANK',$1,150000,0,'IMPORTED') RETURNING id",[day])).rows[0].id;
+    const mutation=(await pool.query(`INSERT INTO public.bank_mutations(company_id,bank_account_id,transaction_date,description,mutation_key,amount,credit_amount,debit_amount,direction,status,source,import_batch_id,import_row_id,canonical_key)
+     VALUES(1,1,$1,'QA Corporate settlement','QA-CG-BANK',150000,150000,0,'IN','unmatched','bank_import',100,$2,'QA-CG-CANONICAL') RETURNING id`,[day,raw])).rows[0].id;
+    const settleReview=()=>request(app).post(endpoint+"/settlement-review").set("Authorization",admin).send({mutationId:mutation});
+    const sr=await settleReview();expect(sr.status).toBe(200);expect(sr.body.amount).toBe(150000);
+    const settle=(hash=sr.body.reviewRevision)=>request(app).post(endpoint+"/settle").set("Authorization",admin).send({mutationId:mutation,reviewRevision:hash});
+    expect((await settle("stale")).status).toBe(409);
+    await pool.query("UPDATE public.cg_qa_projection_switch SET enabled=false");
+    expect((await settle()).status).toBe(400);
+    expect((await pool.query("SELECT status,journal_entry_id FROM public.bank_mutations WHERE id=$1",[mutation])).rows[0]).toEqual({status:"unmatched",journal_entry_id:null});
+    expect((await pool.query("SELECT count(*)::int AS n FROM sport_center.corporate_gym_settlements")).rows[0].n).toBe(0);
+    await pool.query("UPDATE public.cg_qa_projection_switch SET enabled=true");
+    const r=await Promise.all([settle(),settle()]);
+    expect(r.map(x=>x.status).sort()).toEqual([200,201]);
+    const paid=(await pool.query("SELECT invoice_status,paid_amount::int,remaining_amount::int FROM sport_center.company_invoices WHERE id=$1",[invoice.body.invoiceId])).rows[0];
+    expect(paid).toEqual({invoice_status:"paid",paid_amount:150000,remaining_amount:0});
+    const gl=await pool.query("SELECT c.code,l.debit::int,l.credit::int FROM public.accounting_entries e JOIN public.accounting_entry_lines l ON l.entry_id=e.id JOIN public.chart_of_accounts c ON c.id=l.account_id WHERE e.source='bank_reconciliation' AND e.source_id=$1 ORDER BY c.code",[mutation]);
+    expect(gl.rows).toEqual([{code:"1-1020-CST",debit:150000,credit:0},{code:"1-1030-CST",debit:0,credit:150000}]);
+    await expect(appPool.query("UPDATE public.bank_mutations SET status='unmatched' WHERE id=$1",[mutation])).rejects.toMatchObject({code:"23514"});
+    const post=await access(newId);expect(post.body).toMatchObject({status:"awaiting_ack",targetGroup:1,eligibility:"eligible_paid"});
+    await ack(post.body.commandId,802,1,2,1);
+    expect((await access(newId)).body.status).toBe("ack_confirmed");
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.sport_membership_payments")).rows[0].n).toBe(0);
+    expect((await pool.query("SELECT count(*)::int n FROM public.bank_mutations")).rows[0].n).toBe(1);
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.company_invoices WHERE company_customer_id=5")).rows[0].n).toBe(1);
+    delete process.env.GYM_CORPORATE_X904_COMMANDS_ENABLED;
   });
 });

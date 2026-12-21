@@ -1,0 +1,124 @@
+import {sql} from "drizzle-orm";
+import {assertOpenIssuePeriod,businessConflict,corporateGymReviewHash,type IssueTx} from "./corporateGymInvoiceIssuance";
+import {validDay} from "./corporateGymDraftPolicy";
+
+type Row=Record<string,unknown>;
+const one=async(tx:IssueTx,q:Parameters<IssueTx["execute"]>[0],message:string):Promise<Row>=>{
+ const r=await tx.execute(q);if(r.rows.length!==1)businessConflict(message);return r.rows[0]!;
+};
+const id=(x:unknown)=>{const n=Number(x);if(!Number.isSafeInteger(n)||n<=0)businessConflict("Identitas rekonsiliasi tidak valid");return n;};
+export async function readCorporateSettlement(tx:IssueTx,contractId:number,requestId:number){
+ const r=await tx.execute(sql`SELECT s.mutation_id,s.public_entry_id,s.local_journal_id,s.bank_date::text,s.settled_amount::text,s.review_revision,b.invoice_id,i.invoice_number
+ FROM sport_center.corporate_gym_settlements s JOIN sport_center.corporate_gym_finance_requests f ON f.id=s.finance_request_id
+ JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=s.finance_request_id
+ JOIN sport_center.company_invoices i ON i.id=b.invoice_id WHERE f.contract_id=${contractId} AND s.finance_request_id=${requestId}`);
+ return r.rows[0]??null;
+}
+export async function reviewCorporateSettlement(tx:IssueTx,contractId:number,requestId:number,mutationId:number,write:boolean){
+ const i=await one(tx,sql`SELECT i.id,i.invoice_number,i.net_amount::text,i.grand_total::text,i.pph_amount::text,i.paid_amount::text,
+  i.remaining_amount::text,i.invoice_status::text,i.status,b.issued_on::text,p.public_entry_id
+ FROM sport_center.corporate_gym_finance_requests f JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id
+ JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=f.id
+ JOIN sport_center.company_invoices i ON i.id=b.invoice_id
+ WHERE f.contract_id=${contractId} AND f.id=${requestId}${write?sql` FOR UPDATE OF i`:sql``}`,"Invoice corporate belum diterbitkan");
+ if(i.invoice_status!=="unpaid"||i.status!=="unpaid"||Number(i.paid_amount)!==0||Number(i.remaining_amount)!==Number(i.net_amount))
+   businessConflict("Invoice bukan piutang utuh yang belum dibayar");
+ // First release is exact full cash settlement. Withholdings need an
+ // independently verified tax certificate and their own AR allocation.
+ if(Number(i.pph_amount)!==0||Number(i.grand_total)!==Number(i.net_amount))
+   businessConflict("Invoice dengan PPh memerlukan bukti potong dan alokasi pajak resmi; pelunasan ditahan");
+ const amount=id(i.net_amount),invoiceId=id(i.id),issuedEntry=id(i.public_entry_id);
+ const orig=await one(tx,sql`SELECT id FROM public.accounting_entries WHERE id=${issuedEntry} AND company_id=1 AND status::text='posted'
+   AND source::text='sport_center_invoice' AND source_id=${invoiceId} AND total_debit=${amount} AND total_credit=${amount}`,"Jurnal AR penerbitan belum valid");
+ void orig;
+ if(write){
+   // Protect absence of competing journal/match/import allocation and the
+   // canonical bank row across both existing reconciliation paths.
+   await tx.execute(sql`LOCK TABLE public.bank_mutations,public.bank_reconciliation_matches,public.bank_mutation_imports,
+     public.accounting_entries,sport_center.bank_mutations IN SHARE ROW EXCLUSIVE MODE NOWAIT`);
+ }
+ const m=await one(tx,sql`SELECT id,company_id,bank_account_id,transaction_date::text,description,mutation_key,amount::text,credit_amount::text,
+  debit_amount::text,direction,status,source,import_batch_id,import_row_id,journal_entry_id,accounting_posted,
+  linked_transaction_type,linked_transaction_id,suspected_duplicate,canonical_key,matched_payment_id,matched_order_id
+  FROM public.bank_mutations WHERE id=${mutationId}${write?sql` FOR UPDATE`:sql``}`,"Mutasi bank canonical tidak ditemukan");
+ const day=String(m.transaction_date),key=String(m.mutation_key??"");
+ const now=String((await one(tx,sql`SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day`,"Tanggal bank tidak tersedia")).day);
+ if(Number(m.company_id)!==1||m.source!=="bank_import"||m.direction!=="IN"||m.status!=="unmatched"||m.accounting_posted!==false||
+   m.journal_entry_id!=null||m.linked_transaction_type!=null||m.linked_transaction_id!=null||m.matched_payment_id!=null||m.matched_order_id!=null||
+   m.suspected_duplicate!==false||!key||typeof m.canonical_key!=="string"||!String(m.canonical_key).trim()||
+   Number(m.amount)!==amount||Number(m.credit_amount)!==amount||Number(m.debit_amount)!==0||
+   !validDay(day)||day<String(i.issued_on)||day>now)
+   businessConflict("Mutasi harus IN, bank import CST, unik, belum diposting, tanggal dan nominal persis");
+ const batch=id(m.import_batch_id),importRow=id(m.import_row_id);
+ await one(tx,sql`SELECT id FROM public.bank_mutation_imports WHERE id=${importRow} AND import_batch_id=${batch} AND unique_key=${key}
+  AND transaction_date::date=${day}::date AND credit=${amount} AND COALESCE(debit,0)=0 AND journal_entry_id IS NULL
+  AND status NOT IN('REJECTED','DUPLICATE','POSTED')`,"Provenance baris rekening koran belum terbukti");
+ const conflicts=await one(tx,sql`SELECT
+   EXISTS(SELECT 1 FROM public.bank_mutations WHERE id<>${mutationId} AND (canonical_key=${String(m.canonical_key)} OR mutation_key=${key}
+    OR (import_batch_id=${batch} AND import_row_id=${importRow})) AND status<>'rejected')
+   OR EXISTS(SELECT 1 FROM public.bank_reconciliation_matches WHERE mutation_id=${mutationId} AND status='approved')
+   OR EXISTS(SELECT 1 FROM public.accounting_entries WHERE source::text='bank_reconciliation' AND source_id=${mutationId})
+   OR EXISTS(SELECT 1 FROM sport_center.bank_mutations WHERE mutation_key=${key} AND status::text<>'rejected')
+   OR EXISTS(SELECT 1 FROM sport_center.corporate_gym_settlements WHERE mutation_id=${mutationId} OR mutation_key=${key}) AS used`,"Status alokasi bank tidak dapat dibaca");
+ if(conflicts.used!==false)businessConflict("Mutasi sudah digunakan atau memiliki identitas yang tumpang tindih");
+ const coa=await one(tx,sql`SELECT c.id,c.code,c.name FROM public.company_bank_accounts b JOIN public.chart_of_accounts c ON c.id=b.coa_id
+   WHERE b.id=${id(m.bank_account_id)} AND b.company_id=1 AND c.company_id=1 AND c.type::text='asset' AND c.is_active AND c.is_postable`,"COA rekening bank CST tidak valid");
+ const ar=await one(tx,sql`SELECT c.id,c.code,c.name FROM public.chart_of_accounts c JOIN public.accounting_entry_lines l ON l.account_id=c.id
+   WHERE c.company_id=1 AND c.code='1-1030-CST' AND c.type::text='asset' AND c.is_active AND c.is_postable
+   AND l.entry_id=${issuedEntry} AND l.debit=${amount} AND l.credit=0`,"Akun piutang asli tidak terbukti");
+ const journal=await one(tx,sql`SELECT j.id FROM public.accounting_settings s JOIN public.accounting_journals j ON j.id=s.bank_journal_id
+    WHERE s.company_id=1 AND j.company_id=1 AND j.is_active AND j.type::text IN('bank','cash')`,"Jurnal bank CST belum dikonfigurasi");
+ if(Number(coa.id)===Number(ar.id))businessConflict("COA bank dan AR tidak boleh sama");
+ await assertOpenIssuePeriod(tx,day);
+ const review={contractId,requestId,invoiceId,invoiceNumber:String(i.invoice_number),mutationId,mutationKey:key,
+    canonicalKey:String(m.canonical_key),bankDate:day,bankAccountId:id(m.bank_account_id),importBatchId:batch,importRowId:importRow,
+    description:String(m.description),amount,bankCoa:{id:id(coa.id),code:String(coa.code),name:String(coa.name)},
+    arCoa:{id:id(ar.id),code:String(ar.code),name:String(ar.name)},journalId:id(journal.id),issuedEntry};
+ return {...review,reviewRevision:corporateGymReviewHash(review)};
+}
+export type SettlementReview=Awaited<ReturnType<typeof reviewCorporateSettlement>>;
+export async function postCorporateSettlement(tx:IssueTx,r:SettlementReview,actor:number){
+ const number="SC-CG-BANK/"+r.bankDate.slice(0,4)+"/"+String(r.mutationId).padStart(6,"0");
+ const memo="Pelunasan corporate GYM "+r.invoiceNumber;
+ const who="sport_center.user:"+actor;
+ // The source-qualified match is visible to the existing reconciliation list.
+ // It is inserted before GL so the scoped projection policy can verify source.
+ await tx.execute(sql`INSERT INTO public.bank_reconciliation_matches(mutation_id,candidate_type,candidate_id,candidate_source,match_score,
+  match_reason,amount_match,date_match,status) VALUES(${r.mutationId},'invoice',${r.invoiceId},'sport_center.company_invoices',100,${memo},true,true,'approved')`);
+ const entry=id((await one(tx,sql`INSERT INTO public.accounting_entries
+   (entry_number,journal_id,date,ref,description,status,entry_status,source,source_id,total_debit,total_credit,company_id,correlation_id,
+     created_by_id,governance_flags,source_schema,source_module,source_table,ledger_source_type,ledger_source_id)
+    VALUES(${number},${r.journalId},${r.bankDate}::date,${r.invoiceNumber},${memo},'draft','DRAFT','bank_reconciliation',${r.mutationId},
+     ${r.amount},${r.amount},1,${"sc_corporate_gym_bank_"+r.mutationId},${who},
+     ${JSON.stringify({corporateGym:true,invoiceId:r.invoiceId,financeRequestId:r.requestId})}::jsonb,
+     'public','corporate_gym','bank_mutations','bank_reconciliation',${String(r.mutationId)}) RETURNING id`,"Jurnal pelunasan gagal")).id);
+ for(const l of [{coa:r.bankCoa,debit:r.amount,credit:0},{coa:r.arCoa,debit:0,credit:r.amount}]){
+   await tx.execute(sql`INSERT INTO public.accounting_entry_lines(entry_id,account_id,description,debit,credit,company_id,source_module,source_table,source_id)
+    VALUES(${entry},${l.coa.id},${memo},${l.debit},${l.credit},1,'corporate_gym','bank_mutations',${r.mutationId})`);
+ }
+ const actual=await tx.execute(sql`SELECT account_id,debit::text,credit::text FROM public.accounting_entry_lines WHERE entry_id=${entry}`);
+ const projected=await tx.execute(sql`SELECT account_id,account_code,debit::text,credit::text,ledger_date::text,period,source_ref FROM public.fleet_ledger_entries
+   WHERE company_id=1 AND source_type='bank_reconciliation' AND source_id=${r.mutationId}`);
+ const expected=[[r.bankCoa.id,r.amount,0],[r.arCoa.id,0,r.amount]].map(x=>JSON.stringify(x)).sort();
+ const convert=(rows:Row[])=>rows.map(x=>JSON.stringify([Number(x.account_id),Number(x.debit),Number(x.credit)])).sort();
+ if(JSON.stringify(convert(actual.rows))!==JSON.stringify(expected)||JSON.stringify(convert(projected.rows))!==JSON.stringify(expected)||
+   projected.rows.some(x=>x.ledger_date!==r.bankDate||x.period!==r.bankDate.slice(0,7)||x.source_ref!==number||
+      (x.account_code!==r.bankCoa.code&&x.account_code!==r.arCoa.code)))businessConflict("Proyeksi pelunasan AR tidak lengkap");
+ const local=id((await one(tx,sql`INSERT INTO sport_center.accounting_journals(company_id,order_number,journal_type,status,debit_account,debit_amount,
+   credit_revenue_account,credit_revenue_amount,credit_ppn_amount,gross_amount,dpp_amount,tax_amount,pph_rate,pph_amount,net_amount,journal_date,notes)
+   VALUES(1,${r.invoiceNumber},'corporate_gym_invoice_settled','posted',${r.bankCoa.name},${r.amount},${r.arCoa.name},${r.amount},0,${r.amount},0,0,0,0,${r.amount},${r.bankDate},${memo}) RETURNING id`,"Jurnal rekonsiliasi lokal gagal")).id);
+ await tx.execute(sql`INSERT INTO sport_center.accounting_journal_lines(journal_id,line_type,account_code,account_name,amount,description)
+ VALUES(${local},'debit',${r.bankCoa.code},${r.bankCoa.name},${r.amount},${memo}),(${local},'credit',${r.arCoa.code},${r.arCoa.name},${r.amount},${memo})`);
+ await one(tx,sql`UPDATE public.accounting_entries SET status='posted',entry_status='POSTED',posted_at=now() WHERE id=${entry} AND status='draft' RETURNING id`,"Posting pelunasan gagal");
+ await one(tx,sql`UPDATE public.bank_mutations SET status='posted',accounting_posted=true,journal_entry_id=${entry},linked_transaction_type='sport_center_invoice',
+   linked_transaction_id=${r.invoiceId},reconciliation_status='reconciled',approved_by=${who},approved_at=now(),posted_by=${who},posted_at=now(),updated_at=now()
+   WHERE id=${r.mutationId} AND status='unmatched' AND journal_entry_id IS NULL RETURNING id`,"Mutasi telah berubah");
+ await one(tx,sql`UPDATE public.bank_mutation_imports SET journal_entry_id=${entry},reconciliation_status='RECONCILED',linked_transaction_type='sport_center_invoice',
+   linked_transaction_id=${r.invoiceId} WHERE id=${r.importRowId} AND import_batch_id=${r.importBatchId} AND journal_entry_id IS NULL RETURNING id`,"Baris import telah digunakan");
+ await tx.execute(sql`INSERT INTO sport_center.corporate_gym_settlements(finance_request_id,mutation_id,mutation_key,bank_date,settled_amount,public_entry_id,
+   local_journal_id,review_revision,settled_by) VALUES(${r.requestId},${r.mutationId},${r.mutationKey},${r.bankDate}::date,${r.amount},${entry},${local},${r.reviewRevision},${actor})`);
+ await one(tx,sql`UPDATE sport_center.company_invoices SET invoice_status='paid',status='paid',paid_amount=${r.amount},remaining_amount=0
+   WHERE id=${r.invoiceId} AND invoice_status='unpaid' AND paid_amount=0 RETURNING id`,"Status invoice telah berubah");
+ return {invoiceId:r.invoiceId,invoiceNumber:r.invoiceNumber,mutationId:r.mutationId,entryId:entry,localId:local,bankDate:r.bankDate,
+   amount:r.amount,paymentStatus:"paid",reused:false};
+}
