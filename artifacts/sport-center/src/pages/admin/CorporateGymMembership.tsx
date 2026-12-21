@@ -11,7 +11,9 @@ import { getToken } from "@/lib/auth";
 type Company = { id: number; name: string; payment_terms_days: number | null };
 type Contract = { id: number; company_name: string; company_id: number; contract_number: string; start_date: string; end_date: string; seat_count: number; rate_per_seat: string; top_days: number; billing_cycle: string; assigned_seats: number };
 type Roster = { id: number; employee_code: string; employee_name: string; membership_id: number | null; replaced_at: string | null; x904_mapping: string };
-type CreditState = { revision:string; approval:{approved_at:string;grace_days:number;proration:string;approved_company_limit:string}|null; requests:{id:number;period_key:string;subtotal_before_tax:string;reserved_gross:string;proposed_due_date:string;status:string}[]; replacements:{id:number;old_roster_id:number;new_employee_code:string;new_employee_name:string;desired_effective_date:string;status:string}[] };
+type CreditState = { revision:string; approval:{approved_at:string;grace_days:number;proration:string;approved_company_limit:string}|null; requests:{id:number;period_key:string;subtotal_before_tax:string;reserved_gross:string;proposed_due_date:string;status:string;invoice_id:number|null;invoice_number:string|null;issued_on:string|null;due_on:string|null;grand_total:string|null;net_amount:string|null;public_entry_id:number|null}[]; replacements:{id:number;old_roster_id:number;new_employee_code:string;new_employee_name:string;desired_effective_date:string;status:string}[] };
+type IssueReview={kind:"review";requestId:number;issueDate:string;dueDate:string;periodStart:string;periodEnd:string;reviewRevision:string;tax:{dpp:number;ppn:number;gross:number;pph:number;net:number}};
+type IssueReceipt={invoiceId:number;invoiceNumber:string;entryId:number;paymentStatus:string;accessStatus:string;reused:boolean};
 type Preview = { contractNumber: string; periodStart: string; periodEnd: string; invoiceDate: string; dueDate: string; seatCount: number; ratePerSeat: number; subtotalBeforeTax: number; roster: Roster[] };
 const root = (import.meta.env.VITE_API_BASE_URL ?? "/api") + "/corporate-gym/drafts";
 const money = (amount: number | string) => new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", maximumFractionDigits: 0 }).format(Number(amount));
@@ -47,6 +49,7 @@ export default function CorporateGymMembership() {
   const [proration,setProration]=useState("");
   const [grossReservation,setGrossReservation]=useState("");
   const [effectiveDate,setEffectiveDate]=useState(today);
+  const [issueReview,setIssueReview]=useState<IssueReview|null>(null);
   const enabled = import.meta.env.VITE_GYM_CORPORATE_DRAFT_ENABLED === "true";
   const companies = useQuery({ queryKey: ["gym-corporate-draft-companies"], queryFn: () => api<Company[]>("/companies"), enabled });
   const contracts = useQuery({ queryKey: ["gym-corporate-drafts"], queryFn: () => api<Contract[]>(), enabled });
@@ -57,6 +60,9 @@ export default function CorporateGymMembership() {
   const refreshCredit=()=>qc.invalidateQueries({queryKey:["gym-corporate-credit",selected]});
   const approve=useMutation({mutationFn:()=>api(`/${selected}/approve-credit`,{rosterRevision:credit.data?.revision,graceDays:Number(grace),proration}),onSuccess:async()=>{setPreview(null);setMessage("Persetujuan kredit tersimpan. Belum ada penerbitan invoice atau aktivasi X904.");await refreshCredit();},onError:e=>setMessage(errText(e))});
   const requestFinance=useMutation({mutationFn:()=>api(`/${selected}/finance-request`,{rosterRevision:credit.data?.revision,periodMonth:month,grossReservation:Number(grossReservation)}),onSuccess:async()=>{setMessage("Permintaan Finance tersimpan, belum menjadi invoice atau AR.");await refreshCredit();},onError:e=>setMessage(errText(e))});
+  const reviewFinance=useMutation({mutationFn:(requestId:number)=>api<IssueReview|{kind:"issued"}>(`/${selected}/finance-request/${requestId}/review`),onSuccess:r=>{if(r.kind==="review"){setIssueReview(r);setMessage("");}else{setIssueReview(null);setMessage("Invoice sudah terbit.");}},onError:e=>{setIssueReview(null);setMessage(errText(e));}});
+  const issueFinance=useMutation({mutationFn:(review:IssueReview)=>api<IssueReceipt>(`/${selected}/finance-request/${review.requestId}/issue`,{reviewRevision:review.reviewRevision}),onSuccess:async r=>{setIssueReview(null);setMessage(`Invoice ${r.invoiceNumber} terbit; AR dicatat, pembayaran belum lunas dan akses X904 belum diberikan.`);await refreshCredit();},onError:e=>{setIssueReview(null);setMessage(errText(e));}});
+
   const create = useMutation({
     mutationFn: () => api<{ id: number }>("", { companyId: Number(companyId), contractNumber: number, startDate, endDate, seatCount: Number(seatCount), ratePerSeat: Number(rate), topDays: Number(top), billingCycle: cycle }),
     onSuccess: async data => { setSelected(data.id); setNumber(""); setPreview(null); setReplaces(null); setMessage("Draft kontrak disimpan"); await qc.invalidateQueries({ queryKey: ["gym-corporate-drafts"] }); },
@@ -73,9 +79,9 @@ export default function CorporateGymMembership() {
     onError: error => { setPreview(null); setMessage(errText(error)); },
   });
   if (!enabled) return <div className="p-6">Modul Corporate Membership belum diaktifkan.</div>;
-  function selectContract(id: number) { setSelected(id); setReplaces(null); setPreview(null); setMessage(""); setEmployeeName(""); setEmployeeCode(""); setMemberId(""); setGrace("");setProration("");setGrossReservation(""); }
+  function selectContract(id: number) { setSelected(id); setReplaces(null); setPreview(null); setMessage(""); setEmployeeName(""); setEmployeeCode(""); setMemberId(""); setGrace("");setProration("");setGrossReservation("");setIssueReview(null); }
   function submit(e: FormEvent, callback: () => void) { e.preventDefault(); setMessage(""); callback(); }
-  const busy = create.isPending || add.isPending || calculate.isPending || approve.isPending || requestFinance.isPending;
+  const busy = create.isPending || add.isPending || calculate.isPending || approve.isPending || requestFinance.isPending || reviewFinance.isPending || issueFinance.isPending;
   return <div className="space-y-5 p-4 md:p-6">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div><h1 className="text-2xl font-bold">GYM Corporate Membership</h1><p className="text-sm text-muted-foreground">Kontrak perusahaan, kuota karyawan, tarif dan TOP</p></div>
@@ -142,7 +148,15 @@ export default function CorporateGymMembership() {
           <div><Label htmlFor="cg-reserve">Reservasi bruto maksimum (Rp)</Label><Input id="cg-reserve" type="number" min={1} step={1} required value={grossReservation} onChange={e=>setGrossReservation(e.target.value)}/></div>
           <Button type="submit" disabled={busy}>Ajukan Invoice ke Finance</Button>
         </form>}
-        {!!credit.data?.requests.length&&<div className="space-y-2"><h3 className="text-sm font-semibold">Permintaan Finance · belum terbit invoice</h3>{credit.data.requests.map(i=><p key={i.id} className="rounded border p-2 text-sm">#{i.id} · {i.period_key} · Subtotal {money(i.subtotal_before_tax)} · Reservasi {money(i.reserved_gross)} · Jatuh tempo usulan {i.proposed_due_date}</p>)}</div>}
+        {!!credit.data?.requests.length&&<div className="space-y-2"><h3 className="text-sm font-semibold">Permintaan dan invoice Finance</h3>{credit.data.requests.map(i=><div key={i.id} className="rounded border p-3 text-sm space-y-2"><p>#{i.id} · {i.period_key} · Subtotal {money(i.subtotal_before_tax)} · Reservasi {money(i.reserved_gross)}</p>
+          {i.status==="issued"?<p className="font-medium">Invoice {i.invoice_number} · Bruto {money(i.grand_total??0)} · Tagihan {money(i.net_amount??0)} · Jatuh tempo {i.due_on} · AR #{i.public_entry_id} · Belum lunas</p>:<Button variant="outline" disabled={busy} onClick={()=>reviewFinance.mutate(i.id)}>Review Penerbitan Invoice</Button>}
+        </div>)}</div>}
+        {issueReview&&<div className="rounded-lg border p-4 space-y-2"><h3 className="font-semibold">Review invoice sebelum terbit</h3>
+          <p className="text-sm">Periode {issueReview.periodStart} — {issueReview.periodEnd} · Terbit {issueReview.issueDate} · TOP sampai {issueReview.dueDate}</p>
+          <div className="grid grid-cols-2 gap-2 text-sm"><span>DPP</span><strong>{money(issueReview.tax.dpp)}</strong><span>PPN</span><strong>{money(issueReview.tax.ppn)}</strong><span>Bruto/AR</span><strong>{money(issueReview.tax.gross)}</strong><span>PPh</span><strong>{money(issueReview.tax.pph)}</strong><span>Tagihan bersih</span><strong>{money(issueReview.tax.net)}</strong></div>
+          <p className="text-sm text-muted-foreground">Penerbitan akan mencatat piutang, bukan penerimaan bank. Akses X904 tetap belum diaktifkan.</p>
+          <div className="flex gap-2"><Button disabled={busy} onClick={()=>issueFinance.mutate(issueReview)}>Terbitkan Invoice dan AR (Owner)</Button><Button variant="outline" disabled={busy} onClick={()=>setIssueReview(null)}>Batal</Button></div>
+        </div>}
         {!!credit.data?.replacements.length&&<div className="space-y-2"><h3 className="text-sm font-semibold">Penggantian menunggu verifikasi akses</h3>{credit.data.replacements.map(r=><p key={r.id} className="rounded border p-2 text-sm">#{r.id} · {roster.data?.find(e=>e.id===r.old_roster_id)?.employee_name} → {r.new_employee_name} · {r.desired_effective_date}</p>)}</div>}
       </CardContent></Card>
       <Card><CardContent className="space-y-4 p-4">

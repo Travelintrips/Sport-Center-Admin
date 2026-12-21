@@ -37,10 +37,12 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
       INSERT INTO sport_center.users VALUES (1,'QA Owner',null,'owner','active','personal',0,false,0),(2,'QA Company','PT QA','customer','active','company',30,true,1200000),(3,'QA Customer',null,'customer','active','personal',0,false,0),(4,'QA Admin',null,'admin','active','personal',0,false,0);
       CREATE TABLE sport_center.sport_memberships(id int PRIMARY KEY,name text); INSERT INTO sport_center.sport_memberships VALUES(10,'QA A'),(11,'QA B'),(12,'QA C');
       CREATE TABLE sport_center.gym_x904_member_mapping(membership_id int,status text,device_serial text); INSERT INTO sport_center.gym_x904_member_mapping VALUES(10,'verified','TDBD234200545');
-      CREATE TABLE sport_center.x904_user_commands(id int); CREATE TABLE sport_center.sport_membership_payments(id int); CREATE TABLE sport_center.company_invoices(id int,company_customer_id int,invoice_status text,status text,net_amount numeric,paid_amount numeric,remaining_amount numeric);
-      GRANT SELECT ON sport_center.users,sport_center.sport_memberships,sport_center.gym_x904_member_mapping,sport_center.company_invoices TO sport_center_app;`);
+      CREATE TABLE sport_center.x904_user_commands(id int); CREATE TABLE sport_center.sport_membership_payments(id int);
+      GRANT SELECT ON sport_center.users,sport_center.sport_memberships,sport_center.gym_x904_member_mapping TO sport_center_app;`);
+    await pool.query(readFileSync(new URL("./fixtures/corporateGymInvoice.fixture.sql",import.meta.url),"utf8"));
     await pool.query(readFileSync(new URL("../../../migrations/20261221_corporate_gym_draft.sql",import.meta.url),"utf8"));
     await pool.query(readFileSync(new URL("../../../migrations/20261222_corporate_gym_credit_requests.sql",import.meta.url),"utf8"));
+    await pool.query(readFileSync(new URL("../../../migrations/20261223_corporate_gym_invoice_issue.sql",import.meta.url),"utf8"));
   });
   afterAll(async()=>{await appPool.end();await pool.end();});
   test("anonymous and customer refused; owner can list company",async()=>{
@@ -104,7 +106,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
   test("concurrent invoice intent deduplicates and respects existing outstanding plus reservations",async()=>{
     const endpoint=root+"/"+id+"/finance-request";
     const submit=(periodMonth:string,grossReservation=550000)=>request(app).post(endpoint).set("Authorization",admin).send({rosterRevision:revision,periodMonth,grossReservation});
-    await pool.query("INSERT INTO sport_center.company_invoices VALUES(1,2,'unpaid','unpaid',100000,0,100000)");
+    await pool.query("INSERT INTO sport_center.company_invoices(invoice_number,company_customer_id,period_month,invoice_status,status,net_amount,paid_amount,remaining_amount) VALUES('QA-LEGACY',2,'2099-01','unpaid','unpaid',100000,0,100000)");
     const concurrent=await Promise.all([submit(`${year}-01`),submit(`${year}-01`)]);
     expect(concurrent.map(r=>r.status).sort()).toEqual([200,201]);expect(concurrent[0].body.id).toBe(concurrent[1].body.id);
     expect((await submit(`${year}-01`,560000)).status).toBe(409);
@@ -136,4 +138,66 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect(check.rows[0]).toEqual({invoices:1,payments:0,commands:0,can_edit_approval:false,client_read:false});
   });
 
+
+  test("canonical invoice review, atomic rollback, concurrent issuance and GL parity",async()=>{
+    const date=String((await pool.query("SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day")).rows[0].day);
+    const month=date.slice(0,7),start=month+"-01";
+    const finish=new Date(Date.UTC(Number(date.slice(0,4)),Number(date.slice(5,7)),0)).toISOString().slice(0,10);
+    await pool.query("UPDATE sport_center.users SET monthly_credit_limit=3000000,ppn_enabled=true,withholding_tax_enabled=true,withholding_tax_rate=10 WHERE id=2");
+    await pool.query("INSERT INTO public.financial_periods(company_id,year,month,is_closed) VALUES(1,$1,$2,false)",[Number(date.slice(0,4)),Number(date.slice(5,7))]);
+    const c=await request(app).post(root).set("Authorization",admin).send({...proposal,contractNumber:"QA-ISSUE",startDate:start,endDate:finish,seatCount:1,ratePerSeat:100000});
+    expect(c.status).toBe(201);
+    const base=root+"/"+c.body.id;
+    expect((await request(app).post(base+"/roster").set("Authorization",admin).send({employeeCode:"QA-ISSUE-E1",employeeName:"QA Issue Employee"})).status).toBe(201);
+    const rev=(await request(app).get(base+"/credit").set("Authorization",admin)).body.revision;
+    expect((await request(app).post(base+"/approve-credit").set("Authorization",admin).send({rosterRevision:rev,graceDays:7,proration:"full_period"})).status).toBe(201);
+    const intent=await request(app).post(base+"/finance-request").set("Authorization",admin).send({rosterRevision:rev,periodMonth:month,grossReservation:120000});
+    expect(intent.status).toBe(201);
+    const endpoint=base+"/finance-request/"+intent.body.id;
+    const review=await request(app).get(endpoint+"/review").set("Authorization",admin);
+    expect(review.status).toBe(200);
+    expect(review.body.tax).toMatchObject({dpp:100000,dppNilaiLain:91667,ppn:11000,pph:10000,gross:111000,net:101000});
+    const issue=(hash=review.body.reviewRevision,auth=admin)=>request(app).post(endpoint+"/issue").set("Authorization",auth).send({reviewRevision:hash});
+    expect((await issue("stale")).status).toBe(409);
+    expect((await issue(review.body.reviewRevision,ordinaryAdmin)).status).toBe(403);
+    const counts=async()=> (await pool.query(`SELECT
+      (SELECT count(*)::int FROM sport_center.corporate_gym_invoice_bindings) AS bindings,
+      (SELECT count(*)::int FROM sport_center.corporate_gym_invoice_postings) AS receipts,
+      (SELECT count(*)::int FROM public.accounting_entries) AS entries,
+      (SELECT count(*)::int FROM public.fleet_ledger_entries) AS projection,
+      (SELECT count(*)::int FROM sport_center.company_invoices) AS invoices,
+      (SELECT count(*)::int FROM sport_center.accounting_journals) AS local,
+      (SELECT count(*)::int FROM public.bank_mutations) AS bank,
+      (SELECT count(*)::int FROM sport_center.x904_user_commands) AS commands,
+      (SELECT count(*)::int FROM sport_center.sport_membership_payments) AS payments`)).rows[0];
+    const before={bindings:0,receipts:0,entries:0,projection:0,invoices:1,local:0,bank:0,commands:0,payments:0};
+    await pool.query("UPDATE public.financial_periods SET is_closed=true");
+    expect((await issue()).status).toBe(400);expect(await counts()).toEqual(before);
+    await pool.query("UPDATE public.financial_periods SET is_closed=false");
+    await pool.query("UPDATE public.cg_qa_projection_switch SET enabled=false");
+    expect((await issue()).status).toBe(400);expect(await counts()).toEqual(before);
+    await pool.query("UPDATE public.cg_qa_projection_switch SET enabled=true");
+    const results=await Promise.all([issue(),issue()]);
+    expect(results.map(r=>r.status).sort()).toEqual([200,201]);
+    const receipt=results.find(r=>r.status===201)!.body;
+    expect(receipt.invoiceId).toBe(results.find(r=>r.status===200)!.body.invoiceId);
+    expect(receipt).toMatchObject({gross:111000,net:101000,paymentStatus:"unpaid",accessStatus:"not_authorized"});
+    expect(await counts()).toEqual({...before,bindings:1,receipts:1,entries:1,projection:3,invoices:2,local:1});
+    const invoice=(await pool.query("SELECT invoice_number,invoice_status,status,grand_total::int,net_amount::int,paid_amount::int,remaining_amount::int FROM sport_center.company_invoices WHERE id=$1",[receipt.invoiceId])).rows[0];
+    expect(invoice).toEqual({invoice_number:receipt.invoiceNumber,invoice_status:"unpaid",status:"unpaid",grand_total:111000,net_amount:101000,paid_amount:0,remaining_amount:101000});
+    const ar=(await pool.query(`SELECT e.status,e.entry_status,e.total_debit::int,e.total_credit::int,sum(l.debit)::int debit,sum(l.credit)::int credit
+      FROM public.accounting_entries e JOIN public.accounting_entry_lines l ON l.entry_id=e.id WHERE e.id=$1 GROUP BY e.id`,[receipt.entryId])).rows[0];
+    expect(ar).toEqual({status:"posted",entry_status:"POSTED",total_debit:111000,total_credit:111000,debit:111000,credit:111000});
+    expect((await pool.query("SELECT count(*)::int n,sum(tax_amount)::int tax FROM public.gl_tax_lines")).rows[0]).toEqual({n:1,tax:11000});
+    expect((await pool.query("SELECT count(*)::int n,sum(tax_amount)::int tax FROM sport_center.tax_transactions")).rows[0]).toEqual({n:1,tax:11000});
+    await expect(appPool.query("UPDATE sport_center.company_invoices SET paid_amount=1 WHERE id=$1",[receipt.invoiceId])).rejects.toMatchObject({code:"23514"});
+    await expect(appPool.query("INSERT INTO sport_center.company_invoice_items(invoice_id) VALUES($1)",[receipt.invoiceId])).rejects.toMatchObject({code:"23514"});
+    await expect(appPool.query("INSERT INTO sport_center.sport_bookings(company_invoice_id) VALUES($1)",[receipt.invoiceId])).rejects.toMatchObject({code:"23514"});
+    await appPool.query("UPDATE sport_center.company_invoices SET notes='QA ordinary edit' WHERE invoice_number='QA-LEGACY'");
+    const state=await request(app).get(base+"/credit").set("Authorization",admin);
+    expect(state.body.requests[0]).toMatchObject({status:"issued",invoice_id:receipt.invoiceId,invoice_number:receipt.invoiceNumber});
+    const repeated=await request(app).post(base+"/finance-request").set("Authorization",admin).send({rosterRevision:rev,periodMonth:month,grossReservation:120000});
+    expect(repeated.status).toBe(200);expect(repeated.body.status).toBe("issued");
+    expect(await counts()).toEqual({...before,bindings:1,receipts:1,entries:1,projection:3,invoices:2,local:1});
+  });
 });

@@ -4,6 +4,10 @@ on:
     branches: [qa/corporate-gym-base-3cdcd38]
     paths:
       - 'artifacts/api-server/src/routes/corporateGymDrafts.ts'
+      - 'artifacts/api-server/src/routes/companyInvoices.ts'
+      - 'artifacts/api-server/src/services/corporateGymInvoiceIssuance.ts'
+      - 'artifacts/api-server/migrations/20261223_corporate_gym_invoice_issue.sql'
+      - 'artifacts/api-server/src/routes/__tests__/fixtures/corporateGymInvoice.fixture.sql'
       - 'artifacts/api-server/src/services/corporateGymDraftPolicy.ts'
       - 'artifacts/api-server/src/services/corporateGymCreditPolicy.ts'
       - 'artifacts/api-server/src/services/corporateGymCreditPolicy.test.ts'
@@ -60,4 +64,4 @@ jobs:
       - name: Source-only frontend and backend build
         run: pnpm build
       - name: Scope
-        run: echo "DRAFT MODULE ONLY; no actual DEV/PROD database, payment, invoice, device or worker activation" >> "$GITHUB_STEP_SUMMARY"
+        run: echo "ISOLATED INVOICE / AR / GL ONLY; no active DEV/PROD database, bank settlement, device or worker activation" >> "$GITHUB_STEP_SUMMARY"

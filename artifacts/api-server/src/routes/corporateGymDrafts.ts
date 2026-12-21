@@ -4,9 +4,11 @@ import { db } from "@workspace/db";
 import { sql } from "drizzle-orm";
 import { superAdminMiddleware } from "../lib/auth";
 import { getUserFromReq } from "../lib/auditLog";
-import { CorporateGymInputError, integer, parseAgreement, parseEmployee, previewAgreement, validDay } from "../services/corporateGymDraftPolicy";
+import { CorporateGymInputError, integer, parseAgreement, parseEmployee, previewAgreement, validDay, addDays } from "../services/corporateGymDraftPolicy";
 
 import { parseCreditTerms, creditBillingPreview, validateCreditExposure } from "../services/corporateGymCreditPolicy";
+
+import { configuredTaxForIssue,corporateGymReviewHash,issueCorporateGymInvoice,type IssueReview } from "../services/corporateGymInvoiceIssuance";
 
 const router = Router();
 const root = "/corporate-gym/drafts";
@@ -28,6 +30,7 @@ function respondError(req: Request, res: Response, err: unknown) {
   if (err instanceof DraftError) { res.status(err.status).json({ error: err.message }); return; }
   if (err instanceof CorporateGymInputError) { res.status(400).json({ error: err.message }); return; }
   const e = err as { code?: string; cause?: { code?: string } };
+  if (e?.code === "55P03" || e?.cause?.code === "55P03") { res.status(423).json({error:"Periode atau invoice sedang diproses. Coba kembali."}); return; }
   if (e?.code === "23505" || e?.cause?.code === "23505") {
     res.status(409).json({ error: "Nomor kontrak atau karyawan/member sudah terdaftar" }); return;
   }
@@ -216,8 +219,9 @@ async function companyCredit(tx:Tx,companyId:number,topDays:number) {
   return creditLimit;
 }
 async function creditExposure(tx:Tx,companyId:number) {
-  const invoices=await tx.execute(sql`SELECT invoice_status::text AS invoice_status,status,net_amount::text,
-    paid_amount::text,remaining_amount::text FROM sport_center.company_invoices WHERE company_customer_id=${companyId}`);
+  const invoices=await tx.execute(sql`SELECT i.invoice_status::text AS invoice_status,i.status,i.net_amount::text,
+    i.paid_amount::text,i.remaining_amount::text,b.gross_amount::text AS corporate_gross FROM sport_center.company_invoices i
+    LEFT JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id=i.id WHERE i.company_customer_id=${companyId}`);
   let openInvoiceExposure=0;
   for(const i of invoices.rows) {
     if(i.net_amount==null||i.paid_amount==null||i.remaining_amount==null) throw new DraftError(409,"Data piutang perusahaan belum lengkap");
@@ -226,10 +230,12 @@ async function creditExposure(tx:Tx,companyId:number) {
       (i.invoice_status==="paid")!==(i.status==="paid") ||
       (i.invoice_status==="paid" && remaining!==0) || (i.invoice_status!=="paid" && remaining===0))
       throw new DraftError(409,"Rekonsiliasi piutang perusahaan diperlukan");
-    openInvoiceExposure+=Math.ceil(remaining);
+    // Until an official settlement exists, corporate receivable remains gross.
+    openInvoiceExposure+=Math.ceil(i.corporate_gross!=null&&remaining>0?Number(i.corporate_gross):remaining);
   }
   const pending=await tx.execute(sql`SELECT COALESCE(sum(reserved_gross),0)::text AS amount
-    FROM sport_center.corporate_gym_finance_requests WHERE company_id=${companyId}`);
+    FROM sport_center.corporate_gym_finance_requests f WHERE f.company_id=${companyId}
+      AND NOT EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b WHERE b.finance_request_id=f.id)`);
   return {openInvoiceExposure,pendingRequests:Number(pending.rows[0]?.amount)};
 }
 router.get(root+"/:id/credit",async(req,res)=>{
@@ -239,9 +245,13 @@ router.get(root+"/:id/credit",async(req,res)=>{
       const c=await lockContract(tx,id,false);const agreement=asAgreement(c);
       const roster=rosterSnapshot(await readRoster(tx,id));
       const approval=await getApproval(tx,id);
-      const requests=await tx.execute(sql`SELECT id,period_key,period_start::text,period_end::text,
-        proposed_issue_date::text,proposed_due_date::text,subtotal_before_tax::text,reserved_gross::text,
-        'pending_finance_review' AS status FROM sport_center.corporate_gym_finance_requests WHERE contract_id=${id} ORDER BY id`);
+      const requests=await tx.execute(sql`SELECT f.id,f.period_key,f.period_start::text,f.period_end::text,
+        f.proposed_issue_date::text,f.proposed_due_date::text,f.subtotal_before_tax::text,f.reserved_gross::text,
+        CASE WHEN b.invoice_id IS NULL THEN 'pending_finance_review' ELSE 'issued' END AS status,
+        b.invoice_id,i.invoice_number,b.issued_on::text,b.due_on::text,i.grand_total::text,i.net_amount::text,p.public_entry_id
+        FROM sport_center.corporate_gym_finance_requests f LEFT JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id
+        LEFT JOIN sport_center.company_invoices i ON i.id=b.invoice_id LEFT JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=f.id
+        WHERE f.contract_id=${id} ORDER BY f.id`);
       const replacements=await tx.execute(sql`SELECT id,old_roster_id,new_employee_code,new_employee_name,
         new_membership_id,desired_effective_date::text,'pending_access_review' AS status
         FROM sport_center.corporate_gym_replacement_requests WHERE contract_id=${id} ORDER BY id`);
@@ -288,12 +298,13 @@ router.post(root+"/:id/finance-request",async(req,res)=>{
       if(issueDate>agreement.endDate) throw new DraftError(409,"Kontrak sudah berakhir");
       const terms=parseCreditTerms({graceDays:Number(approval.grace_days),proration:approval.proration});
       const preview=creditBillingPreview(agreement,terms,issueDate,String(input.periodMonth??""),roster.length);
-      const exists=await tx.execute(sql`SELECT id,reserved_gross::text,roster_revision FROM sport_center.corporate_gym_finance_requests
-        WHERE contract_id=${id} AND period_key=${preview.periodKey}`);
+      const exists=await tx.execute(sql`SELECT f.id,f.reserved_gross::text,f.roster_revision,b.invoice_id FROM sport_center.corporate_gym_finance_requests f
+        LEFT JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id
+        WHERE f.contract_id=${id} AND f.period_key=${preview.periodKey}`);
       if(exists.rows.length) {
         const r=exists.rows[0]!;
         if(Number(r.reserved_gross)!==gross||r.roster_revision!==rev) throw new DraftError(409,"Permintaan periode sudah terkunci dengan nilai berbeda");
-        return {id:Number(r.id),reused:true,status:"pending_finance_review",accessStatus:"not_authorized"};
+        return {id:Number(r.id),reused:true,status:r.invoice_id==null?"pending_finance_review":"issued",accessStatus:"not_authorized"};
       }
       const companyLimit=Math.min(Number(approval.approved_company_limit),await companyCredit(tx,agreement.companyId,agreement.topDays));
       validateCreditExposure({companyLimit,...await creditExposure(tx,agreement.companyId),
@@ -333,6 +344,80 @@ router.post(root+"/:id/replacement-request",async(req,res)=>{
         VALUES(${id},${oldId},${employee.employeeCode},${employee.employeeName},${employee.membershipId},${userId},${effective}::date) RETURNING id`);
       return {id:Number(created.rows[0]?.id),status:"pending_access_review",accessStatus:"not_authorized"};
     });res.status(201).json(result);
+  }catch(err){respondError(req,res,err);}
+});
+
+
+async function issuedReceipt(tx:Tx,id:number,requestId:number) {
+  const r=await tx.execute(sql`SELECT b.invoice_id,i.invoice_number,b.issued_on::text AS issue_date,b.due_on::text AS due_date,
+    i.grand_total::text,i.net_amount::text,i.invoice_status::text,p.public_entry_id,p.local_journal_id,b.review_revision
+    FROM sport_center.corporate_gym_invoice_bindings b JOIN sport_center.corporate_gym_finance_requests f ON f.id=b.finance_request_id
+    JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=b.finance_request_id
+    JOIN sport_center.company_invoices i ON i.id=b.invoice_id WHERE f.contract_id=${id} AND f.id=${requestId}`);
+  const row=r.rows[0];if(!row)return null;
+  return {invoiceId:Number(row.invoice_id),invoiceNumber:String(row.invoice_number),entryId:Number(row.public_entry_id),
+    localId:Number(row.local_journal_id),issueDate:String(row.issue_date),dueDate:String(row.due_date),gross:Number(row.grand_total),
+    net:Number(row.net_amount),paymentStatus:String(row.invoice_status),accessStatus:"not_authorized",reviewRevision:row.review_revision,reused:true};
+}
+async function buildIssueReview(tx:Tx,id:number,requestId:number,write:boolean):Promise<IssueReview> {
+  const c=await lockContract(tx,id,write),agreement=asAgreement(c),approval=await getApproval(tx,id);
+  if(!approval)throw new DraftError(409,"Kontrak belum disetujui");
+  const rows=await tx.execute(sql`SELECT id,period_key,company_id,period_start::text,period_end::text,subtotal_before_tax::text,
+    reserved_gross::text,roster_snapshot,roster_revision FROM sport_center.corporate_gym_finance_requests WHERE contract_id=${id} AND id=${requestId}`);
+  const f=rows.rows[0];
+  if(!f)throw new DraftError(404,"Permintaan invoice tidak ditemukan");
+  const roster=rosterSnapshot(await readRoster(tx,id)),rev=revision(agreement,roster);
+  if(approval.roster_revision!==rev||f.roster_revision!==rev||Number(f.company_id)!==agreement.companyId||roster.length!==agreement.seatCount||
+    !Array.isArray(f.roster_snapshot)||f.roster_snapshot.length!==roster.length||
+    f.roster_snapshot.some((x:Record<string,unknown>,i:number)=>Number(x.id)!==roster[i]?.id||x.employeeCode!==roster[i]?.employeeCode||
+      x.employeeName!==roster[i]?.employeeName||x.membershipId!==roster[i]?.membershipId))
+    throw new DraftError(409,"Snapshot roster yang disetujui tidak cocok");
+  const day=await tx.execute(sql`SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day`);
+  const issueDate=String(day.rows[0]?.day);
+  if(issueDate>agreement.endDate||issueDate<String(f.period_start))throw new DraftError(409,"Penerbitan di luar tanggal yang diizinkan; belum dapat mengakui pendapatan layanan");
+  const terms=parseCreditTerms({graceDays:Number(approval.grace_days),proration:approval.proration});
+  const preview=creditBillingPreview(agreement,terms,issueDate,String(f.period_key),roster.length);
+  if(preview.periodKey!==f.period_key||preview.periodStart!==f.period_start||preview.periodEnd!==f.period_end||
+    Number(f.subtotal_before_tax)!==preview.subtotalBeforeTax)throw new DraftError(409,"Snapshot periode tidak cocok");
+  const companyLimit=Math.min(Number(approval.approved_company_limit),await companyCredit(tx,agreement.companyId,agreement.topDays));
+  if(write) {
+    // Same legacy monthly-invoice lock + table lock protects cross-month exposure.
+    // NOWAIT is a retryable conflict, never a credit override.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${String(agreement.companyId)}),hashtext(${preview.periodStart.slice(0,7)}))`);
+    await tx.execute(sql`LOCK TABLE sport_center.company_invoices IN SHARE ROW EXCLUSIVE MODE NOWAIT`);
+  }
+  const tax=await configuredTaxForIssue(tx,agreement.companyId,preview.subtotalBeforeTax,issueDate);
+  const reservedGross=Number(f.reserved_gross);
+  if(tax.gross>reservedGross)throw new DraftError(409,"Nilai bruto melebihi reservasi; perlu review Finance");
+  const exposure=await creditExposure(tx,agreement.companyId);
+  // The pending request is replaced by actual gross exposure, not counted twice.
+  validateCreditExposure({companyLimit,openInvoiceExposure:exposure.openInvoiceExposure,pendingRequests:exposure.pendingRequests-reservedGross,
+    newReservation:tax.gross,subtotal:tax.dpp});
+  const review={requestId,contractId:id,companyId:agreement.companyId,periodKey:preview.periodKey,periodStart:preview.periodStart,
+    periodEnd:preview.periodEnd,issueDate,dueDate:addDays(issueDate,agreement.topDays),seatCount:roster.length,rosterRevision:rev,reservedGross,tax};
+  return {...review,reviewRevision:corporateGymReviewHash(review)};
+}
+router.get(root+"/:id/finance-request/:requestId/review",async(req,res)=>{
+  try {
+    ownerOnly(req);const id=contractId(req),requestId=integer(Number(req.params.requestId),1,2147483647,"Permintaan");
+    const result=await db.transaction(async tx=>{
+      await lockContract(tx,id,false);
+      const existing=await issuedReceipt(tx,id,requestId);if(existing)return {kind:"issued",...existing};
+      return {kind:"review",...await buildIssueReview(tx,id,requestId,false)};
+    });res.json(result);
+  }catch(err){respondError(req,res,err);}
+});
+router.post(root+"/:id/finance-request/:requestId/issue",async(req,res)=>{
+  try {
+    ownerOnly(req);const id=contractId(req),requestId=integer(Number(req.params.requestId),1,2147483647,"Permintaan"),userId=actor(req),input=body(req);
+    const result=await db.transaction(async tx=>{
+      await lockContract(tx,id,true);
+      const existing=await issuedReceipt(tx,id,requestId);
+      if(existing){if(existing.reviewRevision!==input.reviewRevision)throw new DraftError(409,"Invoice sudah terbit dengan revisi berbeda");return existing;}
+      const review=await buildIssueReview(tx,id,requestId,true);
+      if(input.reviewRevision!==review.reviewRevision)throw new DraftError(409,"Review invoice berubah. Tinjau ulang sebelum terbit.");
+      return issueCorporateGymInvoice(tx,review,userId);
+    });res.status(result.reused?200:201).json(result);
   }catch(err){respondError(req,res,err);}
 });
 

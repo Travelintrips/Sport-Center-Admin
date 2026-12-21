@@ -1,0 +1,75 @@
+-- Disposable QA schema, matching the invoice/GL columns, keys, and projection contract used by current Sport Center sources.
+ALTER TABLE sport_center.users ADD COLUMN ppn_enabled boolean NOT NULL DEFAULT false,
+ ADD COLUMN withholding_tax_enabled boolean NOT NULL DEFAULT false, ADD COLUMN withholding_tax_rate numeric NOT NULL DEFAULT 10;
+CREATE TABLE sport_center.company_invoices(
+ id serial PRIMARY KEY,invoice_number text UNIQUE NOT NULL,company_customer_id int NOT NULL,period_month text NOT NULL,
+ total_amount numeric DEFAULT 0,dpp_nilai_lain numeric DEFAULT 0,ppn_amount numeric DEFAULT 0,grand_total numeric DEFAULT 0,
+ ppn_rate numeric DEFAULT 0,ppn_treatment text DEFAULT 'normal',ppn_collected_by_customer boolean DEFAULT false,
+ pph_rate numeric DEFAULT 0,pph_amount numeric DEFAULT 0,net_amount numeric DEFAULT 0,paid_amount numeric DEFAULT 0,remaining_amount numeric DEFAULT 0,
+ invoice_status text DEFAULT 'unpaid',status text,notes text);
+CREATE TABLE sport_center.company_invoice_items(
+ id serial PRIMARY KEY,invoice_id int NOT NULL REFERENCES sport_center.company_invoices(id) ON DELETE CASCADE,booking_id int,company_id int,
+ facility_name text,customer_name text,subtotal numeric,tax_amount numeric,ppn_rate numeric,ppn_treatment text,ppn_collected_by_customer boolean,
+ pph_amount numeric,total_amount numeric,order_number text);
+CREATE TABLE sport_center.sport_bookings(id serial PRIMARY KEY,company_invoice_id int REFERENCES sport_center.company_invoices(id));
+CREATE TABLE sport_center.corporate_invoice_number_registry(serial_no bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ document_type text NOT NULL,document_key text NOT NULL,issued_on date NOT NULL, UNIQUE(document_type,document_key));
+CREATE TABLE sport_center.accounting_journals(
+ id serial PRIMARY KEY,company_id int,order_number text,journal_type text,status text,debit_account text,debit_amount numeric,
+ credit_revenue_account text,credit_revenue_amount numeric,credit_ppn_account text,credit_ppn_amount numeric,gross_amount numeric,dpp_amount numeric,
+ tax_amount numeric,pph_rate numeric,pph_amount numeric,net_amount numeric,journal_date text,notes text);
+CREATE TABLE sport_center.accounting_journal_lines(id serial PRIMARY KEY,journal_id int REFERENCES sport_center.accounting_journals(id),
+ line_type text,account_code text,account_name text,amount numeric,description text);
+CREATE TABLE sport_center.tax_settings(id serial PRIMARY KEY,tax_code text,tax_rate numeric,tax_type text,applies_to text,is_active boolean,effective_date text);
+INSERT INTO sport_center.tax_settings(tax_code,tax_rate,tax_type,applies_to,is_active) VALUES('PPN_OUT_11',11,'output_vat','sport_booking',true);
+CREATE TABLE sport_center.tax_transactions(id serial PRIMARY KEY,reference_type text,reference_id int,reference_number text,tax_code text,tax_rate numeric,
+ dpp numeric,dpp_nilai_lain numeric,grand_total numeric,tax_amount numeric,transaction_date text,status text,transaction_type text);
+CREATE TABLE sport_center.accounting_period_locks(id serial PRIMARY KEY,is_locked boolean,period_start date,period_end date);
+CREATE TABLE public.financial_periods(id serial PRIMARY KEY,company_id int,year int,month int,is_closed boolean);
+CREATE TABLE public.accounting_period_locks(id serial PRIMARY KEY,company_id int,year int,month int,status text);
+CREATE TABLE public.financial_closings(id serial PRIMARY KEY,company_id int,period text,status text);
+CREATE TABLE public.accounting_journals(id serial PRIMARY KEY,company_id int,code text,type text,is_active boolean);
+CREATE TABLE public.chart_of_accounts(id serial PRIMARY KEY,company_id int,code text,name text,type text,is_active boolean,is_postable boolean);
+INSERT INTO public.accounting_journals(company_id,code,type,is_active) VALUES(1,'SAL-CST','sales',true);
+INSERT INTO public.chart_of_accounts(company_id,code,name,type,is_active,is_postable) VALUES
+ (1,'1-1030-CST','Piutang Usaha','asset',true,true),(1,'4-1017-CST','Pendapatan Booking Sport Center','revenue',true,true),(1,'2-1020-CST','PPN Keluaran','liability',true,true);
+CREATE TABLE public.accounting_entries(
+ id serial PRIMARY KEY,entry_number text UNIQUE,journal_id int REFERENCES public.accounting_journals(id),date date,ref text,description text,status text,
+ entry_status text,source text,source_id int,total_debit numeric,total_credit numeric,company_id int,correlation_id text UNIQUE,created_by_id text,
+ governance_flags jsonb,source_schema text,source_module text,source_table text,ledger_source_type text,ledger_source_id text,posted_at timestamptz,
+ UNIQUE(company_id,source,source_id));
+CREATE TABLE public.accounting_entry_lines(
+ id serial PRIMARY KEY,entry_id int REFERENCES public.accounting_entries(id),account_id int REFERENCES public.chart_of_accounts(id),description text,
+ debit numeric,credit numeric,company_id int,source_module text,source_table text,source_id int);
+CREATE TABLE public.fleet_ledger_entries(id bigserial PRIMARY KEY,company_id int,ledger_date date,period text,source_type text,source_id int,
+ source_ref text,account_id int,account_code text,account_name text,account_type text,debit numeric,credit numeric,description text,created_by text);
+CREATE TABLE public.gl_tax_lines(id serial PRIMARY KEY,company_id int,accounting_entry_id int,tax_type text,rate numeric,base_amount numeric,
+ tax_amount numeric,direction text,period text,entity_type text,entity_id text,is_reported boolean);
+CREATE TABLE public.bank_mutations(id serial PRIMARY KEY);
+CREATE TABLE public.cg_qa_projection_switch(enabled boolean);INSERT INTO public.cg_qa_projection_switch VALUES(true);
+-- Same essential AFTER INSERT projection contract; deliberate suppression
+-- allows testing rollback when a ledger projection is missing.
+CREATE FUNCTION public.cg_qa_project() RETURNS trigger LANGUAGE plpgsql SET search_path=public,pg_catalog AS $$
+BEGIN
+ IF (SELECT enabled FROM public.cg_qa_projection_switch) THEN
+  INSERT INTO public.fleet_ledger_entries(company_id,ledger_date,period,source_type,source_id,source_ref,account_id,account_code,
+    account_name,account_type,debit,credit,description,created_by)
+    SELECT e.company_id,e.date,to_char(e.date,'YYYY-MM'),e.source,e.source_id,e.entry_number,c.id,c.code,c.name,c.type,
+    NEW.debit,NEW.credit,NEW.description,e.created_by_id FROM public.accounting_entries e,public.chart_of_accounts c
+    WHERE e.id=NEW.entry_id AND c.id=NEW.account_id;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER cg_qa_project AFTER INSERT ON public.accounting_entry_lines FOR EACH ROW EXECUTE FUNCTION public.cg_qa_project();
+ALTER TABLE public.financial_periods ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.accounting_period_locks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.financial_closings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.fleet_ledger_entries ENABLE ROW LEVEL SECURITY;
+-- Fixture grants only; real schema permission parity is an explicit separate gate.
+GRANT SELECT,INSERT,UPDATE ON sport_center.company_invoices,sport_center.company_invoice_items,sport_center.sport_bookings,
+ sport_center.corporate_invoice_number_registry,sport_center.accounting_journals,sport_center.accounting_journal_lines,
+ sport_center.tax_transactions,sport_center.accounting_period_locks TO sport_center_app;
+GRANT SELECT,UPDATE ON public.financial_periods,public.accounting_period_locks,public.financial_closings TO sport_center_app;
+GRANT SELECT ON public.accounting_journals,public.chart_of_accounts,public.cg_qa_projection_switch,sport_center.tax_settings TO sport_center_app;
+GRANT SELECT,INSERT,UPDATE ON public.accounting_entries,public.accounting_entry_lines,public.gl_tax_lines,public.fleet_ledger_entries TO sport_center_app;
+GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public,sport_center TO sport_center_app;
