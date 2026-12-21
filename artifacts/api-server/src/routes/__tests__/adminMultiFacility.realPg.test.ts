@@ -355,6 +355,51 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       .send({ paymentDate: "2026-12-08", paymentDateOnly: true });
   }
 
+  test.each(["posted", "reconciled", "draft"])(
+    "SC957: %s allocation rejects date PATCH and preserves all persisted evidence",
+    async (batchStatus) => {
+      const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+      const booking = await seedMembershipDateBooking(membership.id, "ISOLATED-SC-LOCKED-DATE");
+      const payment = await seedMembershipDateMirror(booking.id, membership.id, "2026-12-07", "fixture-locked");
+      const batch = (await pool.query(
+        "INSERT INTO sport_center.payment_settlement_batches (status) VALUES ($1) RETURNING id", [batchStatus],
+      )).rows[0];
+      await pool.query(
+        "INSERT INTO sport_center.payment_settlement_items (settlement_id,payment_id,item_status) VALUES ($1,$2,'active')",
+        [batch.id, payment.id],
+      );
+      const snapshot = async () => ({
+        booking: (await pool.query("SELECT * FROM sport_center.sport_bookings WHERE id=$1", [booking.id])).rows,
+        membership: (await pool.query("SELECT * FROM sport_center.sport_membership_payments WHERE id=$1", [membership.id])).rows,
+        payment: (await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [payment.id])).rows,
+        batch: (await pool.query("SELECT * FROM sport_center.payment_settlement_batches WHERE id=$1", [batch.id])).rows,
+        items: (await pool.query("SELECT * FROM sport_center.payment_settlement_items WHERE payment_id=$1", [payment.id])).rows,
+      });
+      const before = await snapshot();
+      const response = await correctMembershipDate(booking.id);
+      expect(response.status).toBe(423);
+      expect(response.body.code).toBe("RECONCILIATION_LOCKED");
+      expect(await snapshot()).toEqual(before);
+    },
+  );
+
+  test("SC957: settled payment rejects date PATCH with no allocation and no date writes", async () => {
+    const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    const booking = await seedMembershipDateBooking(membership.id, "ISOLATED-SC-SETTLED-DATE");
+    const payment = await seedMembershipDateMirror(booking.id, membership.id, "2026-12-07", "fixture-settled");
+    await pool.query("UPDATE sport_center.sport_payments SET settlement_status='settled' WHERE id=$1", [payment.id]);
+    const snapshot = async () => ({
+      booking: (await pool.query("SELECT * FROM sport_center.sport_bookings WHERE id=$1", [booking.id])).rows,
+      membership: (await pool.query("SELECT * FROM sport_center.sport_membership_payments WHERE id=$1", [membership.id])).rows,
+      payment: (await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1", [payment.id])).rows,
+    });
+    const before = await snapshot();
+    const response = await correctMembershipDate(booking.id);
+    expect(response.status).toBe(423);
+    expect(response.body.code).toBe("RECONCILIATION_LOCKED");
+    expect(await snapshot()).toEqual(before);
+  });
+
   test("date correction and resync identify only the linked renewal when a newer receipt exists", async () => {
     const first = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
     const renewal = await seedMembershipDateReceipt("2027-01-11", "2027-02-11", "2027-01-10");
