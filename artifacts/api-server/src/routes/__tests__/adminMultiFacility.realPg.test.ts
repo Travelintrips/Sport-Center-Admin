@@ -1,9 +1,9 @@
 import { jest, beforeAll, afterAll, beforeEach, describe, test, expect } from "@jest/globals";
 import { getTableConfig, PgDialect } from "drizzle-orm/pg-core";
-import { SQL } from "drizzle-orm";
+import { SQL, sql } from "drizzle-orm";
 import { readFileSync } from "node:fs";
 import {
-  pool, facilitiesTable, bookingsTable, bookingHistoryTable,
+  db, pool, facilitiesTable, bookingsTable, bookingHistoryTable,
   bookingGroupsTable, blockedSchedulesTable, paymentsTable,
   paymentAllocationsTable, companyInvoiceItemsTable, companyInvoicesTable,
   usersTable, rescheduleRequestsTable, auditLogsTable,
@@ -392,6 +392,126 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       expect(await snapshot()).toEqual(before);
     },
   );
+
+  test("SC957: restricted fixture role with RLS can correct dates but cannot finalize or touch unrelated receipts", async () => {
+    const role = "sc957_isolated_date_writer";
+    const m = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
+    const b = await seedMembershipDateBooking(m.id, "ISOLATED-SC-RLS-TARGET");
+    const p = await seedMembershipDateMirror(b.id, m.id, "2026-12-07", "fixture-rls");
+    const otherM = await seedMembershipDateReceipt("2026-12-12", "2027-01-12", "2026-12-07");
+    const otherB = await seedMembershipDateBooking(otherM.id, "ISOLATED-SC-RLS-OTHER");
+    const otherP = await seedMembershipDateMirror(otherB.id, otherM.id, "2026-12-07", "fixture-rls-other");
+    const bankKey = "SC-PAY-" + p.id;
+    const tables = ["sport_bookings", "sport_payments", "sport_membership_payments", "company_invoice_items",
+      "company_invoices", "payment_settlement_items", "payment_settlement_batches", "bank_mutations",
+      "bank_reconciliation_matches", "sport_facilities", "uat_qris_mdr_configs"];
+    const policy = "sc957_fixture";
+    const lifecycle = await pool.connect();
+    let roleCreated = false;
+    let restoreTransaction: (() => void) | undefined;
+    const snapshotOther = async () => ({
+      booking: (await pool.query("SELECT * FROM sport_center.sport_bookings WHERE id=$1",[otherB.id])).rows,
+      payment: (await pool.query("SELECT * FROM sport_center.sport_payments WHERE id=$1",[otherP.id])).rows,
+      membership: (await pool.query("SELECT * FROM sport_center.sport_membership_payments WHERE id=$1",[otherM.id])).rows,
+    });
+    const otherBefore = await snapshotOther();
+    try {
+      const identity = (await lifecycle.query("SELECT current_database() db, current_user actor")).rows[0];
+      expect(identity).toEqual({db:"multifacility_checkout_isolated",actor:"postgres"});
+      expect((await lifecycle.query("SELECT count(*)::int n FROM pg_roles WHERE rolname=$1",[role])).rows[0].n).toBe(0);
+      await lifecycle.query("BEGIN");
+      await lifecycle.query("CREATE ROLE sc957_isolated_date_writer NOLOGIN NOSUPERUSER NOBYPASSRLS");
+      await lifecycle.query("GRANT USAGE ON SCHEMA sport_center TO sc957_isolated_date_writer");
+      // All rows in this disposable database are synthetic. Keep read visibility
+      // across them so RLS cannot hide competing receipt or settlement evidence.
+      for (const table of tables) {
+        await lifecycle.query(`ALTER TABLE sport_center.${table} ENABLE ROW LEVEL SECURITY;
+          GRANT SELECT ON sport_center.${table} TO ${role};
+          CREATE POLICY ${policy}_read ON sport_center.${table} FOR SELECT TO ${role} USING (true)`);
+      }
+      for (const [table, cols, id] of [
+        ["sport_bookings","paid_at,updated_at", b.id],
+        ["sport_payments","paid_at,confirmed_at,updated_at",p.id],
+        ["sport_membership_payments","payment_date,confirmed_at,submitted_at,updated_at",m.id],
+      ]) {
+        const targetId = Number(id);
+        expect(Number.isSafeInteger(targetId)).toBe(true);
+        await lifecycle.query(`GRANT UPDATE (${cols}) ON sport_center.${table} TO ${role};
+          CREATE POLICY ${policy}_write ON sport_center.${table} FOR UPDATE TO ${role}
+          USING (id=${targetId}) WITH CHECK (id=${targetId})`);
+      }
+      const safeBank = `mutation_key='${bankKey}' AND status IN ('unmatched','need_review','auto_matched','duplicate_need_review')
+        AND accounting_posted=false AND journal_id IS NULL`;
+      const safeCandidate = `status='candidate' AND mutation_id IN (SELECT id FROM sport_center.bank_mutations WHERE mutation_key='${bankKey}')`;
+      await lifecycle.query(`GRANT INSERT,UPDATE ON sport_center.bank_mutations TO ${role};
+        CREATE POLICY ${policy}_insert ON sport_center.bank_mutations FOR INSERT TO ${role} WITH CHECK (${safeBank});
+        CREATE POLICY ${policy}_write ON sport_center.bank_mutations FOR UPDATE TO ${role} USING (${safeBank}) WITH CHECK (${safeBank});
+        GRANT INSERT,DELETE ON sport_center.bank_reconciliation_matches TO ${role};
+        CREATE POLICY ${policy}_insert ON sport_center.bank_reconciliation_matches FOR INSERT TO ${role} WITH CHECK (${safeCandidate});
+        CREATE POLICY ${policy}_delete ON sport_center.bank_reconciliation_matches FOR DELETE TO ${role} USING (${safeCandidate})`);
+      for (const name of ["bank_mutations","bank_reconciliation_matches"]) {
+        const sequence = (await lifecycle.query("SELECT pg_get_serial_sequence($1,'id') AS seq",["sport_center."+name])).rows[0].seq;
+        if (sequence) await lifecycle.query(`GRANT USAGE ON SEQUENCE ${sequence} TO ${role}`);
+      }
+      await lifecycle.query("COMMIT");
+      roleCreated = true;
+
+      const original = db.transaction.bind(db);
+      let roleCheckCount = 0;
+      // Apply the restricted role to the exact Drizzle transaction used by the
+      // HTTP route. Outer readback/audit remains fixture-admin; no live role is altered.
+      const transactionSpy = jest.spyOn(db, "transaction").mockImplementation(((callback: any, config: any) =>
+        original(async (tx) => {
+          await tx.execute(sql.raw("SET LOCAL ROLE sc957_isolated_date_writer"));
+          const result = await tx.execute(sql`SELECT current_user AS actor, current_setting('row_security') AS rls`);
+          expect(result.rows[0]).toMatchObject({actor:role,rls:"on"});
+          roleCheckCount++;
+          return callback(tx);
+        }, config)) as typeof db.transaction);
+      restoreTransaction = () => transactionSpy.mockRestore();
+      const corrected = await correctMembershipDate(b.id);
+      expect(corrected.status).toBe(200);
+      expect(corrected.body.dateCorrectionReconciliation).toBe("completed");
+      expect(roleCheckCount).toBeGreaterThan(0);
+      expect(await snapshotOther()).toEqual(otherBefore);
+      const bank = (await pool.query("SELECT id,accounting_posted,journal_id FROM sport_center.bank_mutations WHERE mutation_key=$1",[bankKey])).rows[0];
+      expect(bank).toMatchObject({accounting_posted:false,journal_id:null});
+      const posted = (await pool.query("INSERT INTO sport_center.payment_settlement_batches(status) VALUES ('posted') RETURNING id")).rows[0];
+      await pool.query("INSERT INTO sport_center.payment_settlement_items(settlement_id,payment_id,item_status) VALUES ($1,$2,'active')",[posted.id,p.id]);
+      const locked = await correctMembershipDate(b.id);
+      expect(locked.status).toBe(423);
+      expect(locked.body.code).toBe("RECONCILIATION_LOCKED");
+      restoreTransaction();
+      restoreTransaction = undefined;
+
+      await lifecycle.query("BEGIN");
+      await lifecycle.query("SET LOCAL ROLE sc957_isolated_date_writer");
+      expect((await lifecycle.query("UPDATE sport_center.sport_payments SET paid_at=now() WHERE id=$1",[otherP.id])).rowCount).toBe(0);
+      for (const [statement,params] of [
+        ["UPDATE sport_center.bank_mutations SET status='approved' WHERE id=$1",[bank.id]],
+        ["UPDATE sport_center.sport_payments SET settlement_status='settled' WHERE id=$1",[p.id]],
+        ["UPDATE sport_center.payment_settlement_batches SET status='reconciled' WHERE id=$1",[posted.id]],
+      ] as const) {
+        await lifecycle.query("SAVEPOINT denied");
+        await expect(lifecycle.query(statement,[...params])).rejects.toMatchObject({code:"42501"});
+        await lifecycle.query("ROLLBACK TO SAVEPOINT denied");
+        await lifecycle.query("RELEASE SAVEPOINT denied");
+      }
+      await lifecycle.query("ROLLBACK");
+      expect(await snapshotOther()).toEqual(otherBefore);
+    } finally {
+      restoreTransaction?.();
+      await lifecycle.query("ROLLBACK").catch(()=>{});
+      if (roleCreated) {
+        for (const table of tables) for (const suffix of ["read","write","insert","delete"]) {
+          await lifecycle.query(`DROP POLICY IF EXISTS ${policy}_${suffix} ON sport_center.${table}`);
+        }
+        await lifecycle.query("DROP OWNED BY sc957_isolated_date_writer; DROP ROLE sc957_isolated_date_writer");
+      }
+      lifecycle.release();
+    }
+    expect((await pool.query("SELECT count(*)::int n FROM pg_roles WHERE rolname=$1",[role])).rows[0].n).toBe(0);
+  });
 
   test("SC957: absent optional UAT MDR table allows review-only QRIS correction", async () => {
     const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
