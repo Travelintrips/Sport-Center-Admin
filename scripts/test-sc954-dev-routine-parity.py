@@ -2,6 +2,7 @@
 """Local-only DEV routine parity probe. No live rows, DDL, or grants."""
 import argparse
 import base64
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,15 @@ from urllib.parse import parse_qs, unquote, urlsplit
 REPO = "Travelintrips/Sport-Center-Admin"
 SERVICE = "sc-pr905-dev-staging.service"
 DATABASE = "sc954_schedule_isolated"
+# Exact reviewed CST-DEV post-PR955 routine fingerprints (pg_get_functiondef text).
+DEV_PROJECT = "xssrfshdrtdfupgqwfdw"
+POST_PATCH_SHA256 = {
+    "create_payment_settlement_batch": "e4b1d1cf4105df08a9458cda226f374855ef6aea0c83e07277d1e8d5d2dd95c0",
+    "create_payment_settlement_batch_legacy": "26c871d5c1df30d327e096555e647cd947deb1b854a96aaebfa3e236fa6de81c",
+    "create_payment_settlement_supplemental_batch": "d6c5524da64393bf51600e6a1ac8c7959ba9b23435b2392a2e8bf778945aae30",
+    "resolve_and_persist_payment_metadata": "e41267c049fb0b0f1b8e03b4e418bd9d1032bc3e7848cc274f85657d3b71317f",
+    "sync_membership_payment_to_canonical": "0a5dea95b32c2b1d7e11ef55a2348113041f0381ae36ed56bf27ac1e6549af91",
+}
 FILES = (
     "test-membership-date-preserve-capture-954.sql",
     "patch-settlement-schedule-provenance-954.sql",
@@ -45,8 +55,10 @@ def fetch(revision, directory):
         (directory / name).write_bytes(base64.b64decode(data))
 
 
-def export_definitions(project, directory):
+def export_definitions(project, directory, post_patch=False):
     import psycopg
+    if post_patch and project != DEV_PROJECT:
+        raise RuntimeError("DEV_PROJECT_MISMATCH")
     pid = subprocess.check_output(
         ["systemctl", "show", SERVICE, "-p", "MainPID", "--value"], text=True
     ).strip()
@@ -69,8 +81,12 @@ def export_definitions(project, directory):
     sslmode = query.get("sslmode", ["require"])[0]
     if sslmode not in ("require", "verify-ca", "verify-full"):
         raise RuntimeError("TLS_REQUIRED")
+    if post_patch and sslmode != "verify-full":
+        raise RuntimeError("VERIFIED_TLS_REQUIRED")
     with psycopg.connect(url, sslmode=sslmode, connect_timeout=10) as conn:
         conn.read_only = True
+        if post_patch:
+            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         with conn.cursor() as cur:
             cur.execute("SHOW transaction_read_only")
             if cur.fetchone()[0] != "on":
@@ -85,15 +101,41 @@ def export_definitions(project, directory):
                     result = cur.fetchall()
                     if len(result) != 1:
                         raise RuntimeError("ROUTINE_MISSING_OR_OVERLOADED:" + name)
+                    definition = result[0][0]
+                    if post_patch and name in POST_PATCH_SHA256:
+                        if hashlib.sha256(definition.encode("utf-8")).hexdigest() != POST_PATCH_SHA256[name]:
+                            raise RuntimeError("POST_PATCH_FINGERPRINT_MISMATCH:" + name)
                     (directory / f".sc954-live-{name}.sql").write_text(
-                        result[0][0].rstrip().rstrip(";") + ";\n"
+                        definition.rstrip().rstrip(";") + ";\n"
                     )
         conn.rollback()
     print("DEV_DEFINITION_EXPORT_READONLY=PASS", flush=True)
+    if post_patch:
+        print("SC954_POST_PATCH_FINGERPRINTS=PASS", flush=True)
 
 
-def build_fixture(directory):
+def omit_patch_application(sql, setting, patch):
+    # Omit exactly one local-only patch invocation and its adjacent prepatch
+    # fingerprint setting. Never replace or rewrite any exported routine.
+    start = "SELECT set_config('sport_center." + setting + "',"
+    end = r"\ir " + patch + "\n"
+    if sql.count(start) != 1 or sql.count(end) != 1:
+        raise RuntimeError("POST_PATCH_ANCHOR_MISMATCH")
+    begin = sql.index(start)
+    finish = sql.index(end, begin) + len(end)
+    block = sql[begin:finish]
+    if block.count(r"\ir ") != 1 or block.count("SELECT set_config(") != 1:
+        raise RuntimeError("POST_PATCH_BLOCK_MISMATCH")
+    return sql[:begin] + sql[finish:]
+
+
+def build_fixture(directory, post_patch=False):
     sql = (directory / FILES[0]).read_text()
+    if post_patch:
+        sql = omit_patch_application(sql, "reviewed_schedule_resolver_md5", FILES[1])
+        sql = omit_patch_application(sql, "reviewed_membership_mirror_md5", FILES[2])
+        addon = directory / FILES[4]
+        addon.write_text(omit_patch_application(addon.read_text(), "reviewed_settlement_worker_md5", FILES[3]))
     # Match the live text columns at fixture creation, before any trigger depends on them.
     if sql.count("expected_settlement_date date,") != 2:
         raise RuntimeError("FIXTURE_SETTLEMENT_DATE_TYPE_ANCHOR_MISMATCH")
@@ -143,13 +185,13 @@ CREATE TRIGGER trg_sync_membership_payment_to_canonical AFTER INSERT OR UPDATE O
     (directory / "fixture.sql").write_text(sql)
 
 
-def run(revision, project):
+def run(revision, project, post_patch=False):
     with tempfile.TemporaryDirectory(prefix="sc954-parity-") as tmp:
         directory = Path(tmp)
         os.chmod(directory, 0o700)
         fetch(revision, directory)
-        export_definitions(project, directory)
-        build_fixture(directory)
+        export_definitions(project, directory, post_patch)
+        build_fixture(directory, post_patch)
         name = "sc954-isolated-" + uuid.uuid4().hex[:12]
         try:
             subprocess.run(
@@ -174,6 +216,8 @@ def run(revision, project):
                     args += ["-v", "sc954_qris_small=1"]
                 subprocess.run(args + ["-f", "/qa/fixture.sql"], check=True)
             print("SC954_DEV_ROUTINE_PARITY=PASS", flush=True)
+            if post_patch:
+                print("SC954_POST_PATCH_ROUTINE_PARITY=PASS", flush=True)
         finally:
             subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, check=False)
@@ -183,11 +227,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--revision", required=True)
     parser.add_argument("--project", required=True)
+    parser.add_argument("--post-patch", action="store_true", help="Verify already-installed CST-DEV PR955 routines without reapplying patches")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-f0-9]{40}", args.revision) or not re.fullmatch(r"[a-z0-9]{20}", args.project):
         parser.error("Exact Git revision and DEV project reference required")
     try:
-        run(args.revision, args.project)
+        run(args.revision, args.project, args.post_patch)
     except Exception as error:
         # Never print credential-bearing exception strings.
         print("SC954_DEV_ROUTINE_PARITY=NOT_VERIFIED")
