@@ -1766,7 +1766,7 @@ suite(
             const id = await matrixCheckout(s, false, actor === "AdminLapangan");
             const receipt = await payment(id);
             expect(receipt.status).toBe("pending");
-            if (actor === "Admin") {
+            if (actor === "Admin" || actor === "AdminLapangan") {
               // Upload returns before its real asynchronous OCR write commits.
               // Establish the complete receipt baseline before testing that
               // cancellation itself cannot mutate any booking/payment data.
