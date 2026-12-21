@@ -1,0 +1,68 @@
+      // New tests only: map the validated QA slots to isolated route fixture aliases,
+      // never real device PIN/UID/card values or the normal operational pool in PROD.
+      test.each(["ADMIN_PIN","LAPANGAN_PIN","MANDIRI_PIN","ADMIN_VIS","LAPANGAN_VIS","MANDIRI_VIS"])("SC956_QA_CORRELATION %s", async flow => {
+        const qaModule = "../../devQa/x904Mapping/observedQaMapping.mjs";
+        const bridgeModule = "../../devQa/x904Mapping/qaBookingCorrelation.mjs";
+        const { createObservedQaService } = await import(qaModule);
+        const { createQaBookingCorrelation } = await import(bridgeModule);
+        const kind=flow.endsWith("PIN")?"PIN":"VIS";
+        const variant=variants[kind==="PIN"?0:1];
+        const source=flow.startsWith("MANDIRI")?"gym_public_guest":"admin";
+        const qaSlots=["QA-X904-PIN","QA-X904-VIS"];
+        const timestamp=new Date(Date.now()-1000).toISOString();
+        // Explicitly synthetic evidence for route test; actual enrollment mapping PASS
+        // from the separate read-only observation is not replayed as fresh authorization.
+        const evidence={
+          owner:{designatedBoth:true,dedicatedVisInCustody:true},
+          local:{mtimeUtc:timestamp,unchanged:true,deviceReadsInitiated:0,deviceCommands:0,count:2,unique:2,complete:2,group1:0,group2:2,slots:qaSlots.map(slot=>({slot,matches:1,group2:1}))},
+          registry:{observed_at:timestamp,read_only:true,isolation:"repeatable read",fail_on_filtered_rls:true,whole_roster_match:true,fresh:true,n:2,user_count:2,complete_n:2,distinct_n:2,g1:0,g2:2,qa_slots:qaSlots.map(slot=>({slot,snapshot_matches:1,group2_role0_enabled:true,lan_exact_current:true,registry_exact:1,registry_total:1,grants_history:0,member_mapping:0,membership_name:0,pending_commands:0,customer_accounts:0,booking_name_history:0,duplicate_uid_or_label:0,vis_reservation_history:0,operational_pool_conflicts:0}))}
+        };
+        const selector=createObservedQaService({scope:"DEV_QA_OBSERVED_READONLY",workerMode:"disabled",physicalMode:"disabled",evidence});
+        const {rows:[guard]}=await pool.query("SELECT current_database() AS db");
+        expect(guard.db).toBe("pin700_pipeline_isolated");
+        await pool.query("CREATE SCHEMA IF NOT EXISTS qa_booking_correlation_fixture; CREATE TABLE IF NOT EXISTS qa_booking_correlation_fixture.links(case_ref text PRIMARY KEY,booking_id integer NOT NULL,flow text NOT NULL,kind text NOT NULL,slot text NOT NULL,opaque_ref text NOT NULL); TRUNCATE qa_booking_correlation_fixture.links");
+        const bridge=createQaBookingCorrelation({scope:"DISPOSABLE_QA_BOOKING_FIXTURE",selector,workerMode:"disabled",physicalMode:"disabled",
+          fixtureCheckout:async ({slot}: {slot:string}) => {
+            expect(slot).toBe("QA-X904-"+kind);
+            if(flow.startsWith("LAPANGAN")){
+              const login=await request.post("/api/auth/login").send({email:"field-admin@isolated.invalid",password:"IsolatedFieldAdmin-905-Only"});
+              expect(login.status).toBe(200); expect(login.body.user.role).toBe("admin_booking"); matrixAdminToken=String(login.body.token);
+            }
+            let res:any;
+            if(source==="admin"){
+              res=await request.post("/api/bookings").set("Authorization","Bearer "+matrixAdminToken).send({
+                customerName:kind==="PIN"?variant.name:"MATRIX ADMIN VIS GUEST",customerPhone:"628111222333",customerId:null,facilityId:6,bookingDate:matrixDay,startTime:"08:00",durationHours:1,numberOfPeople:1,source:"admin",payerType:"personal",adminPaymentChoice:"unpaid",x904IdentityType:variant.identity,x904IdentityValue:kind==="PIN"?variant.pin:"VIS001",...(kind==="VIS"?{x904VisitorName:"MATRIX ADMIN VIS GUEST"}:{})
+              });
+              expect(res.status).toBe(201);
+              const uploaded=await request.post("/api/payments").set("Authorization","Bearer "+adminToken).send({bookingId:res.body.id,amount:30000,proofUrl:"https://isolated.invalid/payment-proof.jpeg",paymentMethod:"QRIS",paymentProvider:"mandiri_direct"});
+              expect(uploaded.status).toBe(201);
+            }else{
+              res=await submit(true,matrixDay,kind==="PIN"?variant.name:"MATRIX PUBLIC VIS GUEST",kind==="PIN"?variant.pin:"",false);
+              expect(res.status).toBe(201);
+            }
+            const id=Number(res.body.id);
+            expect((await matrixBooking(id)).source).toBe(source);
+            expect(await commands()).toHaveLength(0);
+            await matrixConfirm(id);
+            expect((await payment(id)).status).toBe("confirmed");
+            const g=await grant(id);
+            expect(g.identity_type).toBe(variant.identity);
+            expect(g.user_pin).toBe(variant.pin);
+            expect(g.device_uid).toBe(variant.uid);
+            expect(g.access_state).toBe("pending");
+            expect(await commands()).toHaveLength(0);
+            return id;
+          },
+          fixtureRecord:async (m:any)=>{await pool.query("INSERT INTO qa_booking_correlation_fixture.links(case_ref,booking_id,flow,kind,slot,opaque_ref) VALUES($1,$2,$3,$4,$5,$6)",[m.caseRef,m.bookingId,m.flow,m.kind,m.slot,m.identityRef]);}
+        });
+        const input={flow,kind,caseRef:"QA_MAPPING_CASE:"+randomUUID()};
+        const result=await bridge.checkout(input);
+        expect(result.status).toBe(201);
+        expect(result.physicalCommandsEnabled).toBe(false);
+        expect((await pool.query("SELECT booking_id,flow,kind,slot FROM qa_booking_correlation_fixture.links WHERE case_ref=$1",[input.caseRef])).rows[0]).toEqual({booking_id:result.bookingId,flow,kind,slot:"QA-X904-"+kind});
+        expect(await bridge.checkout(input)).toMatchObject({status:409,code:"QA_CASE_ALREADY_USED"});
+        expect(await counts()).toEqual({bookings:1,payments:1,grants:1});
+        expect(await commands()).toHaveLength(0);
+        console.log("SC956_QA_CORRELATION_PASS "+flow);
+      }, 90000);
+
