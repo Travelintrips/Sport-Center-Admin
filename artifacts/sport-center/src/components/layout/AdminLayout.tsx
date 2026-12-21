@@ -99,6 +99,7 @@ const NAV_GROUPS = [
       { href: "/admin/company-verifications", label: "Verifikasi Karyawan", icon: ShieldCheck },
       { href: "/admin/company-billing", label: "Tagihan Perusahaan", icon: Building2 },
       { href: "/admin/memberships", label: "Member Gym", icon: Dumbbell },
+      { href: "/admin/corporate-gym", label: "GYM Corporate Membership", icon: Building2 },
       { href: "/admin/gym-x904", label: "Absensi Gym X904", icon: Fingerprint },
       { href: "/admin/ap-members", label: "Member AP", icon: Plane },
       { href: "/admin/promos", label: "Promo", icon: Tag },
@@ -350,6 +351,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
                 <div className="space-y-0.5">
                   {group.items.filter((item) =>
                     (!bookingQa || !["/admin/data-connections", "/admin/paylabs"].includes(item.href)) &&
+                    (item.href !== "/admin/corporate-gym" || (import.meta.env.VITE_GYM_CORPORATE_DRAFT_ENABLED === "true" && ["owner","super_admin","admin"].includes(String(user?.role)))) &&
                     (item.href !== "/admin/user-roles" || String(user?.role) === "owner" || user?.role === "super_admin") &&
                     (item.href !== "/admin/release-approval" || (releaseApprovalSession?.eligible === true && isReleaseApprovalDevHost))
                   ).map((item) => {
