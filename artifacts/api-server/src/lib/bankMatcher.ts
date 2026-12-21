@@ -1116,175 +1116,131 @@ export async function runMatching(mutationIds?: number[], executor: MatchingDb =
   }
 }
 
-async function _runMatchingImpl(mutationIds: number[] | undefined, executor: MatchingDb): Promise<{
-  processed: number;
-  autoMatched: number;
-  needsReview: number;
-  unmatched: number;
-  duplicates: number;
-}> {
-  let mutations: BankMutation[];
+type MatchingOutcome = "autoMatched" | "needsReview" | "unmatched" | "duplicates" | "skipped";
 
-  if (mutationIds?.length) {
-    mutations = await executor
-      .select()
-      .from(bankMutationsTable)
-      .where(
-        and(
-          inArray(bankMutationsTable.id, mutationIds),
-          // Jangan proses ulang approved/rejected meskipun ID disuplai secara eksplisit
-          notInArray(bankMutationsTable.status, ["approved", "rejected"] as any[])
-        )
-      );
-  } else {
-    mutations = await executor
-      .select()
-      .from(bankMutationsTable)
-      .where(
-        // Global run: proses semua pending termasuk auto_matched agar bisa refresh jika booking berubah
-        // TIDAK proses approved/rejected — status final
-        notInArray(bankMutationsTable.status, ["approved", "rejected"] as any[])
-      );
-  }
+// The in-memory flag is only an optimization. The database row lock and
+// transaction below are the authority for cross-process matcher finality.
+async function matchOneMutation(id: number, executor: MatchingDb): Promise<MatchingOutcome> {
+  const [mutation] = await executor.select().from(bankMutationsTable)
+    .where(eq(bankMutationsTable.id, id)).for("update");
+  if (!mutation || ["matched", "approved", "rejected"].includes(String(mutation.status)) ||
+      mutation.accountingPosted || mutation.journalId != null || mutation.approvedAt != null) return "skipped";
 
-  // Deteksi duplikat — gabungkan batch saat ini + record DB yang sudah ada dengan key yang sama
-  const batchKeys = [...new Set(mutations.map((m) => m.mutationKey))];
-  const existingWithSameKey = batchKeys.length
-    ? await executor
-        .select({ id: bankMutationsTable.id, mutationKey: bankMutationsTable.mutationKey })
-        .from(bankMutationsTable)
-        .where(
-          and(
-            inArray(bankMutationsTable.mutationKey, batchKeys),
-            // Sertakan semua status kecuali rejected (rejected sudah dikonfirmasi tidak valid)
-            notInArray(bankMutationsTable.status, ["rejected"] as any[])
-          )
-        )
-    : [];
+  // Approval evidence can exist before the parent status has been updated.
+  // Lock existing matches in a stable order, and never replace approved rows.
+  const matches = await executor.select({
+    id: bankReconciliationMatchesTable.id, status: bankReconciliationMatchesTable.status,
+  }).from(bankReconciliationMatchesTable)
+    .where(eq(bankReconciliationMatchesTable.mutationId, id))
+    .orderBy(bankReconciliationMatchesTable.id).for("update");
+  if (matches.some(match => match.status === "approved")) return "skipped";
 
-  // keyCount: per mutation_key → daftar semua ID (batch + existing DB)
-  const keyCount = new Map<string, number[]>();
-  for (const m of existingWithSameKey) {
-    const arr = keyCount.get(m.mutationKey) ?? [];
-    if (!arr.includes(m.id)) arr.push(m.id);
-    keyCount.set(m.mutationKey, arr);
-  }
-  // Pastikan mutasi dalam batch juga masuk
-  for (const m of mutations) {
-    const arr = keyCount.get(m.mutationKey) ?? [];
-    if (!arr.includes(m.id)) arr.push(m.id);
-    keyCount.set(m.mutationKey, arr);
-  }
-
-  let autoMatched = 0;
-  let needsReview = 0;
-  let unmatched = 0;
-  let duplicates = 0;
-
-  for (const mutation of mutations) {
-    const sameKey = keyCount.get(mutation.mutationKey) ?? [];
-
-    // Tandai duplikat — mutation_key yang sama lebih dari satu
-    if (sameKey.length > 1) {
-      await executor
-        .update(bankMutationsTable)
-        .set({ status: "duplicate_need_review" as any, updatedAt: new Date() })
-        .where(eq(bankMutationsTable.id, mutation.id));
-      duplicates++;
-      continue;
-    }
-
-    // Replace only the active, unevaluated candidates. Keep rejected rows as
-    // immutable history; they must not block a fresh candidate on rerun.
-    await executor
-      .delete(bankReconciliationMatchesTable)
+  // Revalidate at the write boundary, including newly inserted approved evidence.
+  // Throwing rolls back candidate deletion/insertion in the same transaction.
+  async function writeStatus(values: Partial<typeof bankMutationsTable.$inferInsert>) {
+    const updated = await executor.update(bankMutationsTable).set(values)
       .where(and(
-        eq(bankReconciliationMatchesTable.mutationId, mutation.id),
-        inArray(bankReconciliationMatchesTable.status, REPLACEABLE_MATCH_STATUSES),
-      ));
-
-    const candidates = await computeMatchesForMutation(mutation, executor);
-
-    if (!candidates.length) {
-      await executor
-        .update(bankMutationsTable)
-        .set({ status: "unmatched" as any, updatedAt: new Date() })
-        .where(eq(bankMutationsTable.id, mutation.id));
-      unmatched++;
-      continue;
-    }
-
-    // Simpan semua kandidat
-    await executor.insert(bankReconciliationMatchesTable).values(
-      candidates.map((c) => ({
-        mutationId: mutation.id,
-        candidateType: c.candidateType as any,
-        candidateId: c.candidateId,
-        matchScore: c.score,
-        matchReason: c.reason.join("; "),
-        amountMatch: c.amountMatch,
-        dateMatch: c.dateMatch,
-        nameMatch: c.nameMatch,
-        orderIdMatch: c.orderIdMatch,
-        proofMatch: c.proofMatch,
-        statusValidMatch: c.statusValidMatch,
-        toleranceUsed: c.toleranceUsed,
-        status: "candidate" as const,
-        // Simpan group metadata di note field sebagai JSON
-        note: c.isGroupPayment
-          ? JSON.stringify({
-              isGroupPayment: true,
-              groupRef: c.groupRef,
-              groupBookingCount: c.groupBookingCount,
-              groupTotalAmount: c.groupTotalAmount,
-            })
-          : null,
-      }))
-    );
-
-    const best = candidates[0]!;
-
-    if (best.score >= 80 && !best.hardReview) {
-      // Auto matched — skor tinggi, sistem yakin tapi admin belum approve
-      await executor
-        .update(bankMutationsTable)
-        .set({
-          status: "auto_matched" as any,
-          matchedPaymentId: best.candidateType === "payment" ? best.candidateId : null,
-          matchedOrderId: best.candidateType === "order" ? best.candidateId : null,
-          updatedAt: new Date(),
-        })
-        .where(eq(bankMutationsTable.id, mutation.id));
-      autoMatched++;
-    } else if (best.score >= 50 || best.hardReview) {
-      // Need review — ada kandidat tapi skor tidak cukup tinggi
-      await executor
-        .update(bankMutationsTable)
-        .set({
-          status: "need_review" as any,
-          matchedPaymentId: best.candidateType === "payment" ? best.candidateId : null,
-          matchedOrderId: best.candidateType === "order" ? best.candidateId : null,
-          updatedAt: new Date(),
-        })
-        .where(eq(bankMutationsTable.id, mutation.id));
-      needsReview++;
-    } else {
-      // Skor terlalu rendah — tetap unmatched meski ada kandidat
-      await executor
-        .update(bankMutationsTable)
-        .set({ status: "unmatched" as any, updatedAt: new Date() })
-        .where(eq(bankMutationsTable.id, mutation.id));
-      unmatched++;
-    }
+        eq(bankMutationsTable.id, id),
+        sql`${bankMutationsTable.status}::text NOT IN ('matched', 'approved', 'rejected')`,
+        sql`NOT COALESCE(${bankMutationsTable.accountingPosted}, false)`,
+        sql`${bankMutationsTable.journalId} IS NULL`,
+        sql`${bankMutationsTable.approvedAt} IS NULL`,
+        sql`NOT EXISTS (SELECT 1 FROM sport_center.bank_reconciliation_matches AS sc958_match
+          WHERE sc958_match.mutation_id = ${id} AND sc958_match.status = 'approved')`,
+      )).returning({id: bankMutationsTable.id});
+    if (updated.length !== 1) throw new Error("MATCHER_FINALITY_CHANGED");
   }
 
-  return {
-    processed: mutations.length,
-    autoMatched,
-    needsReview,
-    unmatched,
-    duplicates,
-  };
+  const sameKey = await executor.select({id: bankMutationsTable.id})
+    .from(bankMutationsTable)
+    .where(and(eq(bankMutationsTable.mutationKey, mutation.mutationKey),
+      notInArray(bankMutationsTable.status, ["rejected"] as any[]))).limit(2);
+  if (sameKey.length > 1) {
+    await writeStatus({status: "duplicate_need_review" as any, updatedAt: new Date()});
+    return "duplicates";
+  }
+
+  await executor.delete(bankReconciliationMatchesTable)
+    .where(and(eq(bankReconciliationMatchesTable.mutationId, id),
+      inArray(bankReconciliationMatchesTable.status, REPLACEABLE_MATCH_STATUSES)));
+
+  const candidates = await computeMatchesForMutation(mutation, executor);
+  if (!candidates.length) {
+    await writeStatus({status: "unmatched" as any, updatedAt: new Date()});
+    return "unmatched";
+  }
+
+  await executor.insert(bankReconciliationMatchesTable).values(
+    candidates.map((c) => ({
+      mutationId: id,
+      candidateType: c.candidateType as any,
+      candidateId: c.candidateId,
+      matchScore: c.score,
+      matchReason: c.reason.join("; "),
+      amountMatch: c.amountMatch,
+      dateMatch: c.dateMatch,
+      nameMatch: c.nameMatch,
+      orderIdMatch: c.orderIdMatch,
+      proofMatch: c.proofMatch,
+      statusValidMatch: c.statusValidMatch,
+      toleranceUsed: c.toleranceUsed,
+      status: "candidate" as const,
+      note: c.isGroupPayment ? JSON.stringify({
+        isGroupPayment: true,
+        groupRef: c.groupRef,
+        groupBookingCount: c.groupBookingCount,
+        groupTotalAmount: c.groupTotalAmount,
+      }) : null,
+    })),
+  );
+  const best = candidates[0]!;
+  if (best.score >= 80 && !best.hardReview) {
+    await writeStatus({
+      status: "auto_matched" as any,
+      matchedPaymentId: best.candidateType === "payment" ? best.candidateId : null,
+      matchedOrderId: best.candidateType === "order" ? best.candidateId : null,
+      updatedAt: new Date(),
+    });
+    return "autoMatched";
+  }
+  if (best.score >= 50 || best.hardReview) {
+    await writeStatus({
+      status: "need_review" as any,
+      matchedPaymentId: best.candidateType === "payment" ? best.candidateId : null,
+      matchedOrderId: best.candidateType === "order" ? best.candidateId : null,
+      updatedAt: new Date(),
+    });
+    return "needsReview";
+  }
+  await writeStatus({status: "unmatched" as any, updatedAt: new Date()});
+  return "unmatched";
+}
+
+async function _runMatchingImpl(mutationIds: number[] | undefined, executor: MatchingDb) {
+  const ids = await executor.select({id: bankMutationsTable.id}).from(bankMutationsTable)
+    .where(mutationIds?.length
+      ? and(inArray(bankMutationsTable.id, mutationIds),
+          notInArray(bankMutationsTable.status, ["approved", "rejected"] as any[]))
+      : notInArray(bankMutationsTable.status, ["approved", "rejected"] as any[]))
+    .orderBy(bankMutationsTable.id);
+  // An atomic date correction must not report reconciliation success for
+  // missing/final evidence. Standalone bulk matching simply skips it.
+  if (executor !== db && mutationIds?.length && ids.length !== new Set(mutationIds).size) {
+    throw new Error("MATCHER_FINALITY_CHANGED");
+  }
+  const result = {processed: 0, autoMatched: 0, needsReview: 0, unmatched: 0, duplicates: 0};
+  for (const {id} of ids) {
+    const outcome = executor === db
+      ? await db.transaction(tx => matchOneMutation(id, tx))
+      : await matchOneMutation(id, executor);
+    if (outcome === "skipped") {
+      if (executor !== db) throw new Error("MATCHER_FINALITY_CHANGED");
+      continue;
+    }
+    result[outcome]++;
+    result.processed++;
+  }
+  return result;
 }
 
 // ── Test case helpers (untuk validasi logika) ─────────────────────────────────
