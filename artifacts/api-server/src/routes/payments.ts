@@ -93,11 +93,20 @@ async function reserveVisitorCardAfterPaymentConfirmation(
       WHERE booking_id=${Number(booking.id)} AND payment_id=${Number(payment.id)}
         AND device_serial='TDBD234200545' AND identity_type='pin' LIMIT 1`);
     if (recoveredPin.rows.length) return null;
-    const allocated = await reserveVisAfterAdminPaymentConfirmation({
+    const reservationInput = {
       orderNumber: String(booking.orderNumber),
       paymentId: Number(payment.id),
       confirmedBy: adminEmail || "ADMIN",
-    });
+    };
+    // Retry only a transient reservation failure. The reservation service
+    // revalidates payment, identity and custody under its transaction locks.
+    // Business conflicts (including exhausted inventory) remain fail-closed.
+    const allocated = await reserveVisAfterAdminPaymentConfirmation(reservationInput)
+      .catch(async (error: unknown) => {
+        if (!(error instanceof VisReservationError) ||
+            error.code !== "vis_reservation_failed") throw error;
+        return reserveVisAfterAdminPaymentConfirmation(reservationInput);
+      });
     if (allocated.newReservation) {
       await logAudit({
         action: "gym_guest_vis_card_auto_reserved",

@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { blocksAdminVisReturnSql } from "../services/x904AdminVisCustody";
 import {
   db,
   bookingsTable,
@@ -223,14 +224,14 @@ router.get("/admin/wa-bookings/:orderNumber/detail", adminMiddleware, async (req
   // Only direct Admin Lapangan Gym bookings: show the already-linked PIN/VIS
   // entitlement, not a synthetic payment/booking. Read-only operator status.
   let adminGymAccess: null | {
-    accessId: number; identityType: string; identityLabel: string;
+    accessId: number; grantRevision: string; identityType: string; identityLabel: string;
     userPin: string; verificationState: string; accessState: string;
     paymentStatus: string | null; activatedAt: string | null; expiresAt: string | null;
     cardState: string | null; currentMachineGroup: number | null;
     latestCommand: string | null; readBackConfirmed: boolean; returnReady: boolean;
   } = null;
   if (booking.source === "admin" && facility && (facility.bookingMode === "walk_in" || /gym|fitness/i.test(String(facility.name ?? "") + " " + String(facility.category ?? "")))) {
-    const grants = await db.execute(sql`SELECT a.access_id,a.identity_type,a.identity_label,a.user_pin,
+    const grants = await db.execute(sql`SELECT a.access_id,a.xmin::text AS grant_revision,a.identity_type,a.identity_label,a.user_pin,
         a.verification_state,a.access_state,a.activated_at,a.expires_at,
         p.status::text AS payment_status
       FROM sport_center.x904_nonmember_daily_access a
@@ -278,7 +279,9 @@ router.get("/admin/wa-bookings/:orderNumber/detail", adminMiddleware, async (req
             EXISTS(SELECT 1 FROM sport_center.x904_nonmember_daily_access a
               WHERE a.device_serial='TDBD234200545' AND a.user_pin=${String(grant.user_pin)}
                 AND a.access_id<>${Number(grant.access_id)}
-                AND a.access_state IN ('pending','active')) AS another_access,
+                AND a.access_state IN ('pending','active','review_required')
+                AND ${blocksAdminVisReturnSql({ bookingId: Number(booking.id), cardCode: String(grant.identity_label),
+                  deviceUid: Number(card.device_uid), expiredActivated: grant.access_state === "expired" && grant.activated_at != null })}) AS another_access,
             EXISTS(SELECT 1 FROM sport_center.gym_x904_member_mapping m
               WHERE m.device_serial='TDBD234200545' AND m.user_pin=${String(grant.user_pin)}) AS member_owned,
             EXISTS(SELECT 1 FROM sport_center.x904_user_commands c
@@ -314,7 +317,7 @@ router.get("/admin/wa-bookings/:orderNumber/detail", adminMiddleware, async (req
         snapshotTime >= new Date(String(card.collected_at)).getTime() &&
         (paidDoorClosed || unactivatedDoorClosed));
       adminGymAccess = {
-        accessId: Number(grant.access_id), identityType: String(grant.identity_type),
+        accessId: Number(grant.access_id), grantRevision: String(grant.grant_revision), identityType: String(grant.identity_type),
         identityLabel: String(grant.identity_label), userPin: String(grant.user_pin),
         verificationState: String(grant.verification_state), accessState: String(grant.access_state),
         paymentStatus: grant.payment_status == null ? null : String(grant.payment_status),
@@ -368,21 +371,30 @@ router.post("/admin/wa-bookings/:orderNumber/approve", adminMiddleware, async (r
   const [settings] = await db.select().from(settingsTable).limit(1);
   const paymentDeadline = new Date(Date.now() + 24 * 60 * 60 * 1000);
 
-  await db.update(bookingsTable).set({
-    status: "pending_payment",
-    paymentDeadline,
-    approvedByAdminPhone: adminName,
-    approvedAt: new Date(),
-    updatedAt: new Date(),
-  }).where(eq(bookingsTable.id, booking.id));
-
-  await db.insert(bookingHistoryTable).values({
-    bookingId: booking.id,
-    fromStatus: "waiting_admin_approval",
-    toStatus: "pending_payment",
-    changedByName: adminName,
-    note: "Booking disetujui admin via BizPortal. Customer diminta melakukan pembayaran.",
+  const approved = await db.transaction(async tx => {
+    const changed = await tx.update(bookingsTable).set({
+      status: "pending_payment",
+      paymentDeadline,
+      approvedByAdminPhone: adminName,
+      approvedAt: new Date(),
+      updatedAt: new Date(),
+    }).where(and(eq(bookingsTable.id, booking.id),
+      eq(bookingsTable.status, "waiting_admin_approval")))
+      .returning({ id: bookingsTable.id });
+    if (changed.length !== 1) return false;
+    await tx.insert(bookingHistoryTable).values({
+      bookingId: booking.id,
+      fromStatus: "waiting_admin_approval",
+      toStatus: "pending_payment",
+      changedByName: adminName,
+      note: "Booking disetujui admin via BizPortal. Customer diminta melakukan pembayaran.",
+    });
+    return true;
   });
+  if (!approved) {
+    res.status(409).json({ error: "Status booking telah berubah. Muat ulang sebelum melanjutkan." });
+    return;
+  }
 
   const proofToken = await createWaToken(booking.id, "upload_proof", 7);
   const deadlineStr = paymentDeadline.toLocaleString("id-ID", { timeZone: "Asia/Jakarta", hour12: false });

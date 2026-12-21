@@ -39,6 +39,9 @@ describe("Admin Lapangan direct Gym booking: payment -> PIN/VIS -> X904 -> suspe
     expect(section).toContain("row.booking_status !== \"confirmed\"");
     expect(section).toContain("row.payment_status !== \"confirmed\"");
     expect(section).toContain("Number(matchingPayments.rows[0]?.n) !== 1");
+    expect(section).toContain("AND source='admin' FOR UPDATE");
+    expect(section).toContain("ORDER BY id FOR UPDATE");
+    expect(section).toContain("FOR UPDATE OF a,b,p");
     expect(section).toContain("row.expires_at");
     expect(section).toContain("row.activated_at != null");
     expect(section).toContain("s.observed_at>=now()-interval '5 minutes'");
@@ -71,6 +74,8 @@ describe("Admin Lapangan direct Gym booking: payment -> PIN/VIS -> X904 -> suspe
     expect(adminUi).toContain("adminGymAccess.paymentStatus");
     expect(adminUi).toContain("adminGymAccess.accessState");
     expect(adminUi).toContain("Konfirmasi Penyerahan VIS");
+    expect(adminUi).toContain("const refreshAdminVisAfterConflict = async");
+    expect(adminUi.match(/await refreshAdminVisAfterConflict\(\)/g)).toHaveLength(3);
     expect(adminUi).not.toContain("Konfirmasi Pembayaran dan Buka Pintu");
   });
 
@@ -96,10 +101,95 @@ describe("Admin Lapangan direct Gym booking: payment -> PIN/VIS -> X904 -> suspe
     expect(adminUi).toContain("Konfirmasi Pengembalian VIS");
   });
 
+  test("VIS custody is checked before and inside the locked new booking transaction", () => {
+    const custody = readFileSync(join(process.cwd(), "src/services/x904AdminVisCustody.ts"), "utf8");
+    const checkout = readFileSync(join(process.cwd(), "../sport-center/src/pages/admin/CheckoutForm.tsx"), "utf8");
+    expect(custody).toContain("r.state IN ('reserved','collected')");
+    expect(custody).toContain("a.access_state IN ('pending','active','review_required')");
+    expect(custody).toContain("s.observed_at<=now()");
+    expect(custody).toContain("cmd.state IN ('queued','claimed')");
+    expect(bookingRoute).toContain("if (card && !isHistoricalGymNonmember)");
+    expect(bookingRoute).toMatch(/pg_advisory_xact_lock\(90400661\)[\s\S]{0,200}pg_advisory_xact_lock\(904212\)[\s\S]{0,200}adminVisAvailableCardsSql\(\)/);
+    expect(bookingRoute).toContain("VIS_CARD_UNAVAILABLE");
+    expect(checkout).toContain("/api/bookings/x904-admin-card/availability");
+    expect(checkout).toContain(": availableVisCards).map");
+  });
+
+  test("only never-authorized direct-admin successor is excluded from old expired return blockers", () => {
+    const custody = readFileSync(join(process.cwd(), "src/services/x904AdminVisCustody.ts"), "utf8");
+    expect(custody).toContain("a.verification_state='pending'");
+    expect(custody).toContain("a.activated_at IS NULL");
+    expect(custody).toContain("next.source='admin'");
+    expect(custody).toContain("next_r.state IN ('reserved','collected')");
+    expect(custody).toContain("next_c.payload->>'accessId'=a.access_id::text");
+    expect(bookingRoute).toContain('expiredActivated: row.access_state === "expired" && row.activated_at != null');
+    expect(adminDetail).toContain("blocksAdminVisReturnSql");
+    expect(bookingRoute).toContain("suspend_ack_missing");
+  });
+
+  test("paid VIS reassignment never recreates payment and binds handover to the reviewed grant revision", () => {
+    const start=bookingRoute.indexOf('router.post("/bookings/:bookingId/x904-admin-card-reassign"');
+    const end=bookingRoute.indexOf('router.post("/bookings/:bookingId/x904-admin-card-handover"',start);
+    const section=bookingRoute.slice(start,end);
+    expect(start).toBeGreaterThan(-1);
+    expect(section).toContain("physicalCardNotHandedOver !== true");
+    expect(section).toContain("a.xmin::text AS grant_revision");
+    expect(section).toContain("adminVisAvailableCardsSql()");
+    expect(section).toContain("GYM_ADMIN_BOOKING_VIS_REASSIGNED");
+    expect(section).toContain("tx.insert(auditLogsTable)");
+    expect(section).not.toContain("tx.insert(paymentsTable)");
+    expect(section).not.toContain("tx.insert(bookingsTable)");
+    expect(section).not.toContain("INSERT INTO sport_center.x904_user_commands");
+    expect(bookingRoute.slice(end)).toContain("stale_card_review");
+    expect(adminDetail).toContain("grantRevision: String(grant.grant_revision)");
+    expect(adminUi).toContain("expectedGrantRevision: adminGymAccess.grantRevision");
+    expect(adminUi).toContain("adminVisPhysicalReview !== adminVisReviewKey");
+  });
+
+  test("handover revalidates full payment, unique PIN, membership and device history", () => {
+    const start=bookingRoute.indexOf('router.post("/bookings/:bookingId/x904-admin-card-handover"');
+    const end=bookingRoute.indexOf('router.post("/bookings/:bookingId/x904-vis-reserve"',start);
+    const section=bookingRoute.slice(start,end);
+    expect(section).toContain("Number(row.amount_due) <= 0");
+    expect(section).toContain("mappedCard.deviceUid");
+    expect(section).toContain("member_ownership_conflict");
+    expect(section).toContain("access_state IN ('pending','active','review_required')");
+    expect(section).toContain("grant_command_exists");
+    expect(section).toContain("WHERE u->>'pin'=");
+    expect(bookingRoute).toContain('throw new Error("VIS_RETURN_CONFLICT")');
+  });
+
   test("admin paid PIN and VIS cannot activate from partial or duplicate confirmation", () => {
     expect(worker).toContain("adminPaymentEligible");
     expect(worker).toContain("confirmed_payment_count");
     expect(worker).toContain("Number(a.payment_amount) >= Number(a.amount_due)");
     expect(worker).toContain("Number(a.confirmed_payment_count) === 1");
+  });
+
+  test("WA approval cannot overwrite a changed booking and history shares its transaction", () => {
+    const start = adminDetail.indexOf('router.post("/admin/wa-bookings/:orderNumber/approve"');
+    const end = adminDetail.indexOf('router.post("/admin/wa-bookings/:orderNumber/reject"', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const section = adminDetail.slice(start, end);
+    expect(section).toContain("const approved = await db.transaction");
+    expect(section).toContain('eq(bookingsTable.status, "waiting_admin_approval")');
+    expect(section).toContain("if (changed.length !== 1) return false");
+    expect(section).toContain("await tx.insert(bookingHistoryTable)");
+    expect(section.indexOf("if (!approved)")).toBeLessThan(section.indexOf("await createWaToken"));
+  });
+
+  test("paid public VIS retries only the transient reservation failure without repeating payment", () => {
+    const payments = readFileSync(join(process.cwd(), "src/routes/payments.ts"), "utf8");
+    const start = payments.indexOf("async function reserveVisitorCardAfterPaymentConfirmation(");
+    const end = payments.indexOf("async function postPaymentAccountingProjection(", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const section = payments.slice(start, end);
+    expect(section).toContain('error.code !== "vis_reservation_failed"');
+    expect(section.match(/reserveVisAfterAdminPaymentConfirmation\(reservationInput\)/g)).toHaveLength(2);
+    expect(section).toContain("paymentId: Number(payment.id)");
+    expect(section).not.toMatch(/(?:db|tx)\.(?:update|insert)\(paymentsTable\)/);
+    expect(section).toContain('return { status: "needs_review", code }');
   });
 });

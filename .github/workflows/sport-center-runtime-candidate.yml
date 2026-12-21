@@ -1,0 +1,104 @@
+name: Sport Center isolated runtime package
+on:
+  pull_request:
+    branches: [qa/vis-custody-base-3cdcd38]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      NODE_ENV: test
+      SKIP_SECRET_MANAGER: 'true'
+      GYM_X904_NONMEMBER_ACCESS_ENABLED: 'false'
+      GYM_X904_MANUAL_ACCESS_ENABLED: 'false'
+      GYM_X904_USER_WRITE_ENABLED: 'false'
+      GYM_X904_PAID_GYM_FAST_WAKE_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Execute existing staging startup fail-closed checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          node artifacts/api-server/build.mjs --dev-staging
+          entry=artifacts/api-server/dev-staging-dist/index.mjs
+          test -s "$entry"
+          node --check "$entry"
+          check_rejection() {
+            local expected="$1"
+            shift
+            local output status=0
+            output=$(timeout 15s env -i PATH="$PATH" "$@" node "$entry" 2>&1) || status=$?
+            test "$status" -eq 1
+            grep -F "$expected" <<< "$output"
+          }
+          check_rejection DEV_STAGING_REQUIRES_DEVELOPMENT NODE_ENV=test
+          check_rejection DEV_STAGING_DATABASE_REQUIRED NODE_ENV=development APP_ENV=development
+          check_rejection DEV_STAGING_WRONG_DATABASE NODE_ENV=development APP_ENV=development SUPABASE_DATABASE_URL_DEV=postgresql://invalid:invalid@127.0.0.1:1/isolated
+          echo "STAGING_STARTUP_FAIL_CLOSED_PASS; no database connection or listener"
+      - name: Verify package identity and integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s dist/bootstrap.mjs
+          test -s dist/index.js
+          test -s dist/public/index.html
+          test -s dist/eng.traineddata
+          node -e 'const x=require("./dist/build-info.json"); if(x.git_commit!==process.argv[1]) process.exit(1)' "$(git rev-parse HEAD)"
+          node --check dist/bootstrap.mjs
+          node --check dist/index.js
+          mkdir -p candidate
+          tar -czf candidate/sport-center-dist.tar.gz dist
+          (cd candidate && sha256sum sport-center-dist.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+          cp dist/build-info.json candidate/
+          echo "PACKAGE_ONLY_PASS; no runtime start, no deployment" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sport-center-runtime-candidate-${{ github.run_id }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/download-artifact@v4
+        with:
+          name: sport-center-runtime-candidate-${{ github.run_id }}
+          path: restored-candidate
+      - name: Verify restored artifact and serve packaged frontend locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd restored-candidate
+          sha256sum -c SHA256SUMS
+          tar -xzf sport-center-dist.tar.gz
+          cmp build-info.json dist/build-info.json
+          node --check dist/bootstrap.mjs
+          python3 -m http.server 18765 --bind 127.0.0.1 --directory dist/public > /tmp/sc-static-http.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          curl --fail --silent --show-error --retry 5 --retry-connrefused --retry-delay 1 --max-time 10 http://127.0.0.1:18765/ -o /tmp/sc-index.html
+          cmp /tmp/sc-index.html dist/public/index.html
+          python3 - <<'PY'
+          import re, urllib.request
+          from pathlib import Path
+          html = Path('/tmp/sc-index.html').read_text()
+          assets = re.findall(r'(?:src|href)="(/assets/[^"]+)"', html)
+          assert assets, 'No frontend entry assets found'
+          for asset in assets:
+              with urllib.request.urlopen('http://127.0.0.1:18765' + asset, timeout=10) as response:
+                  assert response.status == 200
+                  assert response.read() == Path('dist/public' + asset).read_bytes()
+          print('RESTORED_FRONTEND_HTTP_PASS')
+          PY
+

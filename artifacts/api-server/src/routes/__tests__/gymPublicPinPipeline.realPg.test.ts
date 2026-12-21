@@ -1450,6 +1450,11 @@ suite(
         }));
         await pool.query("INSERT INTO sport_center.gym_x904_access_snapshots(device_serial,observed_at,user_count,users) VALUES('TDBD234200545',$1,$2,$3)", [at, users.length, JSON.stringify(users)]);
       }
+      async function currentHandoverReview(id: number) {
+        const review=(await pool.query("SELECT identity_label,xmin::text AS revision FROM sport_center.x904_nonmember_daily_access WHERE booking_id=$1",[id])).rows[0];
+        expect(review).toBeDefined();
+        return {identityChecked:true,physicalCardHandedOver:true,expectedCardCode:String(review.identity_label),expectedGrantRevision:String(review.revision)};
+      }
       async function matrixBooking(id: number) {
         return (await pool.query("SELECT * FROM sport_center.sport_bookings WHERE id=$1", [id])).rows[0];
       }
@@ -1515,11 +1520,14 @@ suite(
         const url="/api/bookings/"+id+"/x904-admin-card-handover";
         expect((await request.post(url).send({identityChecked:true,physicalCardHandedOver:true})).status).toBe(401);
         expect((await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true})).status).toBe(400);
-        const result=await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+        const review=(await pool.query("SELECT identity_label,xmin::text AS revision FROM sport_center.x904_nonmember_daily_access WHERE booking_id=$1",[id])).rows[0];
+        const handover={identityChecked:true,physicalCardHandedOver:true,expectedCardCode:String(review.identity_label),expectedGrantRevision:String(review.revision)};
+        expect((await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true})).status).toBe(400);
+        const result=await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send(handover);
         expect({status:result.status,error:result.body.error,code:result.body.code}).toEqual({status:200,error:undefined,code:undefined});
         expect(await commands()).toHaveLength(0);
         expect((await pool.query("SELECT state,collected_at FROM sport_center.gym_vis_card_reservations WHERE booking_id=$1",[id])).rows[0]).toMatchObject({state:"collected",collected_at:expect.any(Date)});
-        expect((await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true})).status).toBe(409);
+        expect((await request.post(url).set("Authorization","Bearer "+matrixAdminToken).send(handover)).status).toBe(409);
         expect(await counts()).toEqual({bookings:1,payments:1,grants:1});
       }
       async function matrixLifecycle(id: number, s: MatrixIdentity, replayConfirmation = false, signedReservedCard = false,
@@ -1758,6 +1766,22 @@ suite(
             const id = await matrixCheckout(s, false, actor === "AdminLapangan");
             const receipt = await payment(id);
             expect(receipt.status).toBe("pending");
+            if (actor === "Admin" || actor === "AdminLapangan") {
+              // Upload returns before its real asynchronous OCR write commits.
+              // Establish the complete receipt baseline before testing that
+              // cancellation itself cannot mutate any booking/payment data.
+              let ocrCommitted = false;
+              for (let attempt = 0; attempt < 100; attempt++) {
+                const row = (await pool.query("SELECT ocr_data FROM sport_center.sport_payments WHERE id=$1", [receipt.id])).rows[0];
+                if (row?.ocr_data?.paymentMethodDetection?.source === "ocr") {
+                  ocrCommitted = true;
+                  break;
+                }
+                await new Promise(resolve => setTimeout(resolve, 50));
+              }
+              expect(ocrCommitted).toBe(true);
+              expect((await payment(id)).status).toBe("pending");
+            }
             const before = await matrixCancellationState(id);
             const pending = await tryCancel(id);
             expect([pending.status, pending.body.code]).toEqual([409, "BOOKING_PAYMENT_PENDING"]);
@@ -1926,7 +1950,7 @@ suite(
           await matrixSnapshot(new Date(matrixStart.getTime()-1000));
           const id=await matrixCheckout(variants[1]);
           const before=await grant(id);
-          const r=await request.post("/api/bookings/"+id+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+          const r=await request.post("/api/bookings/"+id+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send(await currentHandoverReview(id));
           expect({status:r.status,code:r.body.code}).toEqual({status:c.expected,code:c.expected===200?undefined:"not_ready"});
           if(c.expected===409) expect(await grant(id)).toEqual(before);
           else expect(await grant(id)).toMatchObject({verification_state:"verified",access_state:"pending",activated_at:null});
@@ -1953,7 +1977,7 @@ suite(
               EXECUTE FUNCTION sport_center.isolated_suppress_admin_vis_handover()`);
             const response=await request.post("/api/bookings/"+id+"/x904-admin-card-handover")
               .set("Authorization","Bearer "+matrixAdminToken)
-              .send({identityChecked:true,physicalCardHandedOver:true});
+              .send(await currentHandoverReview(id));
             expect(response.status).toBe(503);
             expect(response.body.success).toBeUndefined();
             expect((await custody()).rows).toHaveLength(0);
@@ -1970,7 +1994,7 @@ suite(
           // a legitimate retry after the database can authorize the transition.
           const retry=await request.post("/api/bookings/"+id+"/x904-admin-card-handover")
             .set("Authorization","Bearer "+matrixAdminToken)
-            .send({identityChecked:true,physicalCardHandedOver:true});
+            .send(await currentHandoverReview(id));
           expect({status:retry.status,error:retry.body.error}).toEqual({status:200,error:undefined});
           expect((await custody()).rows).toHaveLength(1);
           expect((await custody()).rows[0]).toMatchObject({state:"collected",collected_at:expect.any(Date)});
@@ -1983,7 +2007,7 @@ suite(
           const nextDay=new Date(matrixStart.getTime()+24*3600000);
           await setTestTime(nextDay);
           await matrixSnapshot(new Date(nextDay.getTime()-1000));
-          const r=await request.post("/api/bookings/"+id+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+          const r=await request.post("/api/bookings/"+id+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send(await currentHandoverReview(id));
           expect({status:r.status,code:r.body.code}).toEqual({status:409,code:"not_ready"});
           expect(await grant(id)).toEqual(before);
           expect(await commands()).toHaveLength(0);
@@ -2914,7 +2938,7 @@ suite(
         await Promise.all([matrixConfirm(pinBookingId), matrixConfirm(cardBookingId)]);
         expect(await grant(cardBookingId)).toMatchObject({verification_state:"pending",access_state:"pending"});
         expect((await commands()).filter((c:any)=>c.user_pin===adminCard.pin)).toHaveLength(0);
-        const handed=await request.post("/api/bookings/"+cardBookingId+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send({identityChecked:true,physicalCardHandedOver:true});
+        const handed=await request.post("/api/bookings/"+cardBookingId+"/x904-admin-card-handover").set("Authorization","Bearer "+matrixAdminToken).send(await currentHandoverReview(cardBookingId));
         expect({status:handed.status,error:handed.body.error}).toEqual({status:200,error:undefined});
         await tick(new Date(matrixStart.getTime()+2000));
         let queued: any[] = [];
@@ -3446,6 +3470,10 @@ suite(
           const first = await prepared(); expect((await verifyRefund(first.refund.id, first.evidence)).status).toBe(200);
           // The unrelated Admin VIS booking must satisfy the SQL current-day INSERT policy.
           matrixDay = financialDay;
+          // The refund suite uses the real SQL transaction clock. Refresh the
+          // synthetic machine observation against that clock before selecting VIS.
+          const sqlObservation = (await pool.query("SELECT now() AS at")).rows[0].at;
+          await matrixSnapshot(new Date(sqlObservation.getTime() - 1000));
           const id = await matrixCheckout(variants[1]); await original(id); const refund = await makeRefund(id); const before = await financeState();
           expect((await verifyRefund(refund.id, first.evidence)).status).toBe(409); expect(await financeState()).toEqual(before);
         });
@@ -3454,6 +3482,10 @@ suite(
           const first = await matrixCheckout(variants[0], false);
           // Admin VIS cannot be booked retroactively under its real INSERT policy.
           matrixDay = financialDay;
+          // The refund suite uses the real SQL transaction clock. Refresh the
+          // synthetic machine observation against that clock before selecting VIS.
+          const sqlObservation = (await pool.query("SELECT now() AS at")).rows[0].at;
+          await matrixSnapshot(new Date(sqlObservation.getTime() - 1000));
           const second = await matrixCheckout(variants[1], false);
           await matrixConfirm(first); await matrixConfirm(second);
           const one = await payment(first), two = await payment(second); const groupRef = "TEST-GROUP-" + first;
@@ -3597,6 +3629,10 @@ suite(
           expect((await legacyWrite("UPDATE sport_center.booking_groups SET notes='FOLLOW UP' WHERE group_ref=$1", [groupRef])).rowCount).toBe(1);
           // This outside Admin VIS booking is current-day; the refunded booking remains historical.
           matrixDay = financialDay;
+          // The refund suite uses the real SQL transaction clock. Refresh the
+          // synthetic machine observation against that clock before selecting VIS.
+          const sqlObservation = (await pool.query("SELECT now() AS at")).rows[0].at;
+          await matrixSnapshot(new Date(sqlObservation.getTime() - 1000));
           const outside = await matrixCreateUnpaidBooking(variants[1]);
           const before = await financeState();
           for (const [statement, args] of [
