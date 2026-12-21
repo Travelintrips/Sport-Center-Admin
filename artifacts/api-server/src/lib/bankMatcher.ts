@@ -148,7 +148,7 @@ async function computeStrictQrisCandidate(mutation: BankMutation, executor: Matc
       p.payment_method AS "paymentMethod",
       p.payment_provider AS "provider",
       p.provider_name AS "providerName",
-      p.expected_settlement_date AS "expectedSettlementDate",
+      p.expected_settlement_date::text AS "expectedSettlementDate",
       p.provider_reference AS "providerReference",
       p.merchant_trade_no AS "merchantTradeNo",
       p.provider_trade_no AS "providerTradeNo",
@@ -172,22 +172,29 @@ async function computeStrictQrisCandidate(mutation: BankMutation, executor: Matc
     notes: typeof row.notes === "string" ? row.notes : null,
   }));
 
-  const ruleRows = await executor.execute(sql`
+  // The historical UAT matcher configuration is optional and is absent in
+  // CST-DEV. Avoid referencing a missing relation inside a transaction:
+  // no rules means review-only, not an inferred date-effective MDR rate.
+  // Do not conflate the canonical fee-capture configuration with bank matching.
+  const hasRuleRelation = executor === db || Boolean((await executor.execute(sql`
+    SELECT to_regclass('sport_center.uat_qris_mdr_configs')::text AS relation
+  `)).rows[0]?.relation);
+  const ruleRows = hasRuleRelation ? await executor.execute(sql`
     SELECT
       company_id AS "companyId",
       bank_account_id AS "bankAccountId",
       provider_code AS provider,
       expected_mdr_rate AS "expectedMdrRate",
       rate_tolerance AS "rateTolerance",
-      effective_from AS "effectiveFrom",
-      effective_until AS "effectiveUntil"
+      effective_from::text AS "effectiveFrom",
+      effective_until::text AS "effectiveUntil"
     FROM sport_center.uat_qris_mdr_configs
   `).catch((error) => {
     // PostgreSQL aborts a transaction after a failed statement. Never
     // silently use incomplete matching evidence in an atomic date correction.
     if (executor !== db) throw error;
     return { rows: [] as Array<Record<string, unknown>> };
-  });
+  }) : { rows: [] as Array<Record<string, unknown>> };
   const rules = (ruleRows.rows as Array<Record<string, unknown>>)
     .filter((row) => isCanonicalQrisProvider(row.provider) && row.provider !== "unknown")
     .map((row): QrisMdrRule => ({
