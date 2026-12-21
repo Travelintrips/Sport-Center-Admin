@@ -18,7 +18,7 @@ describe("payment date correction preflight", () => {
   });
   test("posting, journal link or an approved match blocks even stale unmatched status", () => {
     expect(paymentDateCorrectionBlocker({ ...unallocated, bankRows: [{ id: 1, status: "unmatched", accountingPosted: true }] })).toBe("bank_final");
-    expect(paymentDateCorrectionBlocker({ ...unallocated, bankRows: [{ id: 1, journalId: 9 }] })).toBe("bank_final");
+    expect(paymentDateCorrectionBlocker({ ...unallocated, bankRows: [{ id: 1, journalId: "fixture-journal-9" }] })).toBe("bank_final");
     expect(paymentDateCorrectionBlocker({ ...unallocated, bankRows: [{ id: 1 }], approvedMutationIds: new Set([1]) })).toBe("bank_final");
   });
   test("two candidate keys or another payment's candidate fail closed", () => {
