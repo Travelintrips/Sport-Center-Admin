@@ -1766,6 +1766,22 @@ suite(
             const id = await matrixCheckout(s, false, actor === "AdminLapangan");
             const receipt = await payment(id);
             expect(receipt.status).toBe("pending");
+            if (actor === "Admin") {
+              // Upload returns before its real asynchronous OCR write commits.
+              // Establish the complete receipt baseline before testing that
+              // cancellation itself cannot mutate any booking/payment data.
+              let ocrCommitted = false;
+              for (let attempt = 0; attempt < 100; attempt++) {
+                const row = (await pool.query("SELECT ocr_data FROM sport_center.sport_payments WHERE id=$1", [receipt.id])).rows[0];
+                if (row?.ocr_data?.paymentMethodDetection?.source === "ocr") {
+                  ocrCommitted = true;
+                  break;
+                }
+                await new Promise(resolve => setTimeout(resolve, 50));
+              }
+              expect(ocrCommitted).toBe(true);
+              expect((await payment(id)).status).toBe("pending");
+            }
             const before = await matrixCancellationState(id);
             const pending = await tryCancel(id);
             expect([pending.status, pending.body.code]).toEqual([409, "BOOKING_PAYMENT_PENDING"]);
