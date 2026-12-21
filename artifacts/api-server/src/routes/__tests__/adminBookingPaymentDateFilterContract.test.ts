@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 
 const route = readFileSync(resolve(process.cwd(), "src/routes/bookings.ts"), "utf8");
 const payments = readFileSync(resolve(process.cwd(), "src/routes/payments.ts"), "utf8");
+const preparation = readFileSync(resolve(process.cwd(), "src/lib/preparePaymentReconciliation.ts"), "utf8");
 const matcher = readFileSync(resolve(process.cwd(), "src/lib/bankMatcher.ts"), "utf8");
 const ui = readFileSync(resolve(process.cwd(), "../sport-center/src/pages/admin/Bookings.tsx"), "utf8");
 
@@ -64,13 +65,38 @@ describe("admin payment date correction (membership mirror and settlement bounda
 
   test("final settlement evidence is checked before bank mutation writes", () => {
     const sync = payments.split('router.post("/payments/:id/reconciliation-sync", adminMiddleware')[1]?.split('Metadata-only payment edit')[0] ?? "";
-    const guard = sync.indexOf("FROM sport_center.payment_settlement_items i");
+    // Both callers must use the same preparation helper. Its finality check
+    // must precede all bank-mutation writes, even for a stale receipt status.
+    expect(sync).toContain("await db.transaction");
+    expect(sync).toContain("return preparePaymentReconciliation(tx, id)");
+    const guard = preparation.indexOf("FROM sport_center.payment_settlement_items i");
     expect(guard).toBeGreaterThan(-1);
-    expect(sync).toContain("i.item_status = 'active'");
-    expect(sync).toContain("b.status IN ('posted', 'reconciled')");
-    expect(sync).toContain("RECONCILIATION_LOCKED");
-    expect(sync.indexOf("const stableKey")).toBeGreaterThan(guard);
-    expect(sync.indexOf(".insert(bankMutationsTable)")).toBeGreaterThan(guard);
+    expect(preparation).toContain("i.item_status = 'active'");
+    expect(preparation).toContain("b.status IN ('posted', 'reconciled')");
+    expect(preparation).toContain("RECONCILIATION_LOCKED");
+    expect(preparation.indexOf("const stableKey")).toBeGreaterThan(guard);
+    expect(preparation.indexOf(".insert(bankMutationsTable)")).toBeGreaterThan(guard);
+    expect(preparation.indexOf(".update(bankMutationsTable)")).toBeGreaterThan(guard);
+    expect(preparation.indexOf(".delete(bankReconciliationMatchesTable)")).toBeGreaterThan(guard);
+  });
+
+  test("date PATCH prepares and matches in the same transaction and UI skips redundant resync", () => {
+    const correction = route.split('router.patch("/bookings/:id/dates", adminMiddleware')[1]?.split('// POST /bookings/:id/fix-gym-people')[0] ?? "";
+    const begin = correction.indexOf("await db.transaction");
+    const prepare = correction.indexOf("await preparePaymentReconciliation(tx, syncPaymentId)");
+    const match = correction.indexOf("await runMatching(prepared.matchingMutationIds, tx)");
+    const result = correction.indexOf("dateCorrectionReconciliation: syncPaymentId");
+    expect(begin).toBeGreaterThan(-1);
+    expect(prepare).toBeGreaterThan(begin);
+    expect(match).toBeGreaterThan(prepare);
+    expect(result).toBeGreaterThan(match);
+    expect(correction).toContain('throw new Error("PAYMENT_DATE_RECONCILIATION_FAILED")');
+    const update = ui.split("const updateDates = async (")[1]?.split("const syncReconciliationMutation =")[0] ?? "";
+    const completed = update.indexOf('if (data.dateCorrectionReconciliation === "completed")');
+    const fallback = update.indexOf("syncReconciliationMutation.mutate(paymentId)");
+    expect(completed).toBeGreaterThan(-1);
+    expect(fallback).toBeGreaterThan(completed);
+    expect(update.slice(completed, fallback)).toContain("return;");
   });
 });
 
