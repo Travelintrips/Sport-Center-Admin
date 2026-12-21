@@ -170,7 +170,8 @@ router.post(root + "/:id/invoice-preview", async (req, res) => {
         ratePerSeat: Number(c.rate_per_seat), topDays: Number(c.top_days), billingCycle: c.billing_cycle,
       });
       const roster = (await readRoster(tx, id)).filter(r => r.replaced_at == null);
-      const preview = previewAgreement(agreement, String(input.invoiceDate ?? ""), String(input.periodMonth ?? ""), roster.length);
+      const approval=await getApproval(tx,id);
+      const preview=approval?creditBillingPreview(agreement,parseCreditTerms({graceDays:Number(approval.grace_days),proration:approval.proration}),String(input.invoiceDate??""),String(input.periodMonth??""),roster.length):previewAgreement(agreement, String(input.invoiceDate ?? ""), String(input.periodMonth ?? ""), roster.length);
       return { ...preview, companyId: agreement.companyId, contractNumber: agreement.contractNumber, roster };
     });
     res.json(result);

@@ -55,7 +55,7 @@ export default function CorporateGymMembership() {
   const credit=useQuery({queryKey:["gym-corporate-credit",selected],queryFn:()=>api<CreditState>(`/${selected}/credit`),enabled:enabled&&selected!==null});
   const approved=!!credit.data?.approval;
   const refreshCredit=()=>qc.invalidateQueries({queryKey:["gym-corporate-credit",selected]});
-  const approve=useMutation({mutationFn:()=>api(`/${selected}/approve-credit`,{rosterRevision:credit.data?.revision,graceDays:Number(grace),proration}),onSuccess:async()=>{setMessage("Persetujuan kredit tersimpan. Belum ada penerbitan invoice atau aktivasi X904.");await refreshCredit();},onError:e=>setMessage(errText(e))});
+  const approve=useMutation({mutationFn:()=>api(`/${selected}/approve-credit`,{rosterRevision:credit.data?.revision,graceDays:Number(grace),proration}),onSuccess:async()=>{setPreview(null);setMessage("Persetujuan kredit tersimpan. Belum ada penerbitan invoice atau aktivasi X904.");await refreshCredit();},onError:e=>setMessage(errText(e))});
   const requestFinance=useMutation({mutationFn:()=>api(`/${selected}/finance-request`,{rosterRevision:credit.data?.revision,periodMonth:month,grossReservation:Number(grossReservation)}),onSuccess:async()=>{setMessage("Permintaan Finance tersimpan, belum menjadi invoice atau AR.");await refreshCredit();},onError:e=>setMessage(errText(e))});
   const create = useMutation({
     mutationFn: () => api<{ id: number }>("", { companyId: Number(companyId), contractNumber: number, startDate, endDate, seatCount: Number(seatCount), ratePerSeat: Number(rate), topDays: Number(top), billingCycle: cycle }),
@@ -155,7 +155,7 @@ export default function CorporateGymMembership() {
         {preview && <div className="rounded-lg border p-4 space-y-2">
           <p className="font-semibold">{contract.company_name} · {preview.contractNumber}</p><p className="text-sm">Periode {preview.periodStart} — {preview.periodEnd}</p><p className="text-sm">Tanggal invoice {preview.invoiceDate} · Jatuh tempo {preview.dueDate}</p>
           <div className="flex justify-between border-y py-3"><span>{preview.seatCount} karyawan × {money(preview.ratePerSeat)}</span><strong>{money(preview.subtotalBeforeTax)}</strong></div>
-          <p className="text-sm text-muted-foreground">Subtotal sebelum pajak; nomor invoice, AR, GL, pembayaran dan akses X904 belum diterbitkan. Tarif bulanan tidak diprorata.</p>
+          <p className="text-sm text-muted-foreground">Subtotal sebelum pajak; nomor invoice, AR, GL, pembayaran dan akses X904 belum diterbitkan. {approved && credit.data?.approval?.proration==="daily" ? "Prorata harian sesuai persetujuan." : "Tarif bulanan tidak diprorata."}</p>
           <ul className="grid sm:grid-cols-2 md:grid-cols-3 gap-1 text-sm">{preview.roster.map(r => <li key={r.id}>{r.employee_code} · {r.employee_name}</li>)}</ul>
         </div>}
       </CardContent></Card>
