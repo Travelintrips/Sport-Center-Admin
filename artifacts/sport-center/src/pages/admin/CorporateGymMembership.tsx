@@ -11,6 +11,7 @@ import { getToken } from "@/lib/auth";
 type Company = { id: number; name: string; payment_terms_days: number | null };
 type Contract = { id: number; company_name: string; company_id: number; contract_number: string; start_date: string; end_date: string; seat_count: number; rate_per_seat: string; top_days: number; billing_cycle: string; assigned_seats: number };
 type Roster = { id: number; employee_code: string; employee_name: string; membership_id: number | null; replaced_at: string | null; x904_mapping: string };
+type CreditState = { revision:string; approval:{approved_at:string;grace_days:number;proration:string;approved_company_limit:string}|null; requests:{id:number;period_key:string;subtotal_before_tax:string;reserved_gross:string;proposed_due_date:string;status:string}[]; replacements:{id:number;old_roster_id:number;new_employee_code:string;new_employee_name:string;desired_effective_date:string;status:string}[] };
 type Preview = { contractNumber: string; periodStart: string; periodEnd: string; invoiceDate: string; dueDate: string; seatCount: number; ratePerSeat: number; subtotalBeforeTax: number; roster: Roster[] };
 const root = (import.meta.env.VITE_API_BASE_URL ?? "/api") + "/corporate-gym/drafts";
 const money = (amount: number | string) => new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", maximumFractionDigits: 0 }).format(Number(amount));
@@ -42,19 +43,28 @@ export default function CorporateGymMembership() {
   const [month, setMonth] = useState(today().slice(0,7));
   const [preview, setPreview] = useState<Preview | null>(null);
   const [message, setMessage] = useState("");
+  const [grace,setGrace]=useState("");
+  const [proration,setProration]=useState("");
+  const [grossReservation,setGrossReservation]=useState("");
+  const [effectiveDate,setEffectiveDate]=useState(today);
   const enabled = import.meta.env.VITE_GYM_CORPORATE_DRAFT_ENABLED === "true";
   const companies = useQuery({ queryKey: ["gym-corporate-draft-companies"], queryFn: () => api<Company[]>("/companies"), enabled });
   const contracts = useQuery({ queryKey: ["gym-corporate-drafts"], queryFn: () => api<Contract[]>(), enabled });
   const roster = useQuery({ queryKey: ["gym-corporate-roster", selected], queryFn: () => api<Roster[]>(`/${selected}/roster`), enabled: enabled && selected !== null });
   const contract = contracts.data?.find(c => c.id === selected);
+  const credit=useQuery({queryKey:["gym-corporate-credit",selected],queryFn:()=>api<CreditState>(`/${selected}/credit`),enabled:enabled&&selected!==null});
+  const approved=!!credit.data?.approval;
+  const refreshCredit=()=>qc.invalidateQueries({queryKey:["gym-corporate-credit",selected]});
+  const approve=useMutation({mutationFn:()=>api(`/${selected}/approve-credit`,{rosterRevision:credit.data?.revision,graceDays:Number(grace),proration}),onSuccess:async()=>{setMessage("Persetujuan kredit tersimpan. Belum ada penerbitan invoice atau aktivasi X904.");await refreshCredit();},onError:e=>setMessage(errText(e))});
+  const requestFinance=useMutation({mutationFn:()=>api(`/${selected}/finance-request`,{rosterRevision:credit.data?.revision,periodMonth:month,grossReservation:Number(grossReservation)}),onSuccess:async()=>{setMessage("Permintaan Finance tersimpan, belum menjadi invoice atau AR.");await refreshCredit();},onError:e=>setMessage(errText(e))});
   const create = useMutation({
     mutationFn: () => api<{ id: number }>("", { companyId: Number(companyId), contractNumber: number, startDate, endDate, seatCount: Number(seatCount), ratePerSeat: Number(rate), topDays: Number(top), billingCycle: cycle }),
     onSuccess: async data => { setSelected(data.id); setNumber(""); setPreview(null); setReplaces(null); setMessage("Draft kontrak disimpan"); await qc.invalidateQueries({ queryKey: ["gym-corporate-drafts"] }); },
     onError: error => setMessage(errText(error)),
   });
   const add = useMutation({
-    mutationFn: () => api(`/${selected}/roster`, { employeeCode, employeeName, membershipId: memberId ? Number(memberId) : null, replacesId: replaces }),
-    onSuccess: async () => { setPreview(null); setReplaces(null); setEmployeeName(""); setEmployeeCode(""); setMemberId(""); setMessage("Daftar karyawan draft diperbarui; akses mesin tidak berubah"); await Promise.all([qc.invalidateQueries({ queryKey: ["gym-corporate-drafts"] }), qc.invalidateQueries({ queryKey: ["gym-corporate-roster", selected] })]); },
+    mutationFn: () => approved ? api(`/${selected}/replacement-request`,{employeeCode,employeeName,membershipId:memberId?Number(memberId):null,oldRosterId:replaces,effectiveDate,rosterRevision:credit.data?.revision}) : api(`/${selected}/roster`, { employeeCode, employeeName, membershipId: memberId ? Number(memberId) : null, replacesId: replaces }),
+    onSuccess: async () => { setPreview(null); setReplaces(null); setEmployeeName(""); setEmployeeCode(""); setMemberId(""); setMessage(approved?"Permintaan penggantian disimpan; akses lama dan kuota belum diubah.":"Daftar karyawan draft diperbarui; akses mesin tidak berubah"); await Promise.all([qc.invalidateQueries({ queryKey: ["gym-corporate-drafts"] }), qc.invalidateQueries({ queryKey: ["gym-corporate-roster", selected] }),refreshCredit()]); },
     onError: error => setMessage(errText(error)),
   });
   const calculate = useMutation({
@@ -63,15 +73,15 @@ export default function CorporateGymMembership() {
     onError: error => { setPreview(null); setMessage(errText(error)); },
   });
   if (!enabled) return <div className="p-6">Modul Corporate Membership belum diaktifkan.</div>;
-  function selectContract(id: number) { setSelected(id); setReplaces(null); setPreview(null); setMessage(""); setEmployeeName(""); setEmployeeCode(""); setMemberId(""); }
+  function selectContract(id: number) { setSelected(id); setReplaces(null); setPreview(null); setMessage(""); setEmployeeName(""); setEmployeeCode(""); setMemberId(""); setGrace("");setProration("");setGrossReservation(""); }
   function submit(e: FormEvent, callback: () => void) { e.preventDefault(); setMessage(""); callback(); }
-  const busy = create.isPending || add.isPending || calculate.isPending;
+  const busy = create.isPending || add.isPending || calculate.isPending || approve.isPending || requestFinance.isPending;
   return <div className="space-y-5 p-4 md:p-6">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div><h1 className="text-2xl font-bold">GYM Corporate Membership</h1><p className="text-sm text-muted-foreground">Kontrak perusahaan, kuota karyawan, tarif dan TOP</p></div>
       <Badge variant="outline" className="text-amber-700 border-amber-300">Draft DEV · Tidak mengaktifkan akses</Badge>
     </div>
-    {(companies.isError || contracts.isError || roster.isError) && <p role="alert" className="rounded-md border border-red-300 p-3 text-sm text-red-700">{errText(companies.error ?? contracts.error ?? roster.error)}</p>}
+    {(companies.isError || contracts.isError || roster.isError || credit.isError) && <p role="alert" className="rounded-md border border-red-300 p-3 text-sm text-red-700">{errText(companies.error ?? contracts.error ?? roster.error ?? credit.error)}</p>}
     {message && <p role="status" className="rounded-md border p-3 text-sm">{message}</p>}
     <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
       <Card><CardContent className="space-y-4 p-4">
@@ -110,14 +120,30 @@ export default function CorporateGymMembership() {
           <div><Label htmlFor="cg-employee-code">NIK karyawan</Label><Input id="cg-employee-code" required maxLength={100} value={employeeCode} onChange={e => setEmployeeCode(e.target.value)}/></div>
           <div><Label htmlFor="cg-employee-name">Nama karyawan</Label><Input id="cg-employee-name" required maxLength={200} value={employeeName} onChange={e => setEmployeeName(e.target.value)}/></div>
           <div><Label htmlFor="cg-member-id">ID member GYM (opsional)</Label><Input id="cg-member-id" type="number" min={1} step={1} value={memberId} onChange={e => setMemberId(e.target.value)}/></div>
-          <div className="flex gap-2"><Button type="submit" disabled={busy || (replaces===null && contract.assigned_seats>=contract.seat_count)}>{replaces ? "Simpan Pengganti Draft" : "Tambah Karyawan"}</Button>{replaces && <Button variant="outline" type="button" disabled={busy} onClick={() => setReplaces(null)}>Batal</Button>}</div>
+          <div className="flex gap-2"><Button type="submit" disabled={busy || credit.isLoading || credit.isError || (replaces===null && (approved||contract.assigned_seats>=contract.seat_count))}>{replaces ? (approved?"Ajukan Penggantian":"Simpan Pengganti Draft") : "Tambah Karyawan"}</Button>{replaces && <Button variant="outline" type="button" disabled={busy} onClick={() => setReplaces(null)}>Batal</Button>}</div>
         </form>
+        {approved && replaces!==null && <div><Label htmlFor="cg-effective">Tanggal efektif yang diajukan</Label><Input id="cg-effective" type="date" required min={contract.start_date} max={contract.end_date} value={effectiveDate} onChange={e=>setEffectiveDate(e.target.value)}/></div>}
         {replaces && <p className="text-sm text-amber-700">Mengganti {roster.data?.find(r=>r.id===replaces)?.employee_name}. Histori dipertahankan, belum ada perintah X904.</p>}
         {roster.isLoading && <p>Memuat karyawan...</p>}
         <div className="overflow-x-auto"><table className="w-full text-sm">
           <thead className="text-left text-muted-foreground"><tr><th className="p-2">NIK</th><th className="p-2">Nama</th><th className="p-2">Member ID</th><th className="p-2">Mapping X904</th><th className="p-2">Status draft</th><th className="p-2">Aksi</th></tr></thead>
           <tbody>{roster.data?.map(r => <tr key={r.id} className="border-t"><td className="p-2">{r.employee_code}</td><td className="p-2">{r.employee_name}</td><td className="p-2">{r.membership_id ?? "Belum terhubung"}</td><td className="p-2">{r.x904_mapping==="mapping_exists" ? "Mapping ditemukan" : r.x904_mapping==="review_required" ? "Perlu verifikasi" : "Belum terhubung"}</td><td className="p-2"><Badge variant="outline">{r.replaced_at ? "Diganti · histori" : "Terdaftar di draft"}</Badge></td><td className="p-2">{!r.replaced_at && <Button variant="outline" size="sm" disabled={busy} onClick={() => {setReplaces(r.id);setEmployeeCode("");setEmployeeName("");setMemberId("");}}><ArrowLeftRight size={14} className="mr-1"/> Ganti</Button>}</td></tr>)}</tbody>
         </table></div>
+      </CardContent></Card>
+      <Card><CardContent className="space-y-4 p-4">
+        <div className="flex flex-wrap justify-between gap-2"><h2 className="font-semibold">Persetujuan kredit dan kebijakan kontrak</h2><Badge variant="outline">{approved?"Kredit disetujui · akses belum aktif":"Belum disetujui"}</Badge></div>
+        {!approved ? <form className="grid gap-3 md:grid-cols-3 items-end" onSubmit={e=>submit(e,()=>approve.mutate())}>
+          <div><Label htmlFor="cg-grace">Tenggang setelah jatuh tempo (hari)</Label><Input id="cg-grace" required type="number" min={0} max={30} step={1} value={grace} onChange={e=>setGrace(e.target.value)} placeholder="Pilih 0–30"/></div>
+          <div><Label htmlFor="cg-prorata">Periode bulan tidak penuh</Label><select id="cg-prorata" required className={fieldClass} value={proration} onChange={e=>setProration(e.target.value)}><option value="">Pilih kebijakan</option><option value="full_period">Tarif penuh</option>{contract.billing_cycle==="monthly"&&<option value="daily">Prorata harian</option>}</select></div>
+          <Button type="submit" disabled={busy||!credit.data||contract.assigned_seats!==contract.seat_count||grace===""||proration===""}>Setujui Kredit (Owner/Super Admin)</Button>
+        </form>: <div className="space-y-2 text-sm"><p>Limit disetujui {money(credit.data!.approval!.approved_company_limit)} · Tenggang {credit.data!.approval!.grace_days} hari · {credit.data!.approval!.proration==="daily"?"Prorata harian":"Tarif penuh"}</p><p>Kontrak dan roster sudah terkunci. Penggantian diajukan melalui daftar karyawan; tidak ada tindakan mesin sebelum verifikasi.</p></div>}
+        {approved&&<form className="flex flex-wrap gap-3 items-end border-t pt-3" onSubmit={e=>submit(e,()=>requestFinance.mutate())}>
+          {contract.billing_cycle==="monthly"&&<div><Label htmlFor="cg-fin-month">Bulan yang diminta</Label><Input id="cg-fin-month" type="month" required value={month} onChange={e=>{setMonth(e.target.value);setPreview(null);}}/></div>}
+          <div><Label htmlFor="cg-reserve">Reservasi bruto maksimum (Rp)</Label><Input id="cg-reserve" type="number" min={1} step={1} required value={grossReservation} onChange={e=>setGrossReservation(e.target.value)}/></div>
+          <Button type="submit" disabled={busy}>Ajukan Invoice ke Finance</Button>
+        </form>}
+        {!!credit.data?.requests.length&&<div className="space-y-2"><h3 className="text-sm font-semibold">Permintaan Finance · belum terbit invoice</h3>{credit.data.requests.map(i=><p key={i.id} className="rounded border p-2 text-sm">#{i.id} · {i.period_key} · Subtotal {money(i.subtotal_before_tax)} · Reservasi {money(i.reserved_gross)} · Jatuh tempo usulan {i.proposed_due_date}</p>)}</div>}
+        {!!credit.data?.replacements.length&&<div className="space-y-2"><h3 className="text-sm font-semibold">Penggantian menunggu verifikasi akses</h3>{credit.data.replacements.map(r=><p key={r.id} className="rounded border p-2 text-sm">#{r.id} · {roster.data?.find(e=>e.id===r.old_roster_id)?.employee_name} → {r.new_employee_name} · {r.desired_effective_date}</p>)}</div>}
       </CardContent></Card>
       <Card><CardContent className="space-y-4 p-4">
         <h2 className="flex items-center gap-2 font-semibold"><ReceiptText size={18}/> Preview invoice gabungan</h2>

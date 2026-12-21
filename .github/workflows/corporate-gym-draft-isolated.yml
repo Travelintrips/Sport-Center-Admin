@@ -5,6 +5,9 @@ on:
     paths:
       - 'artifacts/api-server/src/routes/corporateGymDrafts.ts'
       - 'artifacts/api-server/src/services/corporateGymDraftPolicy.ts'
+      - 'artifacts/api-server/src/services/corporateGymCreditPolicy.ts'
+      - 'artifacts/api-server/src/services/corporateGymCreditPolicy.test.ts'
+      - 'artifacts/api-server/migrations/20261222_corporate_gym_credit_requests.sql'
       - 'artifacts/api-server/src/routes/__tests__/corporateGymDraft.realPg.test.ts'
       - 'artifacts/api-server/scripts/corporate-gym-draft-policy.test.mjs'
       - 'artifacts/api-server/migrations/20261221_corporate_gym_draft.sql'
@@ -53,7 +56,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - name: Real HTTP / PostgreSQL with server-only RLS
-        run: NODE_OPTIONS=--experimental-vm-modules pnpm --filter @workspace/api-server exec jest --runInBand --runTestsByPath src/routes/__tests__/corporateGymDraft.realPg.test.ts
+        run: NODE_OPTIONS=--experimental-vm-modules pnpm --filter @workspace/api-server exec jest --runInBand --runTestsByPath src/routes/__tests__/corporateGymDraft.realPg.test.ts src/services/corporateGymCreditPolicy.test.ts
       - name: Source-only frontend and backend build
         run: pnpm build
       - name: Scope
