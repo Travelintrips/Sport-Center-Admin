@@ -140,3 +140,10 @@ REVOKE ALL ON public.bank_mutations,public.bank_mutation_imports,public.bank_rec
 -- Dormant app role policy simulates actual DEV refund grants: no table access
 -- can be reopened inadvertently via inherited role membership.
 CREATE POLICY qa_dormant_refund_policy ON public.accounting_entries FOR SELECT TO sport_center_app USING(true);
+
+-- Existing BizPortal CST/DIVA RLS consumers: no cross-company bypass.
+GRANT SELECT ON public.ar_subledger,public.accounting_entries,public.accounting_entry_lines,public.chart_of_accounts TO bizportal_finance_cst_login_dev,bizportal_finance_diva_login_dev;
+CREATE POLICY qa_bizportal_ar_read ON public.ar_subledger FOR SELECT TO bizportal_finance_cst_login_dev,bizportal_finance_diva_login_dev USING(current_user=session_user AND company_id=CASE session_user WHEN 'bizportal_finance_cst_login_dev' THEN 1 WHEN 'bizportal_finance_diva_login_dev' THEN 3 END);
+CREATE POLICY qa_bizportal_gl_read ON public.accounting_entries FOR SELECT TO bizportal_finance_cst_login_dev,bizportal_finance_diva_login_dev USING(current_user=session_user AND company_id=CASE session_user WHEN 'bizportal_finance_cst_login_dev' THEN 1 WHEN 'bizportal_finance_diva_login_dev' THEN 3 END);
+CREATE POLICY qa_bizportal_lines_read ON public.accounting_entry_lines FOR SELECT TO bizportal_finance_cst_login_dev,bizportal_finance_diva_login_dev USING(current_user=session_user AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.id=accounting_entry_lines.entry_id));
+CREATE POLICY qa_bizportal_coa_read ON public.chart_of_accounts FOR SELECT TO bizportal_finance_cst_login_dev,bizportal_finance_diva_login_dev USING(current_user=session_user AND company_id=CASE session_user WHEN 'bizportal_finance_cst_login_dev' THEN 1 WHEN 'bizportal_finance_diva_login_dev' THEN 3 END);

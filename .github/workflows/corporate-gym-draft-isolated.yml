@@ -3,6 +3,8 @@ on:
   pull_request:
     branches: [qa/corporate-gym-base-3cdcd38]
     paths:
+      - 'artifacts/api-server/migrations/20261229_corporate_gym_report_and_recovery.sql'
+      - 'artifacts/api-server/migrations/rollback/20261229_corporate_gym_phase9_pre_transaction.sql'
       - 'artifacts/api-server/migrations/20261228_corporate_gym_finance_bridge.sql'
       - 'artifacts/api-server/migrations/20261227_corporate_gym_ar_subledger.sql'
       - 'artifacts/api-server/src/services/corporateGymAR.ts'
@@ -59,7 +61,7 @@ jobs:
       VITE_GYM_CORPORATE_DRAFT_ENABLED: 'true'
       SESSION_SECRET: synthetic-corporate-gym-test-only
       CORPORATE_GYM_ISOLATED_PG: postgresql://postgres:isolated@127.0.0.1:55473/corporate_gym_isolated
-      SUPABASE_DATABASE_URL_DEV: postgresql://sport_center_app:isolated@127.0.0.1:55473/corporate_gym_isolated
+      SUPABASE_DATABASE_URL_DEV: postgresql://sc_booking_dev_writer:isolated@127.0.0.1:55473/corporate_gym_isolated
     steps:
       - uses: actions/checkout@v7
         with:

@@ -1,7 +1,32 @@
 -- DEV candidate. Dedicated NOLOGIN role; no inherited shared finance grants.
 BEGIN;
 CREATE ROLE sc_cg_finance_dev_v1 NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-GRANT sc_cg_finance_dev_v1 TO sport_center_app WITH INHERIT FALSE, SET TRUE, ADMIN FALSE;
+-- Select an observed, explicitly approved existing DEV runtime login, never
+-- grant the finance bridge to the entire sport_center_app NOLOGIN group.
+CREATE TABLE sport_center.cg_finance_runtime_actor_dev(
+ role_name name PRIMARY KEY, registered_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE sport_center.cg_finance_runtime_actor_dev ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON sport_center.cg_finance_runtime_actor_dev FROM PUBLIC,anon,authenticated,sport_center_app,sc_cg_finance_dev_v1;
+DO $cg$
+DECLARE actor name:=NULLIF(current_setting('sport_center.cg_dev_runtime_actor',true),'')::name;
+BEGIN
+ IF actor IS NULL OR NOT EXISTS(SELECT 1 FROM pg_roles r WHERE r.rolname=actor AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole AND pg_has_role(r.oid,'sport_center_app','USAGE'))
+ THEN RAISE EXCEPTION 'CG_VERIFIED_DEV_RUNTIME_LOGIN_REQUIRED'; END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles r WHERE r.rolname=actor AND pg_has_role(r.oid,'sc_cg_finance_dev_v1','USAGE'))
+ THEN RAISE EXCEPTION 'CG_FINANCE_ROLE_INHERITANCE_FORBIDDEN'; END IF;
+ EXECUTE format('GRANT sc_cg_finance_dev_v1 TO %I WITH INHERIT FALSE, SET TRUE, ADMIN FALSE',actor);
+ INSERT INTO sport_center.cg_finance_runtime_actor_dev(role_name) VALUES(actor);
+END $cg$;
+CREATE FUNCTION sport_center.cg_finance_runtime_allowed() RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $cg$
+ SELECT EXISTS(SELECT 1 FROM sport_center.cg_finance_runtime_actor_dev a JOIN pg_roles r ON r.rolname=a.role_name
+ WHERE a.role_name=session_user AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole
+ AND pg_has_role(r.oid,'sport_center_app','USAGE') AND pg_has_role(r.oid,'sc_cg_finance_dev_v1','SET')
+ AND NOT pg_has_role(r.oid,'sc_cg_finance_dev_v1','USAGE'))
+$cg$;
+REVOKE ALL ON FUNCTION sport_center.cg_finance_runtime_allowed() FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION sport_center.cg_finance_runtime_allowed() TO sport_center_app,sc_cg_finance_dev_v1;
 GRANT USAGE ON SCHEMA public,sport_center TO sc_cg_finance_dev_v1;
 -- Do not activate dormant refund policies for the application role.
 -- Migration aborts for any unexpected broad application grants.
@@ -12,7 +37,7 @@ BEGIN
    IF NOT EXISTS(SELECT 1 FROM pg_class WHERE oid=to_regclass('public.'||t) AND relrowsecurity) THEN
      RAISE EXCEPTION 'CG_FINANCE_RLS_REQUIRED: %',t;
    END IF;
-   IF has_table_privilege('sport_center_app','public.'||t,'SELECT,INSERT,UPDATE,DELETE') THEN
+   IF (has_table_privilege('sport_center_app','public.'||t,'SELECT,INSERT,UPDATE,DELETE') OR EXISTS(SELECT 1 FROM sport_center.cg_finance_runtime_actor_dev a WHERE has_table_privilege(a.role_name,'public.'||t,'SELECT,INSERT,UPDATE,DELETE'))) THEN
      RAISE EXCEPTION 'CG_UNEXPECTED_DIRECT_FINANCE_GRANT: %',t;
    END IF;
  END LOOP;
@@ -24,13 +49,13 @@ GRANT SELECT ON sport_center.corporate_gym_invoice_bindings,sport_center.corpora
  sport_center.corporate_gym_withholding_allocations TO sc_cg_finance_dev_v1;
 GRANT SELECT(mutation_key,status) ON sport_center.bank_mutations TO sc_cg_finance_dev_v1;
 GRANT SELECT(is_locked,period_start,period_end) ON sport_center.accounting_period_locks TO sc_cg_finance_dev_v1;
-CREATE POLICY cg_finance_evidence_invoice_bindings ON sport_center.corporate_gym_invoice_bindings FOR SELECT TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app');
-CREATE POLICY cg_finance_evidence_invoice_postings ON sport_center.corporate_gym_invoice_postings FOR SELECT TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app');
-CREATE POLICY cg_finance_evidence_settlements ON sport_center.corporate_gym_settlements FOR SELECT TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app');
-CREATE POLICY cg_finance_evidence_withholding_reviews ON sport_center.corporate_gym_withholding_reviews FOR SELECT TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app');
-CREATE POLICY cg_finance_evidence_withholding_allocations ON sport_center.corporate_gym_withholding_allocations FOR SELECT TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app');
-CREATE POLICY cg_finance_evidence_bank_mutations ON sport_center.bank_mutations FOR SELECT TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app');
-CREATE POLICY cg_finance_evidence_accounting_period_locks ON sport_center.accounting_period_locks FOR SELECT TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app');
+CREATE POLICY cg_finance_evidence_invoice_bindings ON sport_center.corporate_gym_invoice_bindings FOR SELECT TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed());
+CREATE POLICY cg_finance_evidence_invoice_postings ON sport_center.corporate_gym_invoice_postings FOR SELECT TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed());
+CREATE POLICY cg_finance_evidence_settlements ON sport_center.corporate_gym_settlements FOR SELECT TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed());
+CREATE POLICY cg_finance_evidence_withholding_reviews ON sport_center.corporate_gym_withholding_reviews FOR SELECT TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed());
+CREATE POLICY cg_finance_evidence_withholding_allocations ON sport_center.corporate_gym_withholding_allocations FOR SELECT TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed());
+CREATE POLICY cg_finance_evidence_bank_mutations ON sport_center.bank_mutations FOR SELECT TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed());
+CREATE POLICY cg_finance_evidence_accounting_period_locks ON sport_center.accounting_period_locks FOR SELECT TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed());
 GRANT SELECT ON public.financial_periods,public.accounting_period_locks,public.financial_closings,public.accounting_journals,public.chart_of_accounts,
  public.accounting_entries,public.accounting_entry_lines,public.fleet_ledger_entries,public.gl_tax_lines,public.bank_mutation_imports,public.bank_reconciliation_matches,public.bank_reconciliation_audit TO sc_cg_finance_dev_v1;
 GRANT SELECT(company_id,bank_journal_id) ON public.accounting_settings TO sc_cg_finance_dev_v1;
@@ -54,37 +79,37 @@ BEGIN
   EXECUTE format('GRANT USAGE ON SEQUENCE %s TO sc_cg_finance_dev_v1',seq);
  END LOOP;
 END $cg$;
-CREATE POLICY cg_finance_scope ON public.financial_periods AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1)) WITH CHECK(session_user='sport_center_app' AND (company_id=1));
+CREATE POLICY cg_finance_scope ON public.financial_periods AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1)) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1));
 CREATE POLICY cg_finance_read ON public.financial_periods FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.accounting_period_locks AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id IN(0,1))) WITH CHECK(session_user='sport_center_app' AND (company_id IN(0,1)));
+CREATE POLICY cg_finance_scope ON public.accounting_period_locks AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id IN(0,1))) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id IN(0,1)));
 CREATE POLICY cg_finance_read ON public.accounting_period_locks FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.financial_closings AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1)) WITH CHECK(session_user='sport_center_app' AND (company_id=1));
+CREATE POLICY cg_finance_scope ON public.financial_closings AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1)) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1));
 CREATE POLICY cg_finance_read ON public.financial_closings FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.accounting_journals AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1)) WITH CHECK(session_user='sport_center_app' AND (company_id=1));
+CREATE POLICY cg_finance_scope ON public.accounting_journals AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1)) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1));
 CREATE POLICY cg_finance_read ON public.accounting_journals FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.chart_of_accounts AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1)) WITH CHECK(session_user='sport_center_app' AND (company_id=1));
+CREATE POLICY cg_finance_scope ON public.chart_of_accounts AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1)) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1));
 CREATE POLICY cg_finance_read ON public.chart_of_accounts FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.accounting_settings AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1)) WITH CHECK(session_user='sport_center_app' AND (company_id=1));
+CREATE POLICY cg_finance_scope ON public.accounting_settings AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1)) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1));
 CREATE POLICY cg_finance_read ON public.accounting_settings FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.company_bank_accounts AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1)) WITH CHECK(session_user='sport_center_app' AND (company_id=1));
+CREATE POLICY cg_finance_scope ON public.company_bank_accounts AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1)) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1));
 CREATE POLICY cg_finance_read ON public.company_bank_accounts FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.bank_mutations AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1)) WITH CHECK(session_user='sport_center_app' AND (company_id=1));
+CREATE POLICY cg_finance_scope ON public.bank_mutations AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1)) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1));
 CREATE POLICY cg_finance_read ON public.bank_mutations FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.bank_mutation_imports AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1 AND EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.import_row_id=bank_mutation_imports.id AND m.import_batch_id=bank_mutation_imports.import_batch_id AND m.company_id=1))) WITH CHECK(session_user='sport_center_app' AND (company_id=1 AND EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.import_row_id=bank_mutation_imports.id AND m.import_batch_id=bank_mutation_imports.import_batch_id AND m.company_id=1)));
+CREATE POLICY cg_finance_scope ON public.bank_mutation_imports AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.import_row_id=bank_mutation_imports.id AND m.import_batch_id=bank_mutation_imports.import_batch_id AND m.company_id=1))) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.import_row_id=bank_mutation_imports.id AND m.import_batch_id=bank_mutation_imports.import_batch_id AND m.company_id=1)));
 CREATE POLICY cg_finance_read ON public.bank_mutation_imports FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.bank_reconciliation_matches AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.id=bank_reconciliation_matches.mutation_id AND m.company_id=1))) WITH CHECK(session_user='sport_center_app' AND (EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.id=bank_reconciliation_matches.mutation_id AND m.company_id=1)));
+CREATE POLICY cg_finance_scope ON public.bank_reconciliation_matches AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.id=bank_reconciliation_matches.mutation_id AND m.company_id=1))) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.id=bank_reconciliation_matches.mutation_id AND m.company_id=1)));
 CREATE POLICY cg_finance_read ON public.bank_reconciliation_matches FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.bank_sheet_configs AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1 AND lower(btrim(tab_name))='mutasidev')) WITH CHECK(session_user='sport_center_app' AND (company_id=1 AND lower(btrim(tab_name))='mutasidev'));
+CREATE POLICY cg_finance_scope ON public.bank_sheet_configs AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND lower(btrim(tab_name))='mutasidev')) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND lower(btrim(tab_name))='mutasidev'));
 CREATE POLICY cg_finance_read ON public.bank_sheet_configs FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.accounting_entries AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1 AND source::text IN ('sport_center_invoice','bank_reconciliation','sport_center_corporate_withholding'))) WITH CHECK(session_user='sport_center_app' AND (company_id=1 AND source::text IN ('sport_center_invoice','bank_reconciliation','sport_center_corporate_withholding')));
+CREATE POLICY cg_finance_scope ON public.accounting_entries AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND source::text IN ('sport_center_invoice','bank_reconciliation','sport_center_corporate_withholding'))) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND source::text IN ('sport_center_invoice','bank_reconciliation','sport_center_corporate_withholding')));
 CREATE POLICY cg_finance_read ON public.accounting_entries FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.accounting_entry_lines AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.id=accounting_entry_lines.entry_id AND e.source_module='corporate_gym'))) WITH CHECK(session_user='sport_center_app' AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.id=accounting_entry_lines.entry_id AND e.source_module='corporate_gym')));
+CREATE POLICY cg_finance_scope ON public.accounting_entry_lines AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.id=accounting_entry_lines.entry_id AND e.source_module='corporate_gym'))) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.id=accounting_entry_lines.entry_id AND e.source_module='corporate_gym')));
 CREATE POLICY cg_finance_read ON public.accounting_entry_lines FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.fleet_ledger_entries AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.company_id=1 AND e.source_module='corporate_gym' AND e.source::text=fleet_ledger_entries.source_type AND e.source_id=fleet_ledger_entries.source_id AND e.entry_number=fleet_ledger_entries.source_ref))) WITH CHECK(session_user='sport_center_app' AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.company_id=1 AND e.source_module='corporate_gym' AND e.source::text=fleet_ledger_entries.source_type AND e.source_id=fleet_ledger_entries.source_id AND e.entry_number=fleet_ledger_entries.source_ref)));
+CREATE POLICY cg_finance_scope ON public.fleet_ledger_entries AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.company_id=1 AND e.source_module='corporate_gym' AND e.source::text=fleet_ledger_entries.source_type AND e.source_id=fleet_ledger_entries.source_id AND e.entry_number=fleet_ledger_entries.source_ref))) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.company_id=1 AND e.source_module='corporate_gym' AND e.source::text=fleet_ledger_entries.source_type AND e.source_id=fleet_ledger_entries.source_id AND e.entry_number=fleet_ledger_entries.source_ref)));
 CREATE POLICY cg_finance_read ON public.fleet_ledger_entries FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.gl_tax_lines AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.id=gl_tax_lines.accounting_entry_id AND e.source_module='corporate_gym' AND e.source::text='sport_center_invoice'))) WITH CHECK(session_user='sport_center_app' AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.id=gl_tax_lines.accounting_entry_id AND e.source_module='corporate_gym' AND e.source::text='sport_center_invoice')));
+CREATE POLICY cg_finance_scope ON public.gl_tax_lines AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.id=gl_tax_lines.accounting_entry_id AND e.source_module='corporate_gym' AND e.source::text='sport_center_invoice'))) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (company_id=1 AND EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.id=gl_tax_lines.accounting_entry_id AND e.source_module='corporate_gym' AND e.source::text='sport_center_invoice')));
 CREATE POLICY cg_finance_read ON public.gl_tax_lines FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
-CREATE POLICY cg_finance_scope ON public.bank_reconciliation_audit AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(session_user='sport_center_app' AND (EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.id=bank_reconciliation_audit.mutation_id AND m.company_id=1))) WITH CHECK(session_user='sport_center_app' AND (EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.id=bank_reconciliation_audit.mutation_id AND m.company_id=1)));
+CREATE POLICY cg_finance_scope ON public.bank_reconciliation_audit AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1 USING(sport_center.cg_finance_runtime_allowed() AND (EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.id=bank_reconciliation_audit.mutation_id AND m.company_id=1))) WITH CHECK(sport_center.cg_finance_runtime_allowed() AND (EXISTS(SELECT 1 FROM public.bank_mutations m WHERE m.id=bank_reconciliation_audit.mutation_id AND m.company_id=1)));
 CREATE POLICY cg_finance_read ON public.bank_reconciliation_audit FOR SELECT TO sc_cg_finance_dev_v1 USING(true);
 CREATE POLICY cg_finance_write ON public.accounting_entries FOR INSERT TO sc_cg_finance_dev_v1 WITH CHECK(source_module='corporate_gym' AND company_id=1 AND ((source::text='sport_center_invoice' AND source_schema='sport_center' AND source_table='company_invoices' AND EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b WHERE b.invoice_id=accounting_entries.source_id)) OR (source::text='bank_reconciliation' AND source_schema='public' AND source_table='bank_mutations' AND EXISTS(SELECT 1 FROM public.bank_reconciliation_matches m WHERE m.mutation_id=accounting_entries.source_id AND m.status='approved' AND m.candidate_source='sport_center.company_invoices' AND EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b WHERE b.invoice_id::text=m.candidate_id))) OR (source::text='sport_center_corporate_withholding' AND source_schema='sport_center' AND source_table='corporate_gym_withholding_documents' AND EXISTS(SELECT 1 FROM sport_center.corporate_gym_withholding_reviews w WHERE w.document_id=accounting_entries.source_id))) AND status::text='draft' AND entry_status='DRAFT' AND total_debit=total_credit AND total_debit>0);
 CREATE POLICY cg_finance_post ON public.accounting_entries FOR UPDATE TO sc_cg_finance_dev_v1 USING(source_module='corporate_gym' AND company_id=1 AND ((source::text='sport_center_invoice' AND source_schema='sport_center' AND source_table='company_invoices' AND EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b WHERE b.invoice_id=accounting_entries.source_id)) OR (source::text='bank_reconciliation' AND source_schema='public' AND source_table='bank_mutations' AND EXISTS(SELECT 1 FROM public.bank_reconciliation_matches m WHERE m.mutation_id=accounting_entries.source_id AND m.status='approved' AND m.candidate_source='sport_center.company_invoices' AND EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b WHERE b.invoice_id::text=m.candidate_id))) OR (source::text='sport_center_corporate_withholding' AND source_schema='sport_center' AND source_table='corporate_gym_withholding_documents' AND EXISTS(SELECT 1 FROM sport_center.corporate_gym_withholding_reviews w WHERE w.document_id=accounting_entries.source_id))) AND status::text='draft') WITH CHECK(source_module='corporate_gym' AND company_id=1 AND ((source::text='sport_center_invoice' AND source_schema='sport_center' AND source_table='company_invoices' AND EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b WHERE b.invoice_id=accounting_entries.source_id)) OR (source::text='bank_reconciliation' AND source_schema='public' AND source_table='bank_mutations' AND EXISTS(SELECT 1 FROM public.bank_reconciliation_matches m WHERE m.mutation_id=accounting_entries.source_id AND m.status='approved' AND m.candidate_source='sport_center.company_invoices' AND EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b WHERE b.invoice_id::text=m.candidate_id))) OR (source::text='sport_center_corporate_withholding' AND source_schema='sport_center' AND source_table='corporate_gym_withholding_documents' AND EXISTS(SELECT 1 FROM sport_center.corporate_gym_withholding_reviews w WHERE w.document_id=accounting_entries.source_id))) AND status::text='posted' AND entry_status='POSTED');
@@ -120,7 +145,7 @@ CREATE TRIGGER cg_finance_field_guard BEFORE UPDATE ON public.bank_mutation_impo
 -- privileged write bridge. It detects duplicates hidden by tenant RLS.
 CREATE FUNCTION sport_center.cg_bank_identity_conflict(p_id integer) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $cg$
- SELECT CASE WHEN session_user<>'sport_center_app' THEN true ELSE COALESCE((SELECT
+ SELECT CASE WHEN NOT sport_center.cg_finance_runtime_allowed() THEN true ELSE COALESCE((SELECT
  EXISTS(SELECT 1 FROM public.bank_mutations other WHERE other.id<>m.id AND other.status<>'rejected' AND (other.canonical_key=m.canonical_key OR other.mutation_key=m.mutation_key OR (m.import_row_id IS NOT NULL AND other.import_row_id=m.import_row_id AND other.import_batch_id=m.import_batch_id)))
  OR EXISTS(SELECT 1 FROM public.bank_reconciliation_matches r WHERE r.mutation_id=m.id AND r.status IN('approved','posted','reconciled'))
  OR EXISTS(SELECT 1 FROM public.accounting_entries e WHERE e.source::text='bank_reconciliation' AND e.source_id=m.id)
@@ -185,7 +210,7 @@ CREATE CONSTRAINT TRIGGER cg_finance_source_complete AFTER INSERT ON sport_cente
 -- finance role switching or accounting writes during the X904 policy check.
 CREATE FUNCTION sport_center.cg_finance_posted_invoice(p_invoice integer,p_entry integer) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $cg$
- SELECT session_user='sport_center_app' AND EXISTS(
+ SELECT sport_center.cg_finance_runtime_allowed() AND EXISTS(
  SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b
  JOIN sport_center.corporate_gym_invoice_postings p USING(finance_request_id)
  JOIN public.accounting_entries e ON e.id=p.public_entry_id

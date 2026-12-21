@@ -65,7 +65,7 @@ export async function reviewCorporateSettlement(tx:IssueTx,contractId:number,req
  // Reuse the two existing canonical ingestion sources. Never produce a new
  // bank mutation or backfill identity on an unmatched legacy row.
  const bankSource=m.source==="bank_import"?"bank_import":"google_sheet";
- let batch:number|null=null,importRow:number|null=null,sheetConfigId:number|null=null;
+ let batch:number|null=null,importRow:number|null=null,sheetConfigId:number|null=null,manualProofId:string|null=null;
  if(bankSource==="bank_import"){
    batch=id(m.import_batch_id);importRow=id(m.import_row_id);
    if(m.sheet_config_id!=null)businessConflict("Sumber mutasi ambigu");
@@ -81,8 +81,15 @@ export async function reviewCorporateSettlement(tx:IssueTx,contractId:number,req
    const normalized=String(m.description??"").toUpperCase().replace(/\s+/g," ").replace(/[^A-Z0-9 ]/g,"").trim();
    const canonical=createHash("sha256").update([1,id(m.bank_account_id),day,0,Math.round(amount*100),normalized].join("|"),"utf8").digest("hex");
    if(canonical!==m.canonical_key)businessConflict("Canonical key Google Sheet tidak cocok; sinkronisasi official diperlukan");
-   await financeOne(tx,sql`SELECT id FROM public.bank_sheet_configs WHERE id=${sheetConfigId} AND company_id=1 AND bank_account_id=${id(m.bank_account_id)}
-    AND is_active AND lower(btrim(tab_name))='mutasidev' AND last_synced_at IS NOT NULL AND last_sync_status='ok'`,"Konfigurasi sync bank DEV belum aktif/terverifikasi");
+   const cfg=await financeOne(tx,sql`SELECT id,is_active,last_sync_status,last_synced_at FROM public.bank_sheet_configs WHERE id=${sheetConfigId} AND company_id=1 AND bank_account_id=${id(m.bank_account_id)}
+    AND lower(btrim(tab_name))='mutasidev'`,"Konfigurasi sync bank DEV tidak cocok");
+   if(cfg.is_active===true){
+    if(!["ok","success"].includes(String(cfg.last_sync_status))||cfg.last_synced_at==null)businessConflict("Sinkronisasi bank DEV belum berhasil");
+   }else{
+    const proof=await financeOne(tx,sql`SELECT id::text FROM sport_center.cg_dev_bank_sync_proofs WHERE mutation_id=${mutationId} AND config_id=${sheetConfigId} AND canonical_key=${canonical} AND bank_account_id=${id(m.bank_account_id)}`,"Konfigurasi nonaktif dan belum memiliki bukti pemulihan bank DEV manual");
+    if(!/^[1-9]\d*$/.test(String(proof.id)))businessConflict("Identitas bukti sinkronisasi manual tidak valid");
+    manualProofId=String(proof.id);
+   }
  }
  const conflicts=await financeOne(tx,sql`SELECT sport_center.cg_bank_identity_conflict(${mutationId}) AS used`,"Status alokasi bank tidak dapat dibaca");
  if(conflicts.used!==false)businessConflict("Mutasi sudah digunakan atau memiliki identitas yang tumpang tindih");
@@ -96,7 +103,7 @@ export async function reviewCorporateSettlement(tx:IssueTx,contractId:number,req
  if(Number(coa.id)===Number(ar.id))businessConflict("COA bank dan AR tidak boleh sama");
  await assertOpenIssuePeriod(tx,day);
  const review={contractId,requestId,invoiceId,invoiceNumber:String(i.invoice_number),mutationId,mutationKey:key,
-    canonicalKey:String(m.canonical_key),bankSource,sheetConfigId,bankDate:day,bankAccountId:id(m.bank_account_id),importBatchId:batch,importRowId:importRow,
+    canonicalKey:String(m.canonical_key),bankSource,sheetConfigId,manualProofId,bankDate:day,bankAccountId:id(m.bank_account_id),importBatchId:batch,importRowId:importRow,
     description:String(m.description),amount,paidBefore:paid,remainingBefore:remaining,remainingAfter:remaining-amount,pph,withholding,bankCoa:{id:id(coa.id),code:String(coa.code),name:String(coa.name)},
     arCoa:{id:id(ar.id),code:String(ar.code),name:String(ar.name)},journalId:id(journal.id),issuedEntry};
  return {...review,reviewRevision:corporateGymReviewHash(review)};
@@ -141,8 +148,8 @@ export async function postCorporateSettlement(tx:IssueTx,r:SettlementReview,acto
  if(r.bankSource==="bank_import") await financeOne(tx,sql`UPDATE public.bank_mutation_imports SET journal_entry_id=${entry},reconciliation_status='RECONCILED',linked_transaction_type='sport_center_invoice',
    linked_transaction_id=${r.invoiceId} WHERE id=${r.importRowId} AND import_batch_id=${r.importBatchId} AND journal_entry_id IS NULL RETURNING id`,"Baris import telah digunakan");
  await tx.execute(sql`INSERT INTO sport_center.corporate_gym_settlements(finance_request_id,mutation_id,mutation_key,bank_date,settled_amount,public_entry_id,
-   local_journal_id,review_revision,settled_by,bank_source,canonical_key,import_batch_id,import_row_id,sheet_config_id) VALUES(${r.requestId},${r.mutationId},${r.mutationKey},${r.bankDate}::date,${r.amount},${entry},${local},${r.reviewRevision},${actor},${r.bankSource},${r.canonicalKey},${r.importBatchId},${r.importRowId},${r.sheetConfigId})`);
- await financeExec(tx,sql`INSERT INTO public.bank_reconciliation_audit(mutation_id,action,actor,meta) VALUES(${r.mutationId},'CANONICAL_POSTED',${who},${JSON.stringify({source_module:"corporate_gym",contract:"bank-reconciliation-canonical-v1",invoice_id:r.invoiceId,journal_entry_id:entry,canonical_key:r.canonicalKey,bank_source:r.bankSource})}::jsonb)`);
+   local_journal_id,review_revision,settled_by,bank_source,canonical_key,import_batch_id,import_row_id,sheet_config_id,manual_sync_proof_id) VALUES(${r.requestId},${r.mutationId},${r.mutationKey},${r.bankDate}::date,${r.amount},${entry},${local},${r.reviewRevision},${actor},${r.bankSource},${r.canonicalKey},${r.importBatchId},${r.importRowId},${r.sheetConfigId},${r.manualProofId}::bigint)`);
+ await financeExec(tx,sql`INSERT INTO public.bank_reconciliation_audit(mutation_id,action,actor,meta) VALUES(${r.mutationId},'CANONICAL_POSTED',${who},${JSON.stringify({source_module:"corporate_gym",contract:"bank-reconciliation-canonical-v1",invoice_id:r.invoiceId,journal_entry_id:entry,canonical_key:r.canonicalKey,bank_source:r.bankSource,manual_sync_proof_id:r.manualProofId})}::jsonb)`);
  const withholdingEntryId=r.withholding?await postCorporateWithholding(tx,r.withholding,r.requestId,r.arCoa,actor):null;
  const paymentStatus=r.remainingAfter===0?"paid":"partial_paid";
  await one(tx,sql`UPDATE sport_center.company_invoices SET invoice_status=${paymentStatus},status=${paymentStatus},

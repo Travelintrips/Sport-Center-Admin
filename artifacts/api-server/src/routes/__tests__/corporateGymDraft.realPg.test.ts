@@ -10,7 +10,7 @@ import router from "../corporateGymDrafts";
 
 const url=process.env.CORPORATE_GYM_ISOLATED_PG;
 if (url && (url !== "postgresql://postgres:isolated@127.0.0.1:55473/corporate_gym_isolated" ||
-  process.env.SUPABASE_DATABASE_URL_DEV !== "postgresql://sport_center_app:isolated@127.0.0.1:55473/corporate_gym_isolated" ||
+  process.env.SUPABASE_DATABASE_URL_DEV !== "postgresql://sc_booking_dev_writer:isolated@127.0.0.1:55473/corporate_gym_isolated" ||
   process.env.NODE_ENV !== "test" || process.env.APP_ENV !== "development" ||
   process.env.GYM_CORPORATE_DRAFT_ENABLED !== "true" || !!process.env.SUPABASE_DATABASE_URL))
   throw new Error("DISPOSABLE_CORPORATE_GYM_DB_REQUIRED");
@@ -33,7 +33,12 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
   beforeAll(async()=>{
     if((await pool.query("SELECT to_regnamespace('sport_center') AS existing")).rows[0].existing) throw Error("Database must be empty");
     await pool.query(`CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN;
-      CREATE ROLE sport_center_app LOGIN PASSWORD 'isolated' NOSUPERUSER NOBYPASSRLS;
+      CREATE ROLE sport_center_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
+      CREATE ROLE sc_booking_dev_writer LOGIN PASSWORD 'isolated' NOSUPERUSER NOBYPASSRLS;
+      CREATE ROLE sc_unapproved_dev_login LOGIN PASSWORD 'isolated' NOSUPERUSER NOBYPASSRLS;
+      GRANT sport_center_app TO sc_booking_dev_writer,sc_unapproved_dev_login WITH INHERIT TRUE, SET FALSE;
+      CREATE ROLE bizportal_finance_cst_login_dev LOGIN PASSWORD 'isolated' NOSUPERUSER NOBYPASSRLS;
+      CREATE ROLE bizportal_finance_diva_login_dev LOGIN PASSWORD 'isolated' NOSUPERUSER NOBYPASSRLS;
       CREATE SCHEMA sport_center; GRANT USAGE ON SCHEMA sport_center TO sport_center_app,anon,authenticated;
       CREATE TABLE sport_center.users(id int PRIMARY KEY,name text,company_name text,role text,account_status text,account_type text,payment_terms_days int,allow_monthly_billing boolean,monthly_credit_limit numeric);
       INSERT INTO sport_center.users VALUES (1,'QA Owner',null,'owner','active','personal',0,false,0),(2,'QA Company','PT QA','customer','active','company',30,true,1200000),(3,'QA Customer',null,'customer','active','personal',0,false,0),(4,'QA Admin',null,'admin','active','personal',0,false,0);
@@ -49,8 +54,13 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     await pool.query(readFileSync(new URL("../../../migrations/20261225_corporate_gym_deny_first_enrollment.sql",import.meta.url),"utf8"));
     await pool.query(readFileSync(new URL("../../../migrations/20261226_corporate_gym_claim_gate.sql",import.meta.url),"utf8"));
     await pool.query(readFileSync(new URL("../../../migrations/20261227_corporate_gym_ar_subledger.sql",import.meta.url),"utf8"));
-    await pool.query(readFileSync(new URL("../../../migrations/20261228_corporate_gym_finance_bridge.sql",import.meta.url),"utf8"));
+    await pool.query("SET sport_center.cg_dev_runtime_actor='sc_booking_dev_writer';\n"+readFileSync(new URL("../../../migrations/20261228_corporate_gym_finance_bridge.sql",import.meta.url),"utf8")+"\nRESET sport_center.cg_dev_runtime_actor;");
+    await pool.query(readFileSync(new URL("../../../migrations/20261229_corporate_gym_report_and_recovery.sql",import.meta.url),"utf8"));
     await pool.query("GRANT SELECT ON public.cg_qa_projection_switch TO sc_cg_finance_dev_v1");
+    await pool.query(readFileSync(new URL("../../../migrations/rollback/20261229_corporate_gym_phase9_pre_transaction.sql",import.meta.url),"utf8"));
+    const rollbackState=(await pool.query("SELECT to_regclass('public.cg_corporate_ar_aging_dev') IS NULL AS report_removed,to_regclass('sport_center.cg_dev_bank_sync_proofs') IS NULL AS proof_removed,to_regclass('public.ar_subledger') IS NOT NULL AS central_ar_intact")).rows[0];
+    expect(rollbackState).toEqual({report_removed:true,proof_removed:true,central_ar_intact:true});
+    await pool.query(readFileSync(new URL("../../../migrations/20261229_corporate_gym_report_and_recovery.sql",import.meta.url),"utf8"));
   });
   afterAll(async()=>{await appPool.end();await pool.end();});
   test("anonymous and customer refused; owner can list company",async()=>{
@@ -332,12 +342,20 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const secondMutation=(await pool.query(`INSERT INTO public.bank_mutations(company_id,bank_account_id,transaction_date,description,mutation_key,amount,credit_amount,debit_amount,direction,status,source,sheet_config_id,source_classification,canonical_key)
     VALUES(1,'1',$1,'QA Corporate remainder','QA-CG-BANK-2',90000,90000,0,'IN','unmatched','google_sheet',$2,'actual_bank_mutation',$3) RETURNING id`,[day,config,canonical])).rows[0].id;
     expect((await request(app).post(endpoint+"/settlement-review").set("Authorization",admin).send({mutationId:secondMutation})).status).toBe(400);
-    await pool.query("UPDATE public.bank_sheet_configs SET is_active=true WHERE id=$1",[config]);
+    // Fixture proves official manual recovery can keep the source disabled.
+    await pool.query("UPDATE public.bank_sheet_configs SET is_active=true,last_sync_status='success' WHERE id=$1",[config]);
     await pool.query("UPDATE public.bank_mutations SET canonical_key='QA-WRONG-KEY' WHERE id=$1",[secondMutation]);
     expect((await request(app).post(endpoint+"/settlement-review").set("Authorization",admin).send({mutationId:secondMutation})).status).toBe(400);
     await pool.query("UPDATE public.bank_mutations SET canonical_key=$1 WHERE id=$2",[canonical,secondMutation]);
+    // Exact successful status emitted by existing BizPortal sync.
+    expect((await request(app).post(endpoint+"/settlement-review").set("Authorization",admin).send({mutationId:secondMutation})).status).toBe(200);
+    await pool.query("UPDATE public.bank_sheet_configs SET is_active=false WHERE id=$1",[config]);
+    expect((await request(app).post(endpoint+"/settlement-review").set("Authorization",admin).send({mutationId:secondMutation})).status).toBe(400);
+    const proof=(await pool.query("INSERT INTO sport_center.cg_dev_bank_sync_proofs(mutation_id,config_id,bank_account_id,canonical_key,source_row_number,run_id,manifest_sha256) VALUES($1,$2,1,$3,2,gen_random_uuid(),$4) RETURNING id::text",[secondMutation,config,canonical,"a".repeat(64)])).rows[0].id;
+    await expect(pool.query("UPDATE sport_center.cg_dev_bank_sync_proofs SET source_row_number=3 WHERE id=$1",[proof])).rejects.toMatchObject({code:"23514"});
+
     const rr=await request(app).post(endpoint+"/settlement-review").set("Authorization",admin).send({mutationId:secondMutation});
-    expect(rr.status).toBe(200);expect(rr.body).toMatchObject({remainingAfter:0,bankSource:"google_sheet",importRowId:null});
+    expect(rr.status).toBe(200);expect(rr.body).toMatchObject({remainingAfter:0,bankSource:"google_sheet",importRowId:null,manualProofId:proof});
     expect((await request(app).post(endpoint+"/settle").set("Authorization",admin).send({mutationId:secondMutation,reviewRevision:rr.body.reviewRevision})).status).toBe(201);
     expect((await pool.query("SELECT invoice_status,paid_amount::int,remaining_amount::int FROM sport_center.company_invoices WHERE id=$1",[invoice.body.invoiceId])).rows[0]).toEqual({invoice_status:"paid",paid_amount:150000,remaining_amount:0});
     const post=await access(newId);expect(post.body).toMatchObject({status:"awaiting_ack",targetGroup:1,eligibility:"eligible_paid"});
@@ -346,7 +364,8 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect((await pool.query("SELECT count(*)::int n FROM sport_center.sport_membership_payments")).rows[0].n).toBe(0);
     expect((await pool.query("SELECT count(*)::int n FROM public.bank_mutations")).rows[0].n).toBe(2);
     expect((await pool.query("SELECT count(*)::int n FROM public.bank_mutation_imports")).rows[0].n).toBe(1);
-    expect((await pool.query("SELECT bank_source,canonical_key,sheet_config_id FROM sport_center.corporate_gym_settlements WHERE mutation_id=$1",[secondMutation])).rows[0]).toEqual({bank_source:"google_sheet",canonical_key:canonical,sheet_config_id:config});
+    expect((await pool.query("SELECT bank_source,canonical_key,sheet_config_id,manual_sync_proof_id::text FROM sport_center.corporate_gym_settlements WHERE mutation_id=$1",[secondMutation])).rows[0]).toEqual({bank_source:"google_sheet",canonical_key:canonical,sheet_config_id:config,manual_sync_proof_id:proof});
+    expect((await pool.query("SELECT is_active FROM public.bank_sheet_configs WHERE id=$1",[config])).rows[0].is_active).toBe(false);
     expect((await pool.query("SELECT count(*)::int n FROM public.bank_reconciliation_audit WHERE action='CANONICAL_POSTED'")).rows[0].n).toBe(2);
     expect((await pool.query("SELECT count(*)::int n FROM sport_center.company_invoices WHERE company_customer_id=5")).rows[0].n).toBe(1);
     delete process.env.GYM_CORPORATE_X904_COMMANDS_ENABLED;
@@ -459,7 +478,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
 
   test("finance bridge remains explicit and rejects direct app, cross-company and locked-period writes",async()=>{
     const role=(await appPool.query("SELECT current_user AS actor,pg_has_role(session_user,'sc_cg_finance_dev_v1','SET') AS may_set,pg_has_role(session_user,'sc_cg_finance_dev_v1','USAGE') AS inherited,has_table_privilege(current_user,'public.accounting_entries','SELECT') AS direct")).rows[0];
-    expect(role).toEqual({actor:"sport_center_app",may_set:true,inherited:false,direct:false});
+    expect(role).toEqual({actor:"sc_booking_dev_writer",may_set:true,inherited:false,direct:false});
     await expect(appPool.query("SELECT id FROM public.accounting_entries")).rejects.toMatchObject({code:"42501"});
     await pool.query("INSERT INTO public.financial_periods(company_id,year,month,is_closed) VALUES(2,2031,1,false)");
     const client=await appPool.connect();
@@ -469,8 +488,29 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
       expect((await client.query("UPDATE public.financial_periods SET is_closed=true WHERE company_id=1")).rowCount).toBe(0);
       await expect(client.query("SELECT secret_sheet_id FROM public.bank_sheet_configs")).rejects.toMatchObject({code:"42501"});
       await client.query("ROLLBACK");
-      expect((await client.query("SELECT current_user AS actor")).rows[0].actor).toBe("sport_center_app");
+      expect((await client.query("SELECT current_user AS actor")).rows[0].actor).toBe("sc_booking_dev_writer");
     }finally{await client.query("ROLLBACK");client.release();}
+  });
+
+  test("BizPortal existing CST finance login reads balanced GL and AR, Diva denied, rollback held after transactions",async()=>{
+    const login=new pg.Pool({connectionString:"postgresql://bizportal_finance_cst_login_dev:isolated@127.0.0.1:55473/corporate_gym_isolated"});
+    const other=new pg.Pool({connectionString:"postgresql://bizportal_finance_diva_login_dev:isolated@127.0.0.1:55473/corporate_gym_isolated"});
+    const unapproved=new pg.Pool({connectionString:"postgresql://sc_unapproved_dev_login:isolated@127.0.0.1:55473/corporate_gym_isolated"});
+    try{
+      const ar=(await login.query("SELECT invoice_id,gross_amount::int,paid_amount::int,outstanding_amount::int,ar_balance::int,cash_paid::int,withheld::int,verified FROM public.cg_corporate_ar_aging_dev")).rows;
+      expect(ar.length).toBeGreaterThan(0);expect(ar.every(r=>r.verified&&r.ar_balance===r.outstanding_amount&&r.cash_paid+r.withheld===r.paid_amount)).toBe(true);
+      expect(ar.some(r=>r.gross_amount===111000&&r.withheld===10000&&r.cash_paid===101000&&r.outstanding_amount===0)).toBe(true);
+      expect((await login.query("SELECT count(*)::int n FROM public.cg_corporate_gl_dev WHERE source='bank_reconciliation'")).rows[0].n).toBeGreaterThan(0);
+      await expect(other.query("SELECT * FROM public.cg_corporate_ar_aging_dev")).rejects.toMatchObject({code:"42501"});
+      expect((await unapproved.query("SELECT sport_center.cg_finance_runtime_allowed() AS allowed")).rows[0].allowed).toBe(false);
+      await expect(unapproved.query("SET ROLE sc_cg_finance_dev_v1")).rejects.toMatchObject({code:"42501"});
+      const c=await pool.connect();
+      try{
+       await expect(c.query(readFileSync(new URL("../../../migrations/rollback/20261229_corporate_gym_phase9_pre_transaction.sql",import.meta.url),"utf8"))).rejects.toMatchObject({code:"23514"});
+       await c.query("ROLLBACK");
+      }finally{c.release();}
+      expect((await login.query("SELECT count(*)::int n FROM public.cg_corporate_ar_aging_dev")).rows[0].n).toBe(ar.length);
+    }finally{await Promise.all([login.end(),other.end(),unapproved.end()]);}
   });
 
   test("central AR is source-qualified, isolated and cannot be rewritten by legacy finance",async()=>{

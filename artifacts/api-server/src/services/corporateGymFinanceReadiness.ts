@@ -5,7 +5,7 @@ const ROLE="sc_cg_finance_dev_v1";
 const notReady=()=>new CorporateGymInputError("Finance Corporate GYM belum siap: CG_FINANCE_ACCESS_NOT_READY. Transaksi belum diposting");
 
 export async function assertCorporateFinanceReady(tx:IssueTx,phase:"issue"|"settlement"){
- const membership=await tx.execute(sql`SELECT current_user='sport_center_app' AND session_user='sport_center_app'
+ const membership=await tx.execute(sql`SELECT current_user=session_user AND sport_center.cg_finance_runtime_allowed()
  AND COALESCE(pg_has_role(session_user,to_regrole(${ROLE}),'SET'),false)
  AND NOT COALESCE(pg_has_role(session_user,to_regrole(${ROLE}),'USAGE'),false) AS ready`);
  if(membership.rows[0]?.ready!==true)throw notReady();
