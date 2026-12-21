@@ -182,7 +182,12 @@ async function computeStrictQrisCandidate(mutation: BankMutation, executor: Matc
       effective_from AS "effectiveFrom",
       effective_until AS "effectiveUntil"
     FROM sport_center.uat_qris_mdr_configs
-  `).catch(() => ({ rows: [] as Array<Record<string, unknown>> }));
+  `).catch((error) => {
+    // PostgreSQL aborts a transaction after a failed statement. Never
+    // silently use incomplete matching evidence in an atomic date correction.
+    if (executor !== db) throw error;
+    return { rows: [] as Array<Record<string, unknown>> };
+  });
   const rules = (ruleRows.rows as Array<Record<string, unknown>>)
     .filter((row) => isCanonicalQrisProvider(row.provider) && row.provider !== "unknown")
     .map((row): QrisMdrRule => ({
@@ -500,7 +505,10 @@ export async function computeMatchesForMutation(mutation: BankMutation, executor
     })
     .from(companyInvoicesTable)
     .where(eq(companyInvoicesTable.status, "paid"))
-    .catch(() => []);
+    .catch((error) => {
+      if (executor !== db) throw error;
+      return [];
+    });
   const paidInvoiceIds = paidInvoices.map((invoice) => invoice.id);
   const invoiceLinks = paidInvoiceIds.length
     ? await executor
@@ -510,7 +518,10 @@ export async function computeMatchesForMutation(mutation: BankMutation, executor
         })
         .from(companyInvoiceItemsTable)
         .where(inArray(companyInvoiceItemsTable.invoiceId, paidInvoiceIds))
-        .catch(() => [])
+        .catch((error) => {
+      if (executor !== db) throw error;
+      return [];
+    })
     : [];
   const bookingIdsByInvoice = new Map<number, number[]>();
   for (const link of invoiceLinks) {
