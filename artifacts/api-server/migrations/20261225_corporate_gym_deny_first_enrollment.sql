@@ -27,7 +27,7 @@ ALTER TABLE sport_center.corporate_gym_device_assignments ALTER COLUMN membershi
 -- Prevent accidental ordinary renewal or manual group write for reserved
 -- corporate credentials. Existing queue result/ACK updates remain untouched.
 CREATE FUNCTION sport_center.guard_corporate_gym_reserved_pin() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,sport_center AS $cg_guard$
 BEGIN
  IF TG_TABLE_NAME='x904_user_commands' THEN
    IF EXISTS(SELECT 1 FROM sport_center.corporate_gym_new_enrollments WHERE device_serial=NEW.device_serial AND user_pin=NEW.user_pin)
@@ -45,7 +45,7 @@ BEGIN
    THEN RAISE EXCEPTION 'CG_MEMBERSHIP_BILLED_TO_COMPANY' USING ERRCODE='23514'; END IF;
  ELSE RAISE EXCEPTION 'CG_UNEXPECTED_TRIGGER_TABLE'; END IF;
  RETURN NEW;
-END $;
+END $cg_guard$;
 REVOKE ALL ON FUNCTION sport_center.guard_corporate_gym_reserved_pin() FROM PUBLIC,anon,authenticated;
 CREATE TRIGGER cg_queue_pin_guard BEFORE INSERT ON sport_center.x904_user_commands
  FOR EACH ROW EXECUTE FUNCTION sport_center.guard_corporate_gym_reserved_pin();
