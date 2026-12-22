@@ -1,0 +1,79 @@
+{
+  "scope": "SOURCE_ROLLBACK_PREPARATION_ONLY",
+  "review": {
+    "pr": 976,
+    "head": "618ab4d4c9957803193d8743780349f0f8cfd868",
+    "id": 6460221777,
+    "ownerId": 343134351,
+    "state": "APPROVED",
+    "submittedAt": "2026-12-22T12:53:13Z"
+  },
+  "backup": {
+    "result": "ACTUAL_SOURCE_BACKUP_AND_DISPOSABLE_ROLLBACK_PASS",
+    "reviewHead": "618ab4d4c9957803193d8743780349f0f8cfd868",
+    "reviewId": 6460221777,
+    "backupDirectory": "backup-source-976-20261222-125605-40b3a28a",
+    "cipherSha256": "6b412cafe3b4de7c2bf7aff259a67ab21ded378352c9ea3e4cdfdc1d5fc0bd85",
+    "cipherBytes": 75558,
+    "sourceFiles": 11,
+    "taskDefinitions": 5,
+    "candidateFiles": 6,
+    "rollbackBoundaries": 5,
+    "passed": 42,
+    "encryption": "DPAPI_CURRENT_USER",
+    "custodyProtected": true,
+    "actualSourceModified": false,
+    "actualTaskModified": false,
+    "actualCommands": 0,
+    "actualDeployment": false,
+    "actualOSRollback": false,
+    "backupScope": "SOURCE_TASK_DEFINITIONS_ONLY",
+    "workerObserved": "Running"
+  },
+  "verify": {
+    "verifiedAt": "2026-12-22T12:56:36.7633575Z",
+    "backupDirectory": "backup-source-976-20261222-125605-40b3a28a",
+    "backupHash": "6b412cafe3b4de7c2bf7aff259a67ab21ded378352c9ea3e4cdfdc1d5fc0bd85",
+    "bytes": 75558,
+    "matchMetadata": true,
+    "directoryProtected": true,
+    "unexpectedDirectoryAce": 0,
+    "unexpectedFileAce": 0,
+    "rehearsalRemaining": 0,
+    "fixtureRemoved": true,
+    "taskStates": [
+      {
+        "name": "SportCenter-X904-DEV-Receipt-Observer",
+        "state": "Ready"
+      },
+      {
+        "name": "SportCenter-X904-Gateway",
+        "state": "Ready"
+      },
+      {
+        "name": "SportCenter-X904-Prod-Sync-VMSC",
+        "state": "Ready"
+      },
+      {
+        "name": "SportCenter-X904-User-Command-Worker",
+        "state": "Ready"
+      },
+      {
+        "name": "SportCenter-X904-VMSC-Heartbeat",
+        "state": "Ready"
+      }
+    ],
+    "actualDeployment": false
+  },
+  "policy": {
+    "sourceInventoryComplete": false,
+    "unregisteredHold": 56,
+    "operationalEnforcement": false,
+    "customerImpactVerified": false,
+    "markerCustodyProvisioned": false,
+    "actualDeploymentAuthorized": false,
+    "physicalConsent": false,
+    "actualPhysicalAck": false,
+    "workerActivationAuthorized": false
+  }
+}
