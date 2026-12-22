@@ -12,9 +12,11 @@ CREATE ROLE sc_qa_x904_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLI
 CREATE ROLE sc_qa_x904_evidence NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
 CREATE ROLE sc_qa_x904_writer NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
 CREATE ROLE sc_qa_x904_auditor NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+-- PostgreSQL 17 managed non-superuser creator has ADMIN but not SET by default.
+GRANT sc_qa_x904_owner TO CURRENT_USER WITH SET TRUE, INHERIT FALSE;
 CREATE SCHEMA sc_x904_qa AUTHORIZATION sc_qa_x904_owner;
-REVOKE ALL ON SCHEMA sc_x904_qa FROM PUBLIC,anon,authenticated,service_role;
 SET LOCAL ROLE sc_qa_x904_owner;
+REVOKE ALL ON SCHEMA sc_x904_qa FROM PUBLIC,anon,authenticated,service_role;
 CREATE TABLE sc_x904_qa.evidence (
  evidence_id uuid PRIMARY KEY,
  observed_at timestamptz NOT NULL,
@@ -90,4 +92,6 @@ GRANT EXECUTE ON FUNCTION sc_x904_qa.publish_evidence(uuid,timestamptz,text,text
 GRANT EXECUTE ON FUNCTION sc_x904_qa.admit_case(uuid,uuid,text,text,text,text,text),sc_x904_qa.close_case(uuid) TO sc_qa_x904_writer;
 GRANT EXECUTE ON FUNCTION sc_x904_qa.aggregate_status() TO sc_qa_x904_evidence,sc_qa_x904_writer,sc_qa_x904_auditor;
 RESET ROLE;
+-- Return the creator membership to dormant ADMIN-only (no SET or INHERIT).
+GRANT sc_qa_x904_owner TO CURRENT_USER WITH SET FALSE, INHERIT FALSE;
 COMMIT;
