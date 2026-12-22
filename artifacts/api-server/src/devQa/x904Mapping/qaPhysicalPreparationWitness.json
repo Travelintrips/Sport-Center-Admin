@@ -1,0 +1,240 @@
+{
+  "scope": "PREPARATION_EVIDENCE_ONLY",
+  "review": {
+    "pr": 974,
+    "head": "52c8573821b9b85ae11dd0fc6a16a7e71a7b5272",
+    "id": 6459917405,
+    "ownerId": 343134351,
+    "submittedAt": "2026-12-22T12:33:10Z"
+  },
+  "evidence": {
+    "observer": {
+      "payload": {
+        "scope": "DEV_QA_OBSERVER_ROSTER_ONLY",
+        "serialGuard": "TDBD234200545",
+        "sourceScriptSha256": "44bf88136fabffd6d8ff480afb33cf1efef1dde933d7a35c03182cdf8d7cb16b",
+        "observedAt": "2026-12-22T12:31:54.958Z",
+        "evaluatedAt": "2026-12-22T12:34:34.140Z",
+        "rosterDigest": "b6c5489e688398aa1580964b363b1f9a540cff1d3db068070329a384d62d8af8",
+        "count": 112,
+        "complete": 112,
+        "unique": 112,
+        "group1": 26,
+        "group2": 86,
+        "other": 0,
+        "slots": [
+          {
+            "slot": "QA-X904-PIN",
+            "matches": 1,
+            "group2Role0Enabled": 1
+          },
+          {
+            "slot": "QA-X904-VIS",
+            "matches": 1,
+            "group2Role0Enabled": 1
+          }
+        ],
+        "deviceReadsInitiated": 0,
+        "deviceCommands": 0
+      },
+      "signature": "VYLyRzCxmEZ9WBWlynt2lKztaHetevLUtf-QkQv09CkF6I0wHHK38lZyL_Sb0zDNcSOKYO4yUyASuJD1zhx_CQ",
+      "fingerprint": "7d5556eb1ab7cf467405feb9f1dccc53071ae00dc4fb6867ab7975c495b1f54c"
+    },
+    "registryWitness": {
+      "payload": {
+        "scope": "DEV_QA_CONNECTOR_WITNESS_V1",
+        "provenance": "AUTHENTICATED_SUPABASE_CONNECTOR_FORWARDED_BY_ORCHESTRATOR",
+        "projectRef": "nzdweipzckfszczzqtuw",
+        "directDbAuthenticated": false,
+        "serial": "TDBD234200545",
+        "candidate": "32d9f0174e288dcf7d01d454f1b5b31e846baf7e",
+        "observerDigest": "0b24190d8bf21596d6411766838bcb831daea97976b268af37c128e875312a7e",
+        "aggregateDigest": "2fa31c5e1dfd827a745a0cd41051b1ab14b594c8aa41c401204cb7cdd76ebb29",
+        "challenge": "4acdf28c66af30885bf9f4bb5aae150c8c796e71faacd78d58b8abe977b0f488",
+        "observedAt": "2026-12-22T12:31:54.958Z",
+        "registryObservedAt": "2026-12-22 12:31:56.445823+00",
+        "witnessedAt": "2026-12-22T12:34:54.098Z",
+        "rosterDigest": "b6c5489e688398aa1580964b363b1f9a540cff1d3db068070329a384d62d8af8",
+        "complete": 112,
+        "group1": 26,
+        "group2": 86,
+        "slots": [
+          {
+            "slot": "QA-X904-PIN",
+            "kind": "PIN",
+            "identityRef": "sha256:7b84f865bcdd6c8ee90ee5d3e5f61272c2b2875d3ea67b8bf2649c3c97dc3a9c",
+            "group": 2,
+            "role": 0,
+            "enabled": true,
+            "conflicts": 0
+          },
+          {
+            "slot": "QA-X904-VIS",
+            "kind": "VIS",
+            "identityRef": "sha256:273d384525c0191ee545a0574e3b0b08bc8e5c8dd4f40a718c12b9824d38b971",
+            "group": 2,
+            "role": 0,
+            "enabled": true,
+            "conflicts": 0
+          }
+        ],
+        "ownerReviewRequired": true,
+        "permanentMappingWritten": false
+      },
+      "signature": "SOYPkzRk1wPbMJiJ9ljsGj5ipsEw4gCT_TU99Teb-UXE0jF8SaEiUqW23x_o1fCQGu97d-tPWHAZZicKYW-sBg",
+      "fingerprint": "8a74f6be4959a41333ea3d40a8ef5b1f42ee3266f3d5378152b0a1c8bd644378"
+    }
+  },
+  "enrollment": {
+    "approvalDigest": "03129a544f9ba65272c4f886709feff984c28e32e3ae39b57c1278c3053cf7e2",
+    "reviewedProofDigest": "da339d41d5d723ff4a42e255f6c7d5946145a1ff77c14f37fe8b00ed365deee3",
+    "pr": 961,
+    "head": "2e3fefd7cf8c3105ffd32567df95c544f9447eb0",
+    "reviewId": 6457246036,
+    "pairDigest": "8fecfd79ece5be721c89285a798f0fa45a8fac8635e82362f4b7507dff266f65"
+  },
+  "readback": {
+    "read_only": "on",
+    "isolation": "repeatable read",
+    "evaluated_at": "2026-12-22 12:35:14.131374+00",
+    "rows": 1,
+    "evidence_rows": 0,
+    "case_rows": 0,
+    "active_memberships": 0,
+    "dormant_roles": 4,
+    "provenance": "DEV_CONNECTOR_ATTESTATION",
+    "pair_digest": "8fecfd79ece5be721c89285a798f0fa45a8fac8635e82362f4b7507dff266f65",
+    "approval_digest": "03129a544f9ba65272c4f886709feff984c28e32e3ae39b57c1278c3053cf7e2",
+    "reviewed_proof_digest": "da339d41d5d723ff4a42e255f6c7d5946145a1ff77c14f37fe8b00ed365deee3",
+    "review_pr": 961,
+    "review_id": 6457246036,
+    "review_head": "2e3fefd7cf8c3105ffd32567df95c544f9447eb0",
+    "accepted_at": "2026-12-22 09:52:13.43616+00",
+    "binding_exact": true
+  },
+  "resolution": {
+    "result": "ACTUAL_RESOLVER_PREPARATION_PASS",
+    "verifiedAt": "2026-12-22T12:35:27.333Z",
+    "rows": [
+      {
+        "flow": "ADMIN_PIN",
+        "kind": "PIN",
+        "bound": true
+      },
+      {
+        "flow": "LAPANGAN_PIN",
+        "kind": "PIN",
+        "bound": true
+      },
+      {
+        "flow": "MANDIRI_PIN",
+        "kind": "PIN",
+        "bound": true
+      },
+      {
+        "flow": "ADMIN_VIS",
+        "kind": "VIS",
+        "bound": true
+      },
+      {
+        "flow": "LAPANGAN_VIS",
+        "kind": "VIS",
+        "bound": true
+      },
+      {
+        "flow": "MANDIRI_VIS",
+        "kind": "VIS",
+        "bound": true
+      }
+    ],
+    "pairDigest": "8fecfd79ece5be721c89285a798f0fa45a8fac8635e82362f4b7507dff266f65",
+    "proofDigest": "09124c98d14027c2132711715485a2c7d4b92babd49001f4591460716e4dbf6f",
+    "readbackDigest": "08817df0ebf7e306062b22b8c4a8b1c963f922afdd57f367eda03bd5d1624dc7",
+    "dispatchAuthorized": false,
+    "physicalAck": false
+  },
+  "inventory": {
+    "observedAt": "2026-12-22T12:35:50.9338333Z",
+    "sources": [
+      {
+        "entry": "run-readonly.ps1",
+        "sha256": "50b34319e381f0d99d91380553d576be4451511990a3a5e17b1bec04eb788c24",
+        "astErrors": 0,
+        "primaryMutexReference": false
+      },
+      {
+        "entry": "migration\\run-vmsc-heartbeat.ps1",
+        "sha256": "b218d5785ef31013a0f7316321a7121ece9d63ef79ca92ad22fbc79096560ffa",
+        "astErrors": 0,
+        "primaryMutexReference": false
+      },
+      {
+        "entry": "migration\\run-vmsc-auto-prod.ps1",
+        "sha256": "c7a9146569e3ab79b2868ce81bfaca06b09b72ec7a789471f733ef3369d0c5c1",
+        "astErrors": 0,
+        "primaryMutexReference": true
+      },
+      {
+        "entry": "scripts\\x904-access-snapshot-readonly.ps1",
+        "sha256": "44bf88136fabffd6d8ff480afb33cf1efef1dde933d7a35c03182cdf8d7cb16b",
+        "astErrors": 0,
+        "primaryMutexReference": true
+      },
+      {
+        "entry": "migration\\run-x904-user-command-worker.ps1",
+        "sha256": "eb07e26803d75c40cc70ccfd542a32ce27702930dc3899f61ff140cdb0495d35",
+        "astErrors": 0,
+        "primaryMutexReference": false
+      },
+      {
+        "entry": "migration\\x904-vmsc-group-executor-stage.ps1",
+        "sha256": "5804c5b7d92c2d7c009b2b15ed028acaf9d3062d2735e9f9ee9953d2b7b947c0",
+        "astErrors": 0,
+        "primaryMutexReference": true
+      }
+    ],
+    "scheduledTasks": [
+      {
+        "name": "SportCenter-X904-DEV-Receipt-Observer",
+        "state": "Ready",
+        "knownEntryCount": 0,
+        "entryMatches": []
+      },
+      {
+        "name": "SportCenter-X904-Gateway",
+        "state": "Ready",
+        "knownEntryCount": 1,
+        "entryMatches": [
+          "run-readonly.ps1"
+        ]
+      },
+      {
+        "name": "SportCenter-X904-Prod-Sync-VMSC",
+        "state": "Ready",
+        "knownEntryCount": 1,
+        "entryMatches": [
+          "migration\\run-vmsc-auto-prod.ps1"
+        ]
+      },
+      {
+        "name": "SportCenter-X904-User-Command-Worker",
+        "state": "Running",
+        "knownEntryCount": 1,
+        "entryMatches": [
+          "migration\\run-x904-user-command-worker.ps1"
+        ]
+      },
+      {
+        "name": "SportCenter-X904-VMSC-Heartbeat",
+        "state": "Ready",
+        "knownEntryCount": 1,
+        "entryMatches": [
+          "migration\\run-vmsc-heartbeat.ps1"
+        ]
+      }
+    ],
+    "matchingServices": [],
+    "deviceCommands": 0,
+    "deviceLockAcquired": false
+  }
+}
