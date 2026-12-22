@@ -75,8 +75,38 @@ export function assertDevStagingEnvironment(env: NodeJS.ProcessEnv): {
   return { port, revision };
 }
 
+/** Corporate-only process must use the exact dedicated DEV role. */
+export function assertCorporateOpsEnvironment(env: NodeJS.ProcessEnv) {
+  const config=assertDevStagingEnvironment(env);
+  const dsn=new URL(env.SUPABASE_DATABASE_URL_DEV!);
+  const user=decodeURIComponent(dsn.username);
+  const expected=dsn.hostname.endsWith(".pooler.supabase.com") ? "sc_corporate_ops_dev."+DEV_PROJECT : "sc_corporate_ops_dev";
+  if (user!==expected || env.GYM_CORPORATE_DRAFT_ENABLED!=="true" || env.GYM_CORPORATE_OPS_STAGING_ENABLED!=="true")
+    throw new Error("CORPORATE_OPS_DEDICATED_ROLE_REQUIRED");
+  return config;
+}
+
 /** Booking QA and persisted LAN reads only; existing application authorization still applies. */
 export function isAllowedDevStagingRequest(method: string, rawUrl: string, env?: NodeJS.ProcessEnv): boolean {
+  // Corporate operational release is a separate, opt-in staging mode. It
+  // must not inherit the general booking/payment mutation allowlist.
+  if (env?.GYM_CORPORATE_OPS_STAGING_ENABLED === "true") {
+    try {
+      assertCorporateOpsEnvironment(env);
+    } catch { return false; }
+    if (rawUrl.includes("?") || /%|\\|\.\./.test(rawUrl)) return false;
+    const root = "/api/corporate-gym/drafts";
+    if (method === "GET") {
+      return ["/health", "/healthz", "/readiness", "/api/health", "/api/healthz",
+        "/api/readiness", root, root + "/companies"].includes(rawUrl) ||
+        /^\/api\/corporate-gym\/drafts\/[1-9]\d*\/roster$/.test(rawUrl);
+    }
+    if (method === "POST") {
+      return rawUrl === root ||
+        /^\/api\/corporate-gym\/drafts\/[1-9]\d*\/(?:roster|invoice-preview)$/.test(rawUrl);
+    }
+    return false;
+  }
   // Separate opt-in for the exact linked-Owner, read-only case preview.
   // An omitted env preserves the original staging boundary. No broad
   // memberships pattern, HEAD, query, or decision/OTP endpoint is admitted.

@@ -1,26 +1,28 @@
 import { createServer } from "node:http";
 import {
   assertDevStagingEnvironment,
+  assertCorporateOpsEnvironment,
   isAllowedDevStagingRequest,
 } from "./lib/devStagingSafety";
 
 // This entry point intentionally does not import bootstrap/index or start workers,
 // schedulers, Secret Manager, seed routines, or development schema migrations.
-const { port, revision } = assertDevStagingEnvironment(process.env);
-const [
-  { default: app },
-  { startPaymentMirrorMigration },
-  { markStartupReady },
-  { pool },
-] = await Promise.all([
-  import("./app"),
-  import("./lib/paymentMirrorMigration"),
-  import("./lib/startupReadiness"),
-  import("@workspace/db"),
-]);
-
-await startPaymentMirrorMigration({ verifyOnly: true });
-markStartupReady();
+const corporate=process.env.GYM_CORPORATE_OPS_STAGING_ENABLED==="true";
+const {port,revision}=corporate?assertCorporateOpsEnvironment(process.env):assertDevStagingEnvironment(process.env);
+const {pool}=await import("@workspace/db");
+const app=corporate ? await (async()=>{
+  const {assertCorporateOpsRole}=await import("./lib/corporateOpsRole");
+  await assertCorporateOpsRole(pool);
+  const {default:createCorporateOpsApp}=await import("./corporateOpsStagingApp");
+  return createCorporateOpsApp();
+})() : await (async()=>{
+  const [{default:app},{startPaymentMirrorMigration},{markStartupReady}]=await Promise.all([
+    import("./app"),import("./lib/paymentMirrorMigration"),import("./lib/startupReadiness")
+  ]);
+  await startPaymentMirrorMigration({verifyOnly:true});
+  markStartupReady();
+  return app;
+})();
 
 const server = createServer((req, res) => {
   res.setHeader("X-Sport-Center-Revision", revision);
