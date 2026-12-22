@@ -1,0 +1,203 @@
+{
+  "scope": "PASSIVE_CROSS_HOST_OBSERVATION_ONLY",
+  "review": {
+    "pr": 977,
+    "head": "103d3b6cb1e5213aaf1327f6545f151188a00924",
+    "reviewId": 6460472939,
+    "ownerId": 343134351,
+    "submittedAt": "2026-12-22T13:09:57Z",
+    "state": "APPROVED"
+  },
+  "hosts": [
+    {
+      "host": "VMSC",
+      "observedAt": "2026-12-22T13:11:10.3944057Z",
+      "gatewayRootPresent": true,
+      "matchingTasks": [
+        {
+          "role": "observer",
+          "state": "Ready"
+        },
+        {
+          "role": "gateway",
+          "state": "Ready"
+        },
+        {
+          "role": "sync",
+          "state": "Running"
+        },
+        {
+          "role": "worker",
+          "state": "Running"
+        },
+        {
+          "role": "heartbeat",
+          "state": "Ready"
+        }
+      ],
+      "matchingServices": 0,
+      "matchingProcesses": 0,
+      "localEndpointKnown": true,
+      "tcpStateChecked": true,
+      "matchingTcp": [
+        {
+          "state": "Established",
+          "count": 1
+        },
+        {
+          "state": "TimeWait",
+          "count": 1
+        }
+      ],
+      "readOnly": true,
+      "deviceCommands": 0,
+      "devicePolled": false
+    },
+    {
+      "host": "ALMANO",
+      "observedAt": "2026-12-22T13:10:57.2116033Z",
+      "gatewayRootPresent": false,
+      "matchingTasks": [
+        {
+          "role": "unclassified",
+          "state": "Disabled"
+        },
+        {
+          "role": "unclassified",
+          "state": "Running"
+        }
+      ],
+      "matchingServices": 0,
+      "matchingProcesses": 0,
+      "localEndpointKnown": false,
+      "tcpStateChecked": false,
+      "matchingTcp": [],
+      "readOnly": true,
+      "deviceCommands": 0,
+      "devicePolled": false
+    },
+    {
+      "host": "DELL",
+      "observedAt": "2026-12-22T13:11:01.3560616Z",
+      "gatewayRootPresent": false,
+      "matchingTasks": [],
+      "matchingServices": 0,
+      "matchingProcesses": 0,
+      "localEndpointKnown": false,
+      "tcpStateChecked": false,
+      "matchingTcp": [],
+      "readOnly": true,
+      "deviceCommands": 0,
+      "devicePolled": false
+    }
+  ],
+  "tcp": [
+    {
+      "host": "ALMANO",
+      "observedAt": "2026-12-22T13:14:02.4638848Z",
+      "matchingEndpointTcp": [],
+      "establishedOwnerCategories": [],
+      "addressNotDisclosed": true,
+      "noNetworkProbe": true
+    },
+    {
+      "host": "DELL",
+      "observedAt": "2026-12-22T13:14:08.0272442Z",
+      "matchingEndpointTcp": [],
+      "establishedOwnerCategories": [],
+      "addressNotDisclosed": true,
+      "noNetworkProbe": true
+    },
+    {
+      "host": "VMSC",
+      "observedAt": "2026-12-22T13:14:13.0246341Z",
+      "matchingEndpointTcp": [],
+      "establishedOwnerCategories": [],
+      "addressNotDisclosed": true,
+      "noNetworkProbe": true
+    }
+  ],
+  "relay": {
+    "observedAt": "2026-12-22T13:11:58.1309517Z",
+    "taskState": "Running",
+    "sourceHash": "f038f71ac0c47975f80b194c467f1f588bc4039d33eb40dd76cc93e304c16cf2",
+    "sshIndicator": true,
+    "reverseForwardIndicator": true,
+    "localForwardIndicator": false,
+    "devicePortIndicator": true,
+    "deviceSdkIndicator": false,
+    "sshProcessCount": 1,
+    "reverseProcessCount": 1,
+    "reverseEstablishedSockets": 1,
+    "targetNoProbe": true,
+    "actualCommands": 0,
+    "forwardCount": 1
+  },
+  "vmscTargetMatch": {
+    "observedAt": "2026-12-22T13:13:04.4675135Z",
+    "relayTargetMatchesConfiguredVmscTarget": true,
+    "targetNotDisclosed": true,
+    "devicePolled": false
+  },
+  "vpsListener": {
+    "observedAt": "2026-12-22T13:13:06.243608+00:00",
+    "matchingListeners": [
+      {
+        "bindScope": "loopback",
+        "ownerCategory": "sshd",
+        "state": "LISTEN"
+      }
+    ],
+    "matchingEstablished": [],
+    "noNetworkProbe": true
+  },
+  "snapshot": {
+    "observedAt": "2026-12-22T13:10:54.981Z",
+    "evaluatedAt": "2026-12-22T13:13:27.853Z",
+    "ageSeconds": 152.9,
+    "stable": true,
+    "count": 112,
+    "unique": 112,
+    "complete": 112,
+    "g1": 26,
+    "g2": 86,
+    "other": 0,
+    "canonicalRosterDigest": "b6c5489e688398aa1580964b363b1f9a540cff1d3db068070329a384d62d8af8",
+    "priorRosterMatch": true,
+    "slots": [
+      {
+        "kind": "PIN",
+        "matches": 1,
+        "group2Role0Enabled": 1
+      },
+      {
+        "kind": "VIS",
+        "matches": 1,
+        "group2Role0Enabled": 1
+      }
+    ],
+    "devicePolled": false,
+    "actualCommands": 0
+  },
+  "receipt": {
+    "checkedAt": "2026-12-22T13:14:39.899890+00:00",
+    "acceptedAt": "2026-12-22T11:19:55.557694+00:00",
+    "observedAt": "2026-12-22T11:15:17.6918608+00:00",
+    "ageAtAcceptanceSeconds": 277.9,
+    "currentAgeSeconds": 7162.2,
+    "serialMatches": true,
+    "environment": "DEV",
+    "authenticated": true,
+    "readOnly": true,
+    "sendEnabled": false,
+    "businessDatabaseWrites": 0,
+    "deviceCommandsIssued": 0,
+    "eventSha256": "e182cb92ccd4bc16d328f4486e11abf7c49745c8c7884e16c8accf7d4cd6658c"
+  },
+  "offlineHosts": 2,
+  "actualCustomerScanObserved": false,
+  "actualGlobalLockProven": false,
+  "operationalChange": false,
+  "actualDeployment": false,
+  "deviceCommands": 0
+}
