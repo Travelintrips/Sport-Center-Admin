@@ -1,0 +1,26 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),c=require('node:crypto');
+const {canon}=require('./qaRegistryConnectorWitness.cjs');
+const {flows,serial,candidate,pair,executor,sha}=require('./qaPhysicalLifecycleEvidence.fixture-contract.cjs');
+const {validateActualEvidence,openFixtureLedger,domain,head,review}=require('./qaLeaseEvidence.cjs');
+const request=c.generateKeyPairSync('ed25519'),ack=c.generateKeyPairSync('ed25519'),observer=c.generateKeyPairSync('ed25519');
+const keys={ackKey:ack.publicKey,observerKey:observer.publicKey};
+const now=Date.now(),iso=t=>new Date(t).toISOString(),runId=c.randomUUID(),sign=(payload,key,d)=>({payload,signature:c.sign(null,Buffer.from(d+'\0'+canon(payload)),key).toString('base64url')});
+const envelope=l=>sign(l,request.privateKey,domain.fixtureLease);
+const lease=(flow='ADMIN_PIN',action='ACTIVATE_USER',caseId=c.randomUUID())=>({mode:'FIXTURE_ONLY',runId,caseId,caseDigest:sha(flow+caseId),flow,kind:flows[flow],identityRef:sha(flows[flow]),serial,candidate,pairDigest:pair,sourceHash:executor,commandId:c.randomUUID(),leaseId:c.randomUUID(),action,before:action==='ACTIVATE_USER'?2:1,after:action==='ACTIVATE_USER'?1:2,issuedAt:iso(now-10000),expiresAt:iso(now+20000),prepReviewHead:head,prepReviewId:review,dispatchAuthorized:false});
+function evidence(l,changes={},obsChanges={}){const b=Object.fromEntries(['runId','caseId','caseDigest','serial','identityRef','commandId','leaseId'].map(k=>[k,l[k]]));
+ const a=sign({...b,mode:'FIXTURE_ONLY',action:l.action,before:l.before,after:l.after,sourceHash:executor,sentAt:iso(now-3000),ackAt:iso(now-2000),sdkSetSucceeded:true,readBackConfirmed:true,targetOnly:true,dryRun:false,result:'SIMULATED_READBACK',leaseDigest:sha(l),...changes},ack.privateKey,domain.fixtureAck);
+ const o=sign({...b,mode:'FIXTURE_ONLY',observedAt:iso(now-1000),ackDigest:sha(a),group:l.after,complete:true,unique:true,count:112,role:0,enabled:true,nonTargetUnchanged:true,other:0,...obsChanges},observer.privateKey,domain.fixtureObservation);
+ return [a,o]}
+let passed=0;
+function test(fn){const d=fs.mkdtempSync(path.join(os.tmpdir(),'sc-x904-lease-fixture-'));let l=openFixtureLedger(d,request.publicKey,()=>now);try{fn(l,d);passed++}finally{try{l.close()}catch{}fs.rmSync(d,{recursive:true,force:true})}}
+test((db,d)=>{for(const f of Object.keys(flows)){const a=lease(f),s=lease(f,'SUSPEND_USER',a.caseId);for(const p of [a,s]){db.reserve(envelope(p));assert.equal(db.complete(p,...evidence(p),keys).result,'FIXTURE_ACK_VALIDATED')}}assert.equal(db.status().complete,12);assert.equal(db.status().audit,24);const reopened=openFixtureLedger(d,request.publicKey,()=>now);assert.equal(reopened.status().complete,12);reopened.close()});
+test((db,d)=>{const a=lease();db.reserve(envelope(a));const d2=openFixtureLedger(d,request.publicKey,()=>now);try{assert.throws(()=>d2.reserve(envelope(lease())),/EXCLUSIVE_HOLD/)}finally{d2.close()}db.complete(a,...evidence(a),keys);assert.throws(()=>db.reserve(envelope(a)));assert.equal(db.status().complete,1)});
+test(db=>{assert.throws(()=>db.reserve(envelope(lease('ADMIN_PIN','SUSPEND_USER'))),/ACTIVATION_NOT_COMPLETE/)});
+test(db=>{const a=lease();db.reserve(envelope(a));db.complete(a,...evidence(a),keys);assert.throws(()=>db.reserve(envelope({...lease('ADMIN_PIN','SUSPEND_USER',a.caseId),identityRef:sha('other')})),/ACTIVATION_NOT_COMPLETE/)});
+for(const change of [{dispatchAuthorized:true},{prepReviewId:1},{mode:'ACTUAL_EVIDENCE_ONLY'},{serial:'wrong'},{sourceHash:'a'.repeat(64)},{expiresAt:iso(now-1)},{before:1}])test(db=>assert.throws(()=>db.reserve(envelope({...lease(),...change}))));
+test(db=>{const e=envelope(lease());e.signature='a'.repeat(86);assert.throws(()=>db.reserve(e),/LEASE_SIGNATURE/)});
+for(const change of [{dryRun:true},{result:'HTTP_ACK'},{readBackConfirmed:false},{sdkSetSucceeded:false},{identityRef:sha('other')},{commandId:c.randomUUID()},{leaseDigest:sha('other')},{after:2},{targetOnly:false},{sourceHash:'a'.repeat(64)}])test((db,d)=>{const a=lease();db.reserve(envelope(a));assert.equal(db.complete(a,...evidence(a,change),keys).result,'FIXTURE_HOLD');assert.throws(()=>db.reserve(envelope(lease())),/EXCLUSIVE_HOLD/);const reopened=openFixtureLedger(d,request.publicKey,()=>now);assert.equal(reopened.status().gate.halt,1);reopened.close()});
+for(const change of [{group:2},{complete:false},{unique:false},{nonTargetUnchanged:false},{ackDigest:sha('other')},{observedAt:iso(now-4000)}])test(db=>{const a=lease();db.reserve(envelope(a));assert.equal(db.complete(a,...evidence(a,{},change),keys).result,'FIXTURE_HOLD')});
+test(db=>{const a=lease();db.reserve(envelope(a));const [r,o]=evidence(a);assert.throws(()=>validateActualEvidence({lease:{...a,mode:'ACTUAL_EVIDENCE_ONLY'},ack:r,observation:o,now}),/ACK_OR_OBSERVATION_SIGNATURE/);assert.equal(db.status().complete,0)});
+test((db,d)=>{const a=lease();db.reserve(envelope(a));const d2=openFixtureLedger(d,request.publicKey,()=>now+60000);try{assert.throws(()=>d2.reserve(envelope({...lease(),issuedAt:iso(now+59000),expiresAt:iso(now+70000)})),/EXCLUSIVE_HOLD/)}finally{d2.close()}});
+console.log('LEASE_EVIDENCE_SQLITE_FIXTURE '+passed+'/'+passed+' PASS; simulated ACK=12; actual ACK=0; actual dispatch=false');
