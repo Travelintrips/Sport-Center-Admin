@@ -16,18 +16,42 @@ const contract = {id:11,company_id:1,company_name:"QA Corporate Alpha",contract_
 const employee = {id:21,employee_code:"QA001",employee_name:"QA Employee",membership_id:null,replaced_at:null,x904_mapping:"unmapped"};
 let roster = [employee];
 try {
- await writeFile(html,'<!doctype html><html><body><div id="root"></div><script type="module" src="/cg-ui-acceptance.fixture.tsx"></script></body></html>',{flag:"wx"}); htmlCreated=true;
+ await writeFile(html,'<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div><script type="module" src="/cg-ui-acceptance.fixture.tsx"></script></body></html>',{flag:"wx"}); htmlCreated=true;
  await writeFile(entry,`import React from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import CorporateGymMembership from "./src/pages/admin/CorporateGymMembership";
 import "./src/index.css";
 localStorage.setItem("sport_center_token","synthetic-ui-only");
-createRoot(document.getElementById("root")!).render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><CorporateGymMembership/></QueryClientProvider>);`,{flag:"wx"}); entryCreated=true;
+createRoot(document.getElementById("root")!).render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><div className="min-h-[100dvh] flex flex-col md:flex-row"><aside aria-hidden="true" className="hidden md:block w-60 shrink-0"/><main className="flex-1 flex flex-col min-w-0 h-[100dvh] overflow-y-auto"><div className="flex-1 p-4 md:p-8"><CorporateGymMembership/></div></main></div></QueryClientProvider>);`,{flag:"wx"}); entryCreated=true;
  vite=spawn("pnpm",["exec","vite","--host","127.0.0.1","--port",String(port),"--strictPort"],{cwd:frontend,env:{...process.env,NODE_ENV:"development",PORT:String(port),VITE_GYM_CORPORATE_DRAFT_ENABLED:"true",VITE_API_BASE_URL:"/__cg_ui_fixture__"},stdio:"inherit"});
  for(let i=0;i<60;i++){try{const r=await fetch(origin+"/cg-ui-acceptance.fixture.html");if(r.ok)break;}catch{};if(i===59)throw new Error("Vite did not become ready");await new Promise(r=>setTimeout(r,500));}
  browser=await chromium.launch({headless:true});
  const page=await browser.newPage({viewport:{width:1280,height:900}});
+ const responsiveWidths=[360,390,768,780,1024,1280,1536,2560];
+ async function verifyResponsive(mode) {
+  for(const width of responsiveWidths){
+   await page.setViewportSize({width,height:900});
+   const dimensions=await page.evaluate(()=>{
+    const main=document.querySelector("main");
+    const forms=[...main.querySelectorAll("form")].map(form=>{
+     const bounds=form.getBoundingClientRect();
+     const overflow=[...form.querySelectorAll("input,select,button")].filter(el=>{const r=el.getBoundingClientRect();return r.left<bounds.left-1||r.right>bounds.right+1;}).map(el=>el.id||el.textContent.trim());
+     return {overflow,scroll:form.scrollWidth,client:form.clientWidth};
+    });
+    const table=main.querySelector("table").parentElement;
+    const preview=main.querySelector("#cg-invoice-date").closest("form").parentElement;
+    return {width:innerWidth,mainScroll:main.scrollWidth,mainClient:main.clientWidth,forms,tableOverflow:getComputedStyle(table).overflowX,previewScroll:preview.scrollWidth,previewClient:preview.clientWidth};
+   });
+   assert.equal(dimensions.width,width);
+   assert.ok(dimensions.mainScroll<=dimensions.mainClient+1,`${mode} ${width}: page overflow ${JSON.stringify(dimensions)}`);
+   for(const form of dimensions.forms){assert.deepEqual(form.overflow,[],`${mode} ${width}: controls outside form`);assert.ok(form.scroll<=form.client+1,`${mode} ${width}: horizontal form overflow`);}
+   assert.equal(dimensions.tableOverflow,"auto");
+   assert.ok(dimensions.previewScroll<=dimensions.previewClient+1,`${mode} ${width}: invoice preview overflow`);
+  }
+  await page.setViewportSize({width:1280,height:900});
+  console.log(`PASS responsive ${mode}: ${responsiveWidths.join(", ")} CSS px; no form/page overflow, roster scroll contained`);
+ }
  page.on("pageerror",e=>console.error("Browser error",e.message));
  const unexpected=[];
  await page.route("**/*",async route=>{
@@ -57,7 +81,9 @@ createRoot(document.getElementById("root")!).render(<QueryClientProvider client=
  await page.getByText("Tanggal invoice 2099-01-01 · Jatuh tempo 2099-01-31").waitFor();
  assert.equal(await page.getByRole("button",{name:/Finance|Enrollment|ACK|Suspend/}).count(),0);
  console.log("PASS 1/2: preview works independently, no Finance or device controls");
+ await verifyResponsive("normal and preview");
  await page.getByRole("button",{name:"Ganti",exact:true}).click();
+ await verifyResponsive("replacement controls");
  await page.locator("#cg-employee-code").fill("QA002");
  await page.locator("#cg-employee-name").fill("QA Replacement");
  await page.getByRole("button",{name:"Simpan Pengganti Draft"}).click();
