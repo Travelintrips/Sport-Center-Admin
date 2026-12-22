@@ -18,11 +18,26 @@ jobs:
     name: Build & Test
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: cst_ci
+          POSTGRES_PASSWORD: ci_fixture_only
+          POSTGRES_DB: cst_sport_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cst_ci -d cst_sport_ci"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+
     env:
       NODE_ENV: test
       GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID_TEST }}
       GCP_SECRET_ID: sport-center-test
-      SUPABASE_DATABASE_URL_DEV: ${{ secrets.SUPABASE_DATABASE_URL_DEV }}
+      SUPABASE_DATABASE_URL_DEV: postgres://cst_ci:ci_fixture_only@127.0.0.1:5432/cst_sport_ci
       SESSION_SECRET: ${{ secrets.SESSION_SECRET_TEST }}
 
     steps:
@@ -110,6 +125,17 @@ jobs:
 
       - name: Typecheck
         run: pnpm typecheck
+
+      - name: Initialize disposable CI PostgreSQL schema
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$NODE_ENV" = test
+          test "$SUPABASE_DATABASE_URL_DEV" = "postgres://cst_ci:ci_fixture_only@127.0.0.1:5432/cst_sport_ci"
+          test -z "${SUPABASE_DATABASE_URL:-}"
+          fixture_dir=$(mktemp -d "$RUNNER_TEMP/sport-ci-schema.XXXXXX")
+          pnpm --filter @workspace/db exec drizzle-kit generate --dialect postgresql --schema ./src/schema/index.ts --out "$fixture_dir"
+          node scripts/bootstrap-sport-center-ci.mjs "$fixture_dir"
 
       - name: Test
         run: pnpm test
