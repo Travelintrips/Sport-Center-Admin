@@ -34,6 +34,7 @@ on:
       - 'artifacts/api-server/scripts/corporate-gym-draft-policy.test.mjs'
       - 'artifacts/api-server/migrations/20261221_corporate_gym_draft.sql'
       - 'artifacts/sport-center/src/pages/admin/CorporateGymMembership.tsx'
+      - 'artifacts/api-server/scripts/corporate-gym-ui-acceptance.mjs'
       - '.github/workflows/corporate-gym-draft-isolated.yml'
 permissions:
   contents: read
@@ -83,5 +84,9 @@ jobs:
         run: NODE_OPTIONS=--experimental-vm-modules pnpm --filter @workspace/api-server exec jest --runInBand --runTestsByPath src/routes/__tests__/corporateGymDraft.realPg.test.ts src/services/corporateGymCreditPolicy.test.ts
       - name: Source-only frontend and backend build
         run: pnpm build
+      - name: Install Chromium for isolated UI acceptance
+        run: pnpm --filter @workspace/api-server exec playwright install --with-deps chromium
+      - name: Sport Center UI acceptance (mock API only)
+        run: node artifacts/api-server/scripts/corporate-gym-ui-acceptance.mjs
       - name: Scope
         run: echo "ISOLATED INVOICE / RECONCILIATION / X904 QUEUE & MOCK ACK ONLY; no active DEV/PROD database, bank settlement, device or worker activation" >> "$GITHUB_STEP_SUMMARY"
