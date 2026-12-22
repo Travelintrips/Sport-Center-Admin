@@ -11,7 +11,7 @@ function run(input,dir,now=Date.now()){
  assert.ok(age(h.observedAt)>=0&&age(h.observedAt)<=300000);assert.equal(h.executorHash,executor);assert.equal(h.rootProtected,true);assert.equal(h.sealedKeyExists,true);
  const pop=verifyActualReadiness(root);assert.equal(pop.ackIssued,false);
  assert.equal(Object.keys(networkInterfaces()).join(),'lo');
- assert.equal(path.basename(dir),'sc-x904-qa-lease-readiness-968');assert.equal(fs.existsSync(dir),false);
+ assert.equal(path.basename(dir),'sc-x904-qa-lease-readiness-20261222');assert.equal(fs.existsSync(dir),false);
  fs.mkdirSync(dir,{mode:0o700});
  const dbfile=path.join(dir,'readiness.sqlite'),id=randomUUID(),db=new DatabaseSync(dbfile);
  db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000");
