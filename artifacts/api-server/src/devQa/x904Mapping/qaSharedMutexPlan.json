@@ -1,0 +1,18 @@
+{
+ "scope":"SOURCE_ONLY_UNAPPLIED",
+ "reviewHead":"32e7b3e8c18e1ecdd4a070225ed4783572140a50",
+ "reviewId":6459106204,
+ "serial":"TDBD234200545",
+ "mutex":"Global\\X904_VMSC_PRIMARY_SYNC",
+ "candidatePaths":[
+  {"id":"gateway-attendance","entry":"run-readonly.ps1","hash":"50b34319e381f0d99d91380553d576be4451511990a3a5e17b1bec04eb788c24","strategy":"WRAPPER_OWNS_CHILD_LIFETIME","anchor":"gateway.js","requiresReview":"busy skip and next scheduled recovery"},
+  {"id":"heartbeat","entry":"migration/run-vmsc-heartbeat.ps1","hash":"b218d5785ef31013a0f7316321a7121ece9d63ef79ca92ad22fbc79096560ffa","strategy":"WRAPPER_OWNS_CHILD_LIFETIME","anchor":"x904-vmsc-heartbeat.mjs","requiresReview":"verify heartbeat device IO and availability"},
+  {"id":"prod-sync-chain","entry":"migration/run-vmsc-auto-prod.ps1","hash":"c7a9146569e3ab79b2868ce81bfaca06b09b72ec7a789471f733ef3369d0c5c1","strategy":"EXISTING_OWNER_CHILD_LIFETIME","anchor":"x904-almano-prod-sync.mjs","requiresReview":"verify full child lifetime and abandoned handling"},
+  {"id":"snapshot-readonly","entry":"scripts/x904-access-snapshot-readonly.ps1","hash":"44bf88136fabffd6d8ff480afb33cf1efef1dde933d7a35c03182cdf8d7cb16b","strategy":"EXISTING_OWNER_IN_PROCESS","anchor":"X904_VMSC_PRIMARY_SYNC","requiresReview":"verify read-only disconnect and abandoned handling"},
+  {"id":"user-command-executor","entry":"migration/run-x904-user-command-worker.ps1","hash":"eb07e26803d75c40cc70ccfd542a32ce27702930dc3899f61ff140cdb0495d35","strategy":"WORKER_OWNS_BEFORE_DB_CLAIM","anchor":"x904_claim_user_command","requiresReview":"refactor group child and maintain lease/ACK semantics"},
+  {"id":"group-executor","entry":"migration/x904-vmsc-group-executor-stage.ps1","hash":"5804c5b7d92c2d7c009b2b15ed028acaf9d3062d2735e9f9ee9953d2b7b947c0","strategy":"IN_PROCESS_BODY_UNDER_CALLER_OWNERSHIP","anchor":"SetUserGroup","requiresReview":"split legacy standalone entry and in-process body; no nested child mutex"}
+ ],
+ "completeCallerInventory":false,
+ "actualDeployment":false,
+ "actualDispatch":false
+}
