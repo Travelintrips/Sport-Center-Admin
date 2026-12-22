@@ -1,0 +1,136 @@
+{
+  "scope": "STATIC_SEMANTIC_AND_UNKNOWN_SDK_FIXTURE_ONLY",
+  "review": {
+    "pr": 985,
+    "head": "da5085476cf3ecaa1d2ef416081e6ba79cd122e3",
+    "id": 6461588731,
+    "approvedAt": "2026-12-22T14:11:40Z"
+  },
+  "runner": {
+    "localHash": "a5c4b20ca327b4cc632de393406f98a598d29226c06ec33e2e75ea575bd89d46",
+    "repoHash": "0465f5b1b3be862e1515a99681bb6f80051011da800e6485d98789c9cc636199",
+    "localGuard": [
+      "target"
+    ],
+    "repoGuard": [
+      "target",
+      "endpoint",
+      "serial"
+    ],
+    "localRoleVariables": [
+      "script",
+      "lanKey"
+    ],
+    "repoRoleVariables": [
+      "sender",
+      "keyFile"
+    ],
+    "disposition": "PRESERVE_REVIEW_STRICTER_GUARD_CANDIDATE"
+  },
+  "sync": {
+    "localHash": "65a7171d48b3c5a3e28cc46aa8cb025a788d68a866f77840bd05c5c3dfe0a152",
+    "repoHash": "e22fa98207b0d0ea48ab70ad5a3d5d1bacd27fc4fc3e783111cb0d938853e072",
+    "changedLine": 77,
+    "field": "stage",
+    "localLabelCategory": "INGEST",
+    "repoLabelCategory": "INGEST",
+    "staticAssignments": 7,
+    "diagnosticReferences": 1,
+    "controlPredicates": 0,
+    "disposition": "PRESERVE_DIAGNOSTIC_LABEL_VARIANTS"
+  },
+  "autosync": {
+    "localHash": "151c8a1fbc8d701e4e1c492072b05a2ca17939a28daff4f5770fa17639d2196b",
+    "repoHash": "c95bfd179c83a0c2c40a37ecf42aba4923ca94ae7f1b87813d082df998089928",
+    "ageUnit": "hours",
+    "localWindowHours": 24,
+    "repoWindowHours": 1,
+    "lowerInclusive": 0,
+    "upperExclusive": true,
+    "disposition": "PRESERVE_LOCAL_PENDING_APPROVAL_STRICTER_FRESHNESS"
+  },
+  "unknownSdk": [
+    {
+      "id": "UNKNOWN-1",
+      "sha256": "cc8845f07fa480840fbf49fe77157a186d3920b207b9ec4f39c69d2cc42a1add",
+      "extension": ".mjs",
+      "bytes": 4142,
+      "nodeSyntaxPass": true,
+      "knownMethodIndicators": [
+        "createSocket",
+        "disconnect",
+        "getUsers",
+        "getAttendances",
+        "executeCmd"
+      ],
+      "receiverDetected": true,
+      "receiverCallCount": 2,
+      "unclassifiedReceiverCalls": 0,
+      "tryFinally": true,
+      "disconnectIndicator": true,
+      "directSocketIndicator": false,
+      "lowLevelCommandIndicator": true,
+      "mutationIndicator": false,
+      "dataOutputIndicator": true,
+      "argvInput": false,
+      "networkSendIndicator": false,
+      "actualExecution": false
+    },
+    {
+      "id": "UNKNOWN-2",
+      "sha256": "8e277ace7b7a9116125904fc71ecb0292d4f9c4e843260226ff2cf4561e06f29",
+      "extension": ".mjs",
+      "bytes": 2348,
+      "nodeSyntaxPass": true,
+      "knownMethodIndicators": [
+        "createSocket",
+        "disconnect",
+        "executeCmd"
+      ],
+      "receiverDetected": true,
+      "receiverCallCount": 2,
+      "unclassifiedReceiverCalls": 0,
+      "tryFinally": true,
+      "disconnectIndicator": true,
+      "directSocketIndicator": false,
+      "lowLevelCommandIndicator": true,
+      "mutationIndicator": false,
+      "dataOutputIndicator": true,
+      "argvInput": false,
+      "networkSendIndicator": false,
+      "actualExecution": false
+    },
+    {
+      "id": "UNKNOWN-3",
+      "sha256": "6079e32dae8b41fa2a1f301c6923cb96bc5b3e6ae4f39266bc4087f7e1a9b610",
+      "extension": ".mjs",
+      "bytes": 2389,
+      "nodeSyntaxPass": true,
+      "knownMethodIndicators": [
+        "createSocket",
+        "disconnect",
+        "executeCmd"
+      ],
+      "receiverDetected": true,
+      "receiverCallCount": 2,
+      "unclassifiedReceiverCalls": 0,
+      "tryFinally": true,
+      "disconnectIndicator": true,
+      "directSocketIndicator": false,
+      "lowLevelCommandIndicator": true,
+      "mutationIndicator": false,
+      "dataOutputIndicator": true,
+      "argvInput": false,
+      "networkSendIndicator": false,
+      "actualExecution": false
+    }
+  ],
+  "offlineHosts": 2,
+  "offlineHold": true,
+  "actualSourceChanged": false,
+  "actualRegistryChanged": false,
+  "actualExclusivity": false,
+  "physicalCommands": 0,
+  "workerActivation": false,
+  "prodChanged": false
+}
