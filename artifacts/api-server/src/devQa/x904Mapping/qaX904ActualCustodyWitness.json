@@ -1,0 +1,15 @@
+{
+  "scope": "ACTUAL_PASSIVE_METADATA_AND_ISOLATED_BACKUP_ONLY",
+  "review": {"pr":989,"head":"4f0eda840b8af392a8a6c84648a205b61c328d4a","id":6462116666,"ownerId":343134351,"state":"APPROVED","submittedAt":"2026-12-22T14:39:49Z"},
+  "receipt": {"serialMatches":true,"acceptedAt":"2026-12-22T13:19:55.429706+00:00","observedAt":"2026-12-22T13:15:11.993904+00:00","ageAtAcceptanceSeconds":283.435802,"ageAtEvaluationSeconds":5159.930871,"environment":"DEV","authenticated":true,"readOnly":true,"sendEnabled":false,"containsPersonalData":false,"commands":0,"dbWrites":0,"eventSha256":"ddbacf5a67e7bc485ed5014e5acdb4f727f2c4a4ce001a273bd2cb62c797e848","signedBodyDigestPresent":true,"endpointFieldPresent":false},
+  "vmsc": {
+    "observedAt":"2026-12-22T14:42:25.6867923Z","configFields":3,"configEndpointValid":true,"configuredSerialMatches":true,"endpointNotDisclosed":true,"actualPipeServiceInstalled":false,
+    "tasks":[{"role":"observer","state":"Ready","identity":"VMSC_ADMIN"},{"role":"gateway","state":"Ready","identity":"SYSTEM"},{"role":"sync","state":"Ready","identity":"SYSTEM"},{"role":"worker","state":"Running","identity":"SYSTEM"},{"role":"heartbeat","state":"Ready","identity":"SYSTEM"}],
+    "acls":[{"role":"gateway-root","protected":false,"unexpectedWriteAce":2,"unexpectedReadAce":2},{"role":"gateway-config","protected":false,"unexpectedWriteAce":1,"unexpectedReadAce":2},{"role":"observer-root","protected":true,"unexpectedWriteAce":0,"unexpectedReadAce":0},{"role":"observer-key-file-metadata","protected":false,"unexpectedWriteAce":0,"unexpectedReadAce":0},{"role":"qa-custody-root","protected":true,"unexpectedWriteAce":0,"unexpectedReadAce":0}],
+    "backup":{"hash":"6b412cafe3b4de7c2bf7aff259a67ab21ded378352c9ea3e4cdfdc1d5fc0bd85","sourceMatches":11,"sourceAclMatches":11,"sourceTotal":11,"taskMatches":5,"taskTotal":5,"protectedDirectory":true,"unexpectedWriteAce":0,"unexpectedReadAce":0,"priorRollbackPass":42},
+    "relay":{"status":"HOLD_STALE","observedAtUtc":"2026-12-22T14:39:54.1974210+00:00","deviceReads":0,"commands":0,"bookingWrites":0}
+  },
+  "pipeFixture":{"passed":9,"actualWindowsDaclReadBack":true,"localPeerSidVerified":true,"networkDenyAce":true,"remoteAttemptPerformed":false,"dedicatedServiceInstalled":false},
+  "almanoBackup":{"passed":38,"backupDirectory":"SC-X904-QA-BACKUP-989-b03733e9c6a3445b91512443893d1bfc","cipherSha256":"37aa8a3a3df17bf5c06cc9bb500f1b195b14b689778196b8bd2043a35efe4ef6","cipherBytes":23030,"sourceFiles":4,"taskDefinitions":2,"backupRetained":true,"custodyProtected":true,"encryption":"DPAPI_CURRENT_USER","restoreCopiesVerified":6,"actualSourceChanged":0,"actualTaskChanged":0,"actualOperationalRollback":false},
+  "offlineHosts":2,"actualBinding":false,"actualGlobalExclusivity":false,"actualDeployment":false,"actualDeviceCommands":0,"workerActivation":false,"prodChanged":false
+}
