@@ -1,0 +1,69 @@
+name: Corporate GYM standalone operations isolated acceptance
+on:
+  pull_request:
+    branches: [qa/corporate-gym-ops-base-d4bd42af]
+    paths:
+      - 'artifacts/api-server/src/routes/corporateGymDrafts.ts'
+      - 'artifacts/api-server/src/lib/devStagingSafety*'
+      - 'artifacts/api-server/migrations/rollback/20261221_corporate_gym_ops_empty_only.sql'
+      - 'artifacts/api-server/scripts/corporate-gym-ui-acceptance.mjs'
+      - 'artifacts/api-server/src/services/corporateGymDraftPolicy.ts'
+      - 'artifacts/api-server/src/routes/__tests__/corporateGymDraft.realPg.test.ts'
+      - 'artifacts/api-server/scripts/corporate-gym-draft-policy.test.mjs'
+      - 'artifacts/api-server/migrations/20261221_corporate_gym_draft.sql'
+      - 'artifacts/sport-center/src/pages/admin/CorporateGymMembership.tsx'
+      - '.github/workflows/corporate-gym-draft-isolated.yml'
+permissions:
+  contents: read
+jobs:
+  draft-contract:
+    name: Typecheck, draft policy and isolated HTTP PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: isolated
+          POSTGRES_DB: corporate_gym_isolated
+        ports:
+          - 55473:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d corporate_gym_isolated"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      NODE_ENV: test
+      APP_ENV: development
+      GYM_CORPORATE_DRAFT_ENABLED: 'true'
+      VITE_GYM_CORPORATE_DRAFT_ENABLED: 'true'
+      SESSION_SECRET: synthetic-corporate-gym-test-only
+      CORPORATE_GYM_ISOLATED_PG: postgresql://postgres:isolated@127.0.0.1:55473/corporate_gym_isolated
+      SUPABASE_DATABASE_URL_DEV: postgresql://sport_center_app:isolated@127.0.0.1:55473/corporate_gym_isolated
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: pnpm
+      - name: Pure draft policy tests
+        run: node --experimental-strip-types --test artifacts/api-server/scripts/corporate-gym-draft-policy.test.mjs
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - name: Real HTTP / PostgreSQL with server-only RLS
+        run: NODE_OPTIONS=--experimental-vm-modules pnpm --filter @workspace/api-server exec jest --runInBand --runTestsByPath src/routes/__tests__/corporateGymDraft.realPg.test.ts src/lib/devStagingSafety.test.ts
+      - name: Install isolated Chromium
+        run: pnpm --filter @workspace/api-server exec playwright install --with-deps chromium
+      - name: Browser operator acceptance (synthetic)
+        run: node artifacts/api-server/scripts/corporate-gym-ui-acceptance.mjs
+      - name: Build worker-free staging entry point
+        run: node artifacts/api-server/build.mjs --dev-staging
+      - name: Source-only frontend and backend build
+        run: pnpm build
+      - name: Scope
+        run: echo "DRAFT MODULE ONLY; no actual DEV/PROD database, payment, invoice, device or worker activation" >> "$GITHUB_STEP_SUMMARY"

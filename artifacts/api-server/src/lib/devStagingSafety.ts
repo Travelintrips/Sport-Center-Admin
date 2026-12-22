@@ -77,6 +77,27 @@ export function assertDevStagingEnvironment(env: NodeJS.ProcessEnv): {
 
 /** Booking QA and persisted LAN reads only; existing application authorization still applies. */
 export function isAllowedDevStagingRequest(method: string, rawUrl: string, env?: NodeJS.ProcessEnv): boolean {
+  // Corporate operational release is a separate, opt-in staging mode. It
+  // must not inherit the general booking/payment mutation allowlist.
+  if (env?.GYM_CORPORATE_OPS_STAGING_ENABLED === "true") {
+    try {
+      assertDevStagingEnvironment(env);
+      if (env.GYM_CORPORATE_DRAFT_ENABLED !== "true") return false;
+    } catch { return false; }
+    if (rawUrl.includes("?") || /%|\\|\.\./.test(rawUrl)) return false;
+    const root = "/api/corporate-gym/drafts";
+    if (method === "GET") {
+      return ["/health", "/healthz", "/readiness", "/api/health", "/api/healthz",
+        "/api/readiness", "/api/auth/me", root, root + "/companies"].includes(rawUrl) ||
+        /^\/api\/corporate-gym\/drafts\/[1-9]\d*\/roster$/.test(rawUrl);
+    }
+    if (method === "POST") {
+      return rawUrl === root ||
+        /^\/api\/corporate-gym\/drafts\/[1-9]\d*\/(?:roster|invoice-preview)$/.test(rawUrl) ||
+        ["/api/auth/admin-login", "/api/auth/admin-google", "/api/auth/logout"].includes(rawUrl);
+    }
+    return false;
+  }
   // Separate opt-in for the exact linked-Owner, read-only case preview.
   // An omitted env preserves the original staging boundary. No broad
   // memberships pattern, HEAD, query, or decision/OTP endpoint is admitted.

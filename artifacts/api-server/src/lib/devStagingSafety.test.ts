@@ -206,3 +206,18 @@ describe("separate loopback ingress for the Bayu projection preview",()=>{
     expect(isAllowedDevStagingRequest("GET",path,{...ready(),[key]:value})).toBe(false);
   });
 });
+
+describe("corporate operations only staging ingress", () => {
+  const ops = () => ({...environment(),GYM_CORPORATE_OPS_STAGING_ENABLED:"true",GYM_CORPORATE_DRAFT_ENABLED:"true"});
+  const root="/api/corporate-gym/drafts";
+  it.each([["GET",root],["GET",root+"/companies"],["GET",root+"/1/roster"],["POST",root],["POST",root+"/1/roster"],["POST",root+"/1/invoice-preview"]])("admits %s %s only with opt-in", (method,path)=>{
+    expect(isAllowedDevStagingRequest(method,path,ops())).toBe(true);
+    expect(isAllowedDevStagingRequest(method,path,environment())).toBe(false);
+    expect(isAllowedDevStagingRequest(method,path,{...ops(),GYM_CORPORATE_DRAFT_ENABLED:"false"})).toBe(false);
+    expect(isAllowedDevStagingRequest(method,path,{...ops(),NODE_ENV:"production"})).toBe(false);
+    expect(isAllowedDevStagingRequest(method,path,{...ops(),GYM_X904_AUTOMATIC_COMMANDS_ENABLED:"true"})).toBe(false);
+  });
+  it.each([["POST","/api/bookings"],["POST","/api/payments"],["PATCH","/api/bookings/1"],["POST",root+"/1/finance-request"],["POST",root+"/1/access"],["POST",root+"/1/enroll"],["POST",root+"/1/settlement"],["POST",root+"/1/approve-credit"],["GET",root+"/1/ar-aging"],["GET",root+"?x=1"],["POST",root+"/%31/roster"],["POST","/iclock/cdata"],["DELETE",root+"/1/roster"]])("rejects %s %s in corporate mode",(method,path)=>{
+    expect(isAllowedDevStagingRequest(method,path,ops())).toBe(false);
+  });
+});
