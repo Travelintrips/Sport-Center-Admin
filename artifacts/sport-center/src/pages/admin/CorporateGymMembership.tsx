@@ -106,11 +106,11 @@ export default function CorporateGymMembership() {
     {contract && <>
       <Card><CardContent className="space-y-4 p-4">
         <div><h2 className="flex items-center gap-2 font-semibold"><Fingerprint size={18}/> Daftar karyawan · {contract.company_name}</h2><p className="text-sm text-muted-foreground">Member GYM yang sudah ada dapat dirujuk melalui ID. Mapping X904 tidak berarti akses aktif.</p></div>
-        <form onSubmit={e => submit(e, () => add.mutate())} className="grid gap-3 md:grid-cols-4 items-end">
+        <form onSubmit={e => submit(e, () => add.mutate())} className="grid min-w-0 gap-3 lg:grid-cols-2 2xl:grid-cols-4 items-end">
           <div><Label htmlFor="cg-employee-code">NIK karyawan</Label><Input id="cg-employee-code" required disabled={busy} maxLength={100} value={employeeCode} onChange={e => setEmployeeCode(e.target.value)}/></div>
           <div><Label htmlFor="cg-employee-name">Nama karyawan</Label><Input id="cg-employee-name" required disabled={busy} maxLength={200} value={employeeName} onChange={e => setEmployeeName(e.target.value)}/></div>
           <div><Label htmlFor="cg-member-id">ID member GYM (opsional)</Label><Input id="cg-member-id" type="number" min={1} step={1} disabled={busy} value={memberId} onChange={e => setMemberId(e.target.value)}/></div>
-          <div className="flex gap-2"><Button type="submit" disabled={busy || (replaces===null && contract.assigned_seats>=contract.seat_count)}>{replaces ? "Simpan Pengganti Draft" : "Tambah Karyawan"}</Button>{replaces && <Button variant="outline" type="button" disabled={busy} onClick={() => setReplaces(null)}>Batal</Button>}</div>
+          <div className="flex min-w-0 flex-wrap gap-2 lg:col-span-2 2xl:col-span-1"><Button type="submit" disabled={busy || (replaces===null && contract.assigned_seats>=contract.seat_count)}>{replaces ? "Simpan Pengganti Draft" : "Tambah Karyawan"}</Button>{replaces && <Button variant="outline" type="button" disabled={busy} onClick={() => setReplaces(null)}>Batal</Button>}</div>
         </form>
         {replaces && <p className="text-sm text-amber-700">Mengganti {roster.data?.find(r=>r.id===replaces)?.employee_name}. Histori dipertahankan, belum ada perintah X904.</p>}
         {roster.isLoading && <p>Memuat karyawan...</p>}
@@ -128,7 +128,7 @@ export default function CorporateGymMembership() {
         </form>
         {preview && <div className="rounded-lg border p-4 space-y-2">
           <p className="font-semibold">{contract.company_name} · {preview.contractNumber}</p><p className="text-sm">Periode {preview.periodStart} — {preview.periodEnd}</p><p className="text-sm">Tanggal invoice {preview.invoiceDate} · Jatuh tempo {preview.dueDate}</p>
-          <div className="flex justify-between border-y py-3"><span>{preview.seatCount} karyawan × {money(preview.ratePerSeat)}</span><strong>{money(preview.subtotalBeforeTax)}</strong></div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-y py-3"><span>{preview.seatCount} karyawan × {money(preview.ratePerSeat)}</span><strong>{money(preview.subtotalBeforeTax)}</strong></div>
           <p className="text-sm text-muted-foreground">Subtotal sebelum pajak; nomor invoice, AR, GL, pembayaran dan akses X904 belum diterbitkan. Tarif bulanan tidak diprorata.</p>
           <ul className="grid sm:grid-cols-2 md:grid-cols-3 gap-1 text-sm">{preview.roster.map(r => <li key={r.id}>{r.employee_code} · {r.employee_name}</li>)}</ul>
         </div>}
