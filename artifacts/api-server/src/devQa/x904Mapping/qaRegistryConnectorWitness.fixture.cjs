@@ -1,0 +1,16 @@
+const {generateKeyPairSync,sign,createHash,verify}=require('crypto');
+const assert=require('assert/strict'),{witness,canon}=require('./qaRegistryConnectorWitness.cjs');
+const obs=generateKeyPairSync('ed25519'),reg=generateKeyPairSync('ed25519');
+const hash=x=>createHash('sha256').update(x).digest('hex');
+const now=Date.now(),t=new Date(now-5000).toISOString(),challenge='a'.repeat(64),digest='b'.repeat(64),labels=['QA-X904-PIN','QA-X904-VIS'];
+const p={scope:'DEV_QA_OBSERVER_ROSTER_ONLY',serialGuard:'TDBD234200545',sourceScriptSha256:'44bf88136fabffd6d8ff480afb33cf1efef1dde933d7a35c03182cdf8d7cb16b',observedAt:t,evaluatedAt:t,rosterDigest:digest,count:2,complete:2,unique:2,group1:0,group2:2,other:0,slots:labels.map(slot=>({slot,matches:1,group2Role0Enabled:1})),deviceReadsInitiated:0,deviceCommands:0};
+const observer={payload:p,fingerprint:hash(obs.publicKey.export({format:'der',type:'spki'})),signature:sign(null,Buffer.from('SC-X904-QA-OBSERVER-SNAPSHOT-V1\0'+canon(p)),obs.privateKey).toString('base64url')};
+const a={read_only:'on',isolation:'repeatable read',rls_guard:'off',observed_at:t,roster_digest:digest,user_count:2,complete_count:2,unique_count:2,incomplete_count:0,g1:0,g2:2,qa_slots:labels.map((slot,i)=>({slot,encrypted_binding:String(i+1).repeat(200),group2_role0_enabled:true,lan_matches:1,registry_exact:1,registry_total:1,snapshot_matches:1,grant_history:0,member_mapping:0,pool_conflicts:0,custody_history:0,membership_name:0,pending_commands:0,customer_accounts:0,booking_name_history:0,duplicate_uid_or_label:0}))};
+const input={observer,aggregate:a,challenge};const config={observerPublic:obs.publicKey.export({format:'der',type:'spki'}).toString('base64'),registryPrivate:reg.privateKey,hmacKey:Buffer.alloc(32,5),now,decrypt:x=>({slot:labels[Number(x[0])-1],challenge,rosterDigest:digest,bindingDigest:x[0].repeat(64)})};let n=0;
+const pass=()=>{n++};const out=witness(input,config);assert.equal(out.payload.directDbAuthenticated,false);assert.equal(out.payload.permanentMappingWritten,false);assert.notEqual(out.payload.slots[0].identityRef,out.payload.slots[1].identityRef);assert(verify(null,Buffer.from('SC-X904-QA-CONNECTOR-WITNESS-V1\0'+canon(out.payload)),reg.publicKey,Buffer.from(out.signature,'base64url')));pass();
+assert.deepEqual(witness(input,config).payload.slots,out.payload.slots);pass();
+assert.notDeepEqual(witness(input,{...config,hmacKey:Buffer.alloc(32,6)}).payload.slots,out.payload.slots);pass();
+for(const change of [x=>x.aggregate.read_only='off',x=>x.aggregate.rls_guard='on',x=>x.aggregate.roster_digest='c'.repeat(64),x=>x.aggregate.qa_slots[0].pending_commands=1,x=>x.aggregate.qa_slots[1].custody_history=1,x=>x.aggregate.qa_slots[0].group2_role0_enabled=false,x=>x.aggregate.qa_slots[1].slot=labels[0],x=>x.observer.signature='fake',x=>x.aggregate.observed_at=new Date(now-301000).toISOString(),x=>x.aggregate.unique_count=1,x=>x.challenge='d'.repeat(64)]){const copy=structuredClone(input);change(copy);assert.throws(()=>witness(copy,config));pass()}
+assert.throws(()=>witness(input,{...config,decrypt:()=>({slot:labels[0],challenge,rosterDigest:digest,bindingDigest:'x'})}));pass();
+assert.throws(()=>witness(input,{...config,now:now+301000}));pass();
+console.log('CONNECTOR_WITNESS '+n+'/'+n+' PASS');
