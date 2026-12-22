@@ -1,0 +1,49 @@
+{
+  "scope": "PREPARATION_ONLY",
+  "serial": "TDBD234200545",
+  "reviewHead": "fbb62f60ac36055a36e52ebfc2d0ef7c729574e7",
+  "reviewId": 6458439779,
+  "operationalWorkerObserved": "Running",
+  "paths": [
+    {
+      "id": "snapshot-readonly",
+      "hash": "44bf88136fabffd6d8ff480afb33cf1efef1dde933d7a35c03182cdf8d7cb16b",
+      "coverage": "SHARED_MUTEX_REFERENCE",
+      "notes": "Read-only snapshot source names primary mutex; no live lock test."
+    },
+    {
+      "id": "group-executor",
+      "hash": "5804c5b7d92c2d7c009b2b15ed028acaf9d3062d2735e9f9ee9953d2b7b947c0",
+      "coverage": "SHARED_MUTEX_REFERENCE",
+      "notes": "AST parses; uses primary mutex, GetUserGroup/SetUserGroup and readback. Existing 45s wait is not a nonblocking QA gate."
+    },
+    {
+      "id": "gateway-attendance",
+      "hash": "3d475cf8f0e2e44b8b6e12ed80325724f5361214bfad6124b6497b285e2b5665",
+      "coverage": "UNPROVEN",
+      "notes": "run-readonly.ps1 and gateway.js lack primary mutex reference; current scheduled attendance reader."
+    },
+    {
+      "id": "user-command-executor",
+      "hash": "1c8381200a01e510465609fbafdf6318e11f19b36ae4eab40e396d09d785706e",
+      "coverage": "UNPROVEN",
+      "notes": "Worker wrapper has distinct worker mutex; non-group executor has no primary mutex reference."
+    },
+    {
+      "id": "prod-sync-chain",
+      "hash": "8153fd65b4daa33d02ce7608dd3636b7da63326b289c44aded98a2fa1a13ca55",
+      "coverage": "WRAPPER_MUTEX_REFERENCE",
+      "notes": "Existing scheduled wrapper names primary mutex; full child lifetime coverage needs proof."
+    },
+    {
+      "id": "heartbeat",
+      "hash": "44217b49636a20f4e1d6ffb4125e532bf465096004fdc8b8d62516f047935b9a",
+      "coverage": "UNPROVEN",
+      "notes": "Source contains connection indicators, no primary mutex reference; exact device-touching path unproven."
+    }
+  ],
+  "completeCallerInventory": false,
+  "actualDeviceLockAcquired": false,
+  "actualCommands": 0,
+  "physicalAcceptance": false
+}
