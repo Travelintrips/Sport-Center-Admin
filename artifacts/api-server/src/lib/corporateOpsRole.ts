@@ -12,7 +12,11 @@ export async function assertCorporateOpsRole(pool: Pool): Promise<void> {
     )
     SELECT current_user='sc_corporate_ops_dev' AND session_user=current_user
       AND NOT (r.rolsuper OR r.rolinherit OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)
-      AND NOT EXISTS(SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid OR m.roleid=r.oid)
+      AND NOT EXISTS(SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid)
+      -- PG17 non-superuser CREATEROLE automatically receives ADMIN only.
+      -- Permit only the managed DBA's administrative membership, no SET/INHERIT.
+      AND NOT EXISTS(SELECT 1 FROM pg_auth_members m JOIN pg_roles member ON member.oid=m.member
+        WHERE m.roleid=r.oid AND NOT (member.rolname='postgres' AND m.admin_option AND NOT m.inherit_option AND NOT m.set_option))
       AND (SELECT count(*)=3 AND bool_and(relrowsecurity AND relforcerowsecurity AND relowner<>r.oid) FROM corporate)
       AND NOT EXISTS (
         SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace

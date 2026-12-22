@@ -57,6 +57,12 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
   });
   test("dedicated writer has effective least privilege and minimal ingress",async()=>{
     await expect(assertCorporateOpsRole(appPool)).resolves.toBeUndefined();
+    // Supabase postgres is CREATEROLE but not superuser: PG17 creates an admin-only grant.
+    await pool.query("GRANT sc_corporate_ops_dev TO postgres WITH ADMIN TRUE, INHERIT FALSE, SET FALSE");
+    await expect(assertCorporateOpsRole(appPool)).resolves.toBeUndefined();
+    await pool.query("GRANT sc_corporate_ops_dev TO sport_center_app WITH INHERIT TRUE, SET TRUE");
+    try { await expect(assertCorporateOpsRole(appPool)).rejects.toThrow("CORPORATE_OPS_DATABASE_ROLE_UNSAFE"); }
+    finally { await pool.query("REVOKE sc_corporate_ops_dev FROM sport_center_app"); }
     const actual=createCorporateOpsApp();
     expect((await request(actual).get("/api/health")).body.mode).toBe("corporate_ops");
     expect((await request(actual).post("/api/auth/admin-login").send({})).status).toBe(404);
