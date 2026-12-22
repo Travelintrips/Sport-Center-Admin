@@ -75,7 +75,7 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     }
     // Minimal settlement tables for the resync finality guard. No accounting
     // posting or live settlement worker is invoked by this disposable fixture.
-    await pool.query(`CREATE TABLE sport_center.payment_settlement_batches (id serial PRIMARY KEY, status text NOT NULL)`);
+    await pool.query(`CREATE TABLE sport_center.payment_settlement_batches (id serial PRIMARY KEY, status text NOT NULL, bank_mutation_id integer, canonical_bank_mutation_id integer)`);
     await pool.query(`CREATE TABLE sport_center.payment_settlement_items (id serial PRIMARY KEY, settlement_id integer NOT NULL, payment_id integer NOT NULL, item_status text NOT NULL)`);
     // The atomic matcher reads MDR configuration inside the correction transaction.
     // Minimal read schema only; no live configuration or bank data is copied.
@@ -773,6 +773,102 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       }
     }, 20000,
   );
+
+  test.each(["posted_two_candidates", "posted_one_candidate", "draft_key_only", "posted_order_only", "posted_legacy_key"])(
+    "SC957: SC958 global matcher preserves allocated evidence: %s", async label => {
+      const member = await seedMembershipDateReceipt("2026-11-01","2026-12-01","2026-11-03");
+      const booking = await seedMembershipDateBooking(member.id,"ISOLATED-SETTLEMENT-"+label);
+      const payment = await seedMembershipDateMirror(booking.id,member.id,"2026-11-03","fixture-"+label);
+      const batch=(await pool.query("INSERT INTO sport_center.payment_settlement_batches(status) VALUES ($1) RETURNING id",
+        [label==="draft_key_only"?"draft":"posted"])).rows[0];
+      await pool.query("INSERT INTO sport_center.payment_settlement_items(settlement_id,payment_id,item_status) VALUES ($1,$2,'active')",[batch.id,payment.id]);
+      const key=label==="draft_key_only"?"SC-PAY-"+payment.id:
+        label==="posted_legacy_key"?"SC-ISOLATED-SETTLEMENT-"+label:"ISOLATED-"+label;
+      await pool.query(`INSERT INTO sport_center.bank_mutations
+        (company_id,bank_account_id,transaction_date,description,credit_amount,debit_amount,amount,direction,mutation_key,status,matched_payment_id,matched_order_id)
+        VALUES (1,'fixture-bank','2026-11-07','SYNTHETIC SETTLEMENT',300000,0,300000,'IN',$1,'auto_matched',$2,$3)`,
+        [key,label==="draft_key_only"||label==="posted_order_only"||label==="posted_legacy_key"?null:payment.id,label==="posted_order_only"?booking.id:null]);
+      if(label==="posted_two_candidates") await pool.query(`INSERT INTO sport_center.bank_mutations
+        (company_id,bank_account_id,transaction_date,description,credit_amount,debit_amount,amount,direction,mutation_key,status,matched_payment_id,matched_order_id)
+        VALUES (1,'fixture-bank','2026-11-03','SYNTHETIC CANDIDATE',300000,0,300000,'IN',$1,'unmatched',$2,$3)`,
+        ["SC-PAY-"+payment.id,payment.id,booking.id]);
+      const snapshot=async()=>({
+        bank:(await pool.query("SELECT * FROM sport_center.bank_mutations ORDER BY id")).rows,
+        matches:(await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches ORDER BY id")).rows,
+        payments:(await pool.query("SELECT * FROM sport_center.sport_payments ORDER BY id")).rows,
+        batches:(await pool.query("SELECT * FROM sport_center.payment_settlement_batches ORDER BY id")).rows,
+        items:(await pool.query("SELECT * FROM sport_center.payment_settlement_items ORDER BY id")).rows,
+        membership:(await pool.query("SELECT * FROM sport_center.sport_membership_payments ORDER BY id")).rows,
+        bookings:(await pool.query("SELECT * FROM sport_center.sport_bookings ORDER BY id")).rows,
+        invoices:(await pool.query("SELECT * FROM sport_center.company_invoices ORDER BY id")).rows,
+      });
+      const before=await snapshot();
+      expect((await correctMembershipDate(booking.id)).status).toBe(423);
+      const {runMatching}=await import("../../lib/bankMatcher.js");
+      expect((await runMatching()).processed).toBe(0);
+      expect(await snapshot()).toEqual(before);
+      console.info("SC958_GLOBAL_ALLOCATED_"+label.toUpperCase()+"=PASS");
+    }, 30000,
+  );
+
+  test.each(["bank_mutation_id","canonical_bank_mutation_id"])(
+    "SC957: SC958 directly linked settlement bank mutation is preserved: %s", async column => {
+      const mutation=(await pool.query(`INSERT INTO sport_center.bank_mutations
+        (company_id,bank_account_id,transaction_date,description,credit_amount,debit_amount,amount,direction,mutation_key,status)
+        VALUES (1,'fixture-bank','2026-11-03','SYNTHETIC SETTLEMENT',300000,0,300000,'IN','ISOLATED-DIRECT','unmatched') RETURNING id`)).rows[0];
+      await pool.query(`INSERT INTO sport_center.payment_settlement_batches(status,${column}) VALUES ('posted',$1)`,[mutation.id]);
+      const before=(await pool.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1",[mutation.id])).rows;
+      const {runMatching}=await import("../../lib/bankMatcher.js");
+      expect((await runMatching([mutation.id])).processed).toBe(0);
+      expect((await pool.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1",[mutation.id])).rows).toEqual(before);
+      console.info("SC958_GLOBAL_DIRECT_"+column.toUpperCase()+"=PASS");
+    },
+  );
+
+  test("SC957: SC958 concurrent settlement allocation rolls back candidate refresh", async () => {
+    const member=await seedMembershipDateReceipt("2026-11-01","2026-12-01","2026-11-03");
+    const booking=await seedMembershipDateBooking(member.id,"ISOLATED-RACE-ALLOCATION");
+    const payment=await seedMembershipDateMirror(booking.id,member.id,"2026-11-03","fixture-race-allocation");
+    const mutation=(await pool.query(`INSERT INTO sport_center.bank_mutations
+      (company_id,bank_account_id,transaction_date,description,credit_amount,debit_amount,amount,direction,mutation_key,status,matched_payment_id)
+      VALUES (1,'fixture-bank','2026-11-03','SYNTHETIC RACE',300000,0,300000,'IN','ISOLATED-RACE','unmatched',$1) RETURNING id`,[payment.id])).rows[0];
+    const candidate=(await pool.query(`INSERT INTO sport_center.bank_reconciliation_matches
+      (mutation_id,candidate_type,candidate_id,match_score,status)
+      VALUES ($1,'payment',$2,60,'candidate') RETURNING id`,[mutation.id,payment.id])).rows[0];
+    const before=(await pool.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1",[mutation.id])).rows;
+    const beforeCandidate=(await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches WHERE id=$1",[candidate.id])).rows;
+    const writer=await pool.connect();
+    let locked=false;
+    let matching: Promise<unknown> | undefined;
+    try {
+      await writer.query("BEGIN"); locked=true;
+      const pid=(await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await writer.query("SELECT id FROM sport_center.bank_reconciliation_matches WHERE id=$1 FOR UPDATE",[candidate.id]);
+      const {runMatching}=await import("../../lib/bankMatcher.js");
+      matching=runMatching([mutation.id]);
+      void matching.catch(()=>undefined);
+      let blocked=false;
+      const deadline=Date.now()+8000;
+      while(Date.now()<deadline){
+        await writer.query("SELECT pg_stat_clear_snapshot()");
+        blocked=(await writer.query("SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE $1=ANY(pg_blocking_pids(a.pid))) AS blocked",[pid])).rows[0].blocked;
+        if(blocked)break;
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
+      expect(blocked).toBe(true);
+      const batch=(await writer.query("INSERT INTO sport_center.payment_settlement_batches(status) VALUES ('posted') RETURNING id")).rows[0];
+      await writer.query("INSERT INTO sport_center.payment_settlement_items(settlement_id,payment_id,item_status) VALUES ($1,$2,'active')",[batch.id,payment.id]);
+      await writer.query("COMMIT"); locked=false;
+      await expect(matching).rejects.toThrow("MATCHER_FINALITY_CHANGED");
+      expect((await pool.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1",[mutation.id])).rows).toEqual(before);
+      expect((await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches WHERE id=$1",[candidate.id])).rows).toEqual(beforeCandidate);
+      console.info("SC958_GLOBAL_CONCURRENT_ALLOCATION_ROLLBACK=PASS");
+    } finally {
+      if(locked)await writer.query("ROLLBACK");
+      writer.release();
+      if(matching)await matching.catch(()=>undefined);
+    }
+  },20000);
 
   test("SC957: settled payment rejects date PATCH with no allocation and no date writes", async () => {
     const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
