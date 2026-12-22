@@ -1118,6 +1118,30 @@ export async function runMatching(mutationIds?: number[], executor: MatchingDb =
 
 type MatchingOutcome = "autoMatched" | "needsReview" | "unmatched" | "duplicates" | "skipped";
 
+// A mutation may retain an order link or historic key even when its payment
+// linkage has been cleared. An active allocation is protected even while
+// its batch is draft, so matching cannot rewrite evidence during posting.
+// Protect direct settlement bank links too, without mutating allocations.
+function hasProtectedSettlementEvidence(mutation: BankMutation) {
+  return sql`(
+    EXISTS (
+      SELECT 1 FROM sport_center.payment_settlement_items i
+      JOIN sport_center.sport_payments p ON p.id = i.payment_id
+      LEFT JOIN sport_center.sport_bookings b ON b.id = p.booking_id
+      WHERE i.item_status = 'active'
+        AND (p.id = ${mutation.matchedPaymentId ?? null}
+          OR p.booking_id = ${mutation.matchedOrderId ?? null}
+          OR 'SC-PAY-' || p.id::text = ${mutation.mutationKey}
+          OR 'SC-' || b.order_number = ${mutation.mutationKey})
+    ) OR EXISTS (
+      SELECT 1 FROM sport_center.payment_settlement_batches sb
+      WHERE sb.status IN ('draft','calculated','posted','reconciled')
+        AND (sb.bank_mutation_id = ${mutation.id}
+          OR sb.canonical_bank_mutation_id = ${mutation.id})
+    )
+  )`;
+}
+
 // The in-memory flag is only an optimization. The database row lock and
 // transaction below are the authority for cross-process matcher finality.
 async function matchOneMutation(id: number, executor: MatchingDb): Promise<MatchingOutcome> {
@@ -1135,6 +1159,9 @@ async function matchOneMutation(id: number, executor: MatchingDb): Promise<Match
     .where(eq(bankReconciliationMatchesTable.mutationId, id))
     .orderBy(bankReconciliationMatchesTable.id);
   if (matches.some(match => match.status === "approved")) return "skipped";
+  const settlementEvidence = hasProtectedSettlementEvidence(mutation);
+  const [settlement] = (await executor.execute(sql`SELECT ${settlementEvidence} AS protected`)).rows;
+  if (settlement?.protected === true) return "skipped";
 
   // Revalidate at the write boundary, including newly inserted approved evidence.
   // Throwing rolls back candidate deletion/insertion in the same transaction.
@@ -1148,6 +1175,7 @@ async function matchOneMutation(id: number, executor: MatchingDb): Promise<Match
         sql`${bankMutationsTable.approvedAt} IS NULL`,
         sql`NOT EXISTS (SELECT 1 FROM sport_center.bank_reconciliation_matches AS sc958_match
           WHERE sc958_match.mutation_id = ${id} AND sc958_match.status = 'approved')`,
+        sql`NOT ${settlementEvidence}`,
       )).returning({id: bankMutationsTable.id});
     if (updated.length !== 1) throw new Error("MATCHER_FINALITY_CHANGED");
   }
