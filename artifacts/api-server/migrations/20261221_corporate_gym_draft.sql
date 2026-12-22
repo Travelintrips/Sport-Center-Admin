@@ -18,7 +18,9 @@ GRANT SELECT (id,name,company_name,role,account_status,account_type,payment_term
 GRANT SELECT (id,name) ON sport_center.sport_memberships TO sc_corporate_ops_dev;
 GRANT SELECT (membership_id,status,device_serial) ON sport_center.gym_x904_member_mapping TO sc_corporate_ops_dev;
 CREATE POLICY corporate_ops_user_read ON sport_center.users FOR SELECT TO sc_corporate_ops_dev
-  USING (account_type='company' OR role IN ('owner','admin','super_admin'));
+  -- The actual CST-DEV user_role enum has no 'owner' label; text comparison
+  -- retains the original authorized labels without altering the existing enum.
+  USING (account_type='company' OR role::text IN ('owner','admin','super_admin'));
 CREATE POLICY corporate_ops_member_read ON sport_center.sport_memberships FOR SELECT TO sc_corporate_ops_dev USING (true);
 CREATE POLICY corporate_ops_mapping_read ON sport_center.gym_x904_member_mapping FOR SELECT TO sc_corporate_ops_dev
   USING (device_serial='TDBD234200545');
