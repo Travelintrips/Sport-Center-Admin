@@ -1,0 +1,6 @@
+const a=require('node:assert/strict'),g=require('./qaX904ActualCustodyGate.cjs');
+let n=0;const ok=(x,y)=>{a.equal(x,y);n++};
+const z=g.evaluate();for(const k of ['configurationMetadata','historicalReceipt','sourceBackupVmsc','sourceBackupAlmano','pipeAclFixture'])ok(z[k],'PASS');for(const k of ['actualBinding','actualAcl','actualServiceIdentity','actualDeployment'])ok(z[k],'HOLD');ok(z.dispatchAuthorized,false);ok(z.actualGlobalExclusivity,false);ok(z.blockers.length,6);
+const mutations=[w=>w.actualBinding=true,w=>w.actualDeployment=true,w=>w.actualDeviceCommands=1,w=>w.offlineHosts=0,w=>w.workerActivation=true,w=>w.prodChanged=true,w=>w.receipt.endpointFieldPresent=true,w=>w.receipt.serialMatches=false,w=>w.vmsc.actualPipeServiceInstalled=true,w=>w.vmsc.acls[0].unexpectedWriteAce=0,w=>w.vmsc.backup.taskMatches=4,w=>w.almanoBackup.restoreCopiesVerified=5,w=>w.pipeFixture.remoteAttemptPerformed=true,w=>w.vmsc.relay.status='ACK_ACCEPTED'];
+for(const mutate of mutations){const w=structuredClone(g.witness);mutate(w);a.throws(()=>g.evaluate(w));n++}a.throws(g.actualAdmission,/HOLD/);n++;
+console.log(JSON.stringify({result:'ACTUAL_CUSTODY_EVIDENCE_GATE_PASS',passed:n,actualBinding:'HOLD',actualDeployment:'HOLD',actualGlobalExclusivity:false}));
