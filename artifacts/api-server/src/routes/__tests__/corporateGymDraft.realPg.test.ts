@@ -6,10 +6,12 @@ import { readFileSync } from "node:fs";
 import { pool as appPool } from "@workspace/db";
 import { createToken } from "../../lib/auth";
 import router from "../corporateGymDrafts";
+import { assertCorporateOpsRole } from "../../lib/corporateOpsRole";
+import createCorporateOpsApp from "../../corporateOpsStagingApp";
 
 const url=process.env.CORPORATE_GYM_ISOLATED_PG;
 if (url && (url !== "postgresql://postgres:isolated@127.0.0.1:55473/corporate_gym_isolated" ||
-  process.env.SUPABASE_DATABASE_URL_DEV !== "postgresql://sport_center_app:isolated@127.0.0.1:55473/corporate_gym_isolated" ||
+  process.env.SUPABASE_DATABASE_URL_DEV !== "postgresql://sc_corporate_ops_dev:isolated@127.0.0.1:55473/corporate_gym_isolated" ||
   process.env.NODE_ENV !== "test" || process.env.APP_ENV !== "development" ||
   process.env.GYM_CORPORATE_DRAFT_ENABLED !== "true" || !!process.env.SUPABASE_DATABASE_URL))
   throw new Error("DISPOSABLE_CORPORATE_GYM_DB_REQUIRED");
@@ -28,14 +30,21 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
   beforeAll(async()=>{
     if((await pool.query("SELECT to_regnamespace('sport_center') AS existing")).rows[0].existing) throw Error("Database must be empty");
     await pool.query(`CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN; CREATE ROLE service_role NOLOGIN;
-      CREATE ROLE sport_center_app LOGIN PASSWORD 'isolated' NOSUPERUSER NOBYPASSRLS;
+      CREATE ROLE sport_center_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
       CREATE SCHEMA sport_center; GRANT USAGE ON SCHEMA sport_center TO sport_center_app,anon,authenticated;
-      CREATE TABLE sport_center.users(id int PRIMARY KEY,name text,company_name text,role text,account_status text,account_type text,payment_terms_days int);
-      INSERT INTO sport_center.users VALUES (1,'QA Owner',null,'owner','active','personal',0),(2,'QA Company','PT QA','customer','active','company',30),(3,'QA Customer',null,'customer','active','personal',0);
+      CREATE TABLE sport_center.users(id int PRIMARY KEY,name text,company_name text,role text,account_status text,account_type text,payment_terms_days int,private_field text DEFAULT 'private');
+      INSERT INTO sport_center.users(id,name,company_name,role,account_status,account_type,payment_terms_days) VALUES (1,'QA Owner',null,'owner','active','personal',0),(2,'QA Company','PT QA','customer','active','company',30),(3,'QA Customer',null,'customer','active','personal',0);
       CREATE TABLE sport_center.sport_memberships(id int PRIMARY KEY,name text); INSERT INTO sport_center.sport_memberships VALUES(10,'QA A'),(11,'QA B'),(12,'QA C');
       CREATE TABLE sport_center.gym_x904_member_mapping(membership_id int,status text,device_serial text); INSERT INTO sport_center.gym_x904_member_mapping VALUES(10,'verified','TDBD234200545'),(11,'verified','OTHER');
       CREATE TABLE sport_center.x904_user_commands(id int); CREATE TABLE sport_center.sport_membership_payments(id int); CREATE TABLE sport_center.company_invoices(id int);
-      GRANT SELECT ON sport_center.users,sport_center.sport_memberships,sport_center.gym_x904_member_mapping TO sport_center_app;`);
+      ALTER TABLE sport_center.users ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE sport_center.sport_memberships ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE sport_center.gym_x904_member_mapping ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY existing_users ON sport_center.users TO sport_center_app USING(true);
+      CREATE POLICY existing_members ON sport_center.sport_memberships TO sport_center_app USING(true);
+      CREATE POLICY existing_mapping ON sport_center.gym_x904_member_mapping TO sport_center_app USING(true);
+      GRANT SELECT ON sport_center.users,sport_center.sport_memberships,sport_center.gym_x904_member_mapping TO sport_center_app;
+      GRANT INSERT ON sport_center.x904_user_commands,sport_center.company_invoices TO sport_center_app;`);
     await pool.query(readFileSync(new URL("../../../migrations/20261221_corporate_gym_draft.sql",import.meta.url),"utf8"));
   });
   afterAll(async()=>{await appPool.end();await pool.end();});
@@ -44,10 +53,35 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     await pool.query(rollback);
     expect((await pool.query("SELECT to_regclass('sport_center.corporate_gym_contract_drafts') AS name")).rows[0].name).toBeNull();
     await pool.query(readFileSync(new URL("../../../migrations/20261221_corporate_gym_draft.sql",import.meta.url),"utf8"));
+    await pool.query("ALTER ROLE sc_corporate_ops_dev LOGIN PASSWORD 'isolated'");
+  });
+  test("dedicated writer has effective least privilege and minimal ingress",async()=>{
+    await expect(assertCorporateOpsRole(appPool)).resolves.toBeUndefined();
+    const actual=createCorporateOpsApp();
+    expect((await request(actual).get("/api/health")).body.mode).toBe("corporate_ops");
+    expect((await request(actual).post("/api/auth/admin-login").send({})).status).toBe(404);
+    expect((await request(actual).get("/api/corporate-gym/drafts/companies").set("Authorization",admin)).status).toBe(200);
+    for(const statement of [
+      "SELECT private_field FROM sport_center.users",
+      "INSERT INTO sport_center.x904_user_commands VALUES (1)",
+      "INSERT INTO sport_center.company_invoices VALUES (1)",
+      "UPDATE sport_center.sport_memberships SET name='denied'",
+      "DELETE FROM sport_center.corporate_gym_roster_drafts",
+      "UPDATE sport_center.corporate_gym_contract_drafts SET seat_count=3",
+      "SET ROLE sport_center_app"
+    ]) await expect(appPool.query(statement)).rejects.toMatchObject({code:"42501"});
+    await pool.query("GRANT INSERT ON sport_center.x904_user_commands TO sc_corporate_ops_dev");
+    try { await expect(assertCorporateOpsRole(appPool)).rejects.toThrow("CORPORATE_OPS_DATABASE_ROLE_UNSAFE"); }
+    finally { await pool.query("REVOKE INSERT ON sport_center.x904_user_commands FROM sc_corporate_ops_dev"); }
+    await expect(assertCorporateOpsRole(appPool)).resolves.toBeUndefined();
+    await pool.query("GRANT SELECT(private_field) ON sport_center.users TO sc_corporate_ops_dev");
+    try { await expect(assertCorporateOpsRole(appPool)).rejects.toThrow("CORPORATE_OPS_DATABASE_ROLE_UNSAFE"); }
+    finally { await pool.query("REVOKE SELECT(private_field) ON sport_center.users FROM sc_corporate_ops_dev"); }
+    await expect(assertCorporateOpsRole(appPool)).resolves.toBeUndefined();
   });
   test("anonymous and customer refused; owner can list company",async()=>{
     expect((await request(app).get(root)).status).toBe(401);
-    expect((await request(app).get(root).set("Authorization",customer)).status).toBe(403);
+    expect((await request(app).get(root).set("Authorization",customer)).status).toBe(401);
     const r=await request(app).get(root+"/companies").set("Authorization",admin);
     expect(r.status).toBe(200);expect(r.body).toEqual([{id:2,name:"PT QA",payment_terms_days:30}]);
   });

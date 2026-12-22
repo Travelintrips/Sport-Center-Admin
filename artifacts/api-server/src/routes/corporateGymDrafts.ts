@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from "express";
 import { db } from "@workspace/db";
 import { sql } from "drizzle-orm";
-import { assertDevStagingEnvironment } from "../lib/devStagingSafety";
+import { assertCorporateOpsEnvironment } from "../lib/devStagingSafety";
 import { superAdminMiddleware } from "../lib/auth";
 import { getUserFromReq } from "../lib/auditLog";
 import { CorporateGymInputError, integer, parseAgreement, parseEmployee, previewAgreement } from "../services/corporateGymDraftPolicy";
@@ -29,7 +29,7 @@ function respondError(req: Request, res: Response, err: unknown) {
   if (e?.code === "23505" || e?.cause?.code === "23505") {
     res.status(409).json({ error: "Nomor kontrak atau karyawan/member sudah terdaftar" }); return;
   }
-  req.log.error({ err }, "Corporate GYM draft failed");
+  req.log.error({ code: e?.code ?? e?.cause?.code ?? "unknown" }, "Corporate GYM draft failed");
   res.status(500).json({ error: "Draft corporate GYM belum dapat diproses" });
 }
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -66,14 +66,14 @@ router.use(root, superAdminMiddleware, (req, res, next) => {
   }
   if (process.env.NODE_ENV === "test") {
     if (process.env.CORPORATE_GYM_ISOLATED_PG !== "postgresql://postgres:isolated@127.0.0.1:55473/corporate_gym_isolated" ||
-        process.env.SUPABASE_DATABASE_URL_DEV !== "postgresql://sport_center_app:isolated@127.0.0.1:55473/corporate_gym_isolated" ||
+        process.env.SUPABASE_DATABASE_URL_DEV !== "postgresql://sc_corporate_ops_dev:isolated@127.0.0.1:55473/corporate_gym_isolated" ||
         process.env.SUPABASE_DATABASE_URL || process.env.DATABASE_URL) {
       res.status(404).json({ error: "Database uji corporate tidak terisolasi" }); return;
     }
   } else {
     try {
       if (process.env.GYM_CORPORATE_OPS_STAGING_ENABLED !== "true") throw new Error("disabled");
-      assertDevStagingEnvironment(process.env);
+      assertCorporateOpsEnvironment(process.env);
     } catch {
       res.status(404).json({ error: "Corporate GYM hanya tersedia di staging DEV khusus" }); return;
     }
