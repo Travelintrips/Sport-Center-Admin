@@ -1,0 +1,17 @@
+{
+  "scope": "DEV_QA_ROOT_ENROLLMENT_ONLY",
+  "poPChallenge": "500f07e68320452bd823da4d646a10333edbf5770cdc7e28c9c6812ab698668e",
+  "observer": {
+    "role": "observer",
+    "publicDer": "MCowBQYDK2VwAyEADg5vQG9ce0s/Rc5a+t6pbknQLhkARWptf6yPnX3F68U=",
+    "fingerprint": "7d5556eb1ab7cf467405feb9f1dccc53071ae00dc4fb6867ab7975c495b1f54c",
+    "proof": "C6whkTaqu8lPyL_fguzUW4YUtIeuyQFasafCDQJD8bDerLaUCeEhSs6TKfPoWMwVcq1f4X8U9Kbdnl88zfkKDQ"
+  },
+  "registry": {
+    "role": "registry",
+    "publicDer": "MCowBQYDK2VwAyEAIhEe4m4xQ5jSYEa9rW5MAv5sOoU5JqK/EjVZDOs3xCY=",
+    "fingerprint": "8a74f6be4959a41333ea3d40a8ef5b1f42ee3266f3d5378152b0a1c8bd644378",
+    "proof": "mdOjXJaYwXzry4J2DzPxcxKUPE6Xgxwz1tmt3OLCCo_ikUaDH7g5Ms1Ta8iAkDi4wcgxj7q2nJdkr9iP0lDAAw"
+  },
+  "notes": "Distinct host-local proof of possession. Not an actual roster or registry attestation. Same orchestrator has administrative reach to both hosts; independent custodian governance not yet established."
+}

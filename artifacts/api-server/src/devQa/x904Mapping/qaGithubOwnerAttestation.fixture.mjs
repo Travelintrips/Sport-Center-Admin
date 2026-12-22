@@ -1,0 +1,33 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash,generateKeyPairSync,randomUUID,sign} from 'node:crypto';
+import {createQaGithubOwnerVerifier,signerMessage,evidenceDigest} from './qaGithubOwnerAttestation.mjs';
+const roles=['observer','registry'],keys=Object.fromEntries(roles.map(r=>[r,generateKeyPairSync('ed25519')]));
+const roots=Object.fromEntries(roles.map(r=>[r,keys[r].publicKey.export({format:'pem',type:'spki'})]));
+const hash=x=>createHash('sha256').update(x).digest('hex'),d=()=>hash(randomUUID()),now=Date.now(),t=new Date(now-2000).toISOString();
+const candidate='32d9f0174e288dcf7d01d454f1b5b31e846baf7e',serial='TDBD234200545',repository='Travelintrips/Sport-Center-Admin';
+const approval={repository,pr:99999,head:'a'.repeat(40)},scope='FIXTURE_ATTESTATION';
+function cfg(){
+ const rd=d(),p={scope,serial,candidate,evidenceId:randomUUID(),observedAt:t,registryObservedAt:t,rosterDigest:rd,registryDigest:rd,rosterComplete:true,group1:26,group2:86,other:0,ownerDesignation:true,visCustody:true,slots:['PIN','VIS'].map(kind=>({slot:'QA-X904-'+kind,kind,identityRef:'sha256:'+d(),group:2,role:0,enabled:true,uniqueRoster:true,customerLinks:0,memberLinks:0,bookingLinks:0,grantLinks:0,custodyLinks:0,poolConflicts:0,pendingCommands:0}))};
+ const e={payload:p,signatures:Object.fromEntries(roles.map(r=>[r,sign(null,signerMessage(r,p),keys[r].privateKey).toString('base64url')]))};
+ const review={id:123,authorId:343134351,authorLogin:'bizportal',authorType:'User',state:'APPROVED',commitId:approval.head,submittedAt:new Date(now-500).toISOString()};
+ const state={...approval,open:true,merged:false,fetchedAt:new Date(now).toISOString(),reviewsComplete:true,manifest:{scope,purpose:'ONE_TIME_QA_IDENTITY_RECORDING_ONLY',candidate,serial,evidenceId:p.evidenceId,evidenceDigest:evidenceDigest(e),observerRoot:hash(keys.observer.publicKey.export({format:'der',type:'spki'})),registryRoot:hash(keys.registry.publicKey.export({format:'der',type:'spki'})),createdAt:new Date(now-1000).toISOString(),expiresAt:new Date(now+120000).toISOString(),workerMode:'disabled',physicalMode:'disabled'},reviews:[review]};
+ let calls=0;const v=createQaGithubOwnerVerifier({scope,roots,approval,workerMode:'disabled',physicalMode:'disabled',fetchCurrentReview:async request=>{assert.deepEqual(request,approval);calls++;return structuredClone(state)}});
+ return {e,state,v,review,calls:()=>calls};
+}
+test('exact human Owner review and two distinct signed sources accepted',async()=>{const c=cfg();const a=await c.v.verifyEnvelope(c.e,now);assert.equal(a[0],c.e.payload.evidenceId);assert.equal(a[6],scope);assert.equal(c.calls(),1)});
+test('source-only preflight not Owner approval',()=>{const c=cfg();const r=c.v.verifySources(c.e,now);assert.equal(r.evidenceDigest,evidenceDigest(c.e));assert.equal(c.calls(),0)});
+test('tampered source rejected before GitHub lookup',async()=>{const c=cfg();c.e.payload.group1++;await assert.rejects(c.v.verifyEnvelope(c.e,now),/SIGNATURE_INVALID/);assert.equal(c.calls(),0)});
+test('fixture cannot be admitted to DEV verifier',async()=>{const c=cfg();const v=createQaGithubOwnerVerifier({scope:'DEV_ATTESTATION',roots,approval,workerMode:'disabled',physicalMode:'disabled',fetchCurrentReview:async()=>c.state});await assert.rejects(v.verifyEnvelope(c.e,now),/WRONG_SCOPE/)});
+for(const [k,val] of [['authorId',5],['authorLogin','other'],['authorType','Bot'],['commitId','b'.repeat(40)],['state','COMMENTED'],['submittedAt',new Date(now-3000).toISOString()]])test('reject review '+k,async()=>{const c=cfg();c.review[k]=val;await assert.rejects(c.v.verifyEnvelope(c.e,now),/OWNER_APPROVAL_REQUIRED/)});
+for(const [k,val] of [['evidenceDigest','a'.repeat(64)],['observerRoot','a'.repeat(64)],['purpose','PHYSICAL'],['physicalMode','enabled'],['evidenceId',randomUUID()]])test('reject manifest '+k,async()=>{const c=cfg();c.state.manifest[k]=val;await assert.rejects(c.v.verifyEnvelope(c.e,now),/OWNER_MANIFEST_MISMATCH/)});
+test('reject review for changed HEAD',async()=>{const c=cfg();c.state.head='b'.repeat(40);await assert.rejects(c.v.verifyEnvelope(c.e,now),/OWNER_REVIEW_TARGET_MISMATCH/)});
+test('reject merged approval PR',async()=>{const c=cfg();c.state.merged=true;await assert.rejects(c.v.verifyEnvelope(c.e,now),/OWNER_REVIEW_TARGET_MISMATCH/)});
+test('partial review list rejected',async()=>{const c=cfg();c.state.reviewsComplete=false;await assert.rejects(c.v.verifyEnvelope(c.e,now),/OWNER_REVIEW_TARGET_MISMATCH/)});
+test('fresh readback required',async()=>{const c=cfg();c.state.fetchedAt=new Date(now-31000).toISOString();await assert.rejects(c.v.verifyEnvelope(c.e,now),/OWNER_REVIEW_READBACK_STALE/)});
+test('expiry never extended by Owner review',async()=>{const c=cfg();c.state.manifest.expiresAt=new Date(now+600000).toISOString();await assert.rejects(c.v.verifyEnvelope(c.e,now),/OWNER_MANIFEST_EXPIRED/)});
+test('newer dismissal wins',async()=>{const c=cfg();c.state.reviews.push({...c.review,id:124,state:'DISMISSED',submittedAt:new Date(now-100).toISOString()});await assert.rejects(c.v.verifyEnvelope(c.e,now),/OWNER_APPROVAL_REQUIRED/)});
+test('newer change request wins',async()=>{const c=cfg();c.state.reviews.push({...c.review,id:124,state:'CHANGES_REQUESTED',submittedAt:new Date(now-100).toISOString()});await assert.rejects(c.v.verifyEnvelope(c.e,now),/OWNER_APPROVAL_REQUIRED/)});
+test('review on prior HEAD cannot be transferred',async()=>{const c=cfg();c.state.reviews.push({...c.review,id:124,commitId:'b'.repeat(40),submittedAt:new Date(now-100).toISOString()});await assert.rejects(c.v.verifyEnvelope(c.e,now),/OWNER_APPROVAL_REQUIRED/)});
+test('duplicate root denied',()=>assert.throws(()=>createQaGithubOwnerVerifier({scope,roots:{observer:roots.observer,registry:roots.observer},approval,workerMode:'disabled',physicalMode:'disabled',fetchCurrentReview:async()=>null}),/INDEPENDENT_ROOTS_REQUIRED/));
+test('business PR #956 cannot be used as approval PR',()=>assert.throws(()=>createQaGithubOwnerVerifier({scope,roots,approval:{...approval,pr:956},workerMode:'disabled',physicalMode:'disabled',fetchCurrentReview:async()=>null}),/INVALID_GITHUB_OWNER_TRUST/));

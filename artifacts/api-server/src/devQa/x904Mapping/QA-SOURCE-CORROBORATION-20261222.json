@@ -1,0 +1,85 @@
+{
+  "observer": {
+    "payload": {
+      "scope": "DEV_QA_OBSERVER_ROSTER_ONLY",
+      "serialGuard": "TDBD234200545",
+      "sourceScriptSha256": "44bf88136fabffd6d8ff480afb33cf1efef1dde933d7a35c03182cdf8d7cb16b",
+      "observedAt": "2026-12-22T09:04:55.4500639Z",
+      "evaluatedAt": "2026-12-22T09:05:08.7866259Z",
+      "rosterDigest": "b6c5489e688398aa1580964b363b1f9a540cff1d3db068070329a384d62d8af8",
+      "count": 112,
+      "complete": 112,
+      "unique": 112,
+      "group1": 26,
+      "group2": 86,
+      "other": 0,
+      "slots": [
+        {
+          "slot": "QA-X904-PIN",
+          "matches": 1,
+          "group2Role0Enabled": 1
+        },
+        {
+          "slot": "QA-X904-VIS",
+          "matches": 1,
+          "group2Role0Enabled": 1
+        }
+      ],
+      "deviceReadsInitiated": 0,
+      "deviceCommands": 0
+    },
+    "signature": "2edD1MTWeBBrGx26RvSl7TA406uXSvE-9SikS_JYGHndAOnK_VZ6pGN4yL4rPdzZF49OPUGeJGEzE5eKw9wzDw",
+    "fingerprint": "7d5556eb1ab7cf467405feb9f1dccc53071ae00dc4fb6867ab7975c495b1f54c"
+  },
+  "registryAggregate": {
+    "read_only": "on",
+    "isolation": "repeatable read",
+    "rls_guard": "off",
+    "observed_at": "2026-12-22 09:04:57.180306+00",
+    "user_count": 112,
+    "complete_count": 112,
+    "unique_count": 112,
+    "g1": 26,
+    "g2": 86,
+    "incomplete_count": 0,
+    "roster_digest": "b6c5489e688398aa1580964b363b1f9a540cff1d3db068070329a384d62d8af8",
+    "qa_slots": [
+      {
+        "slot": "QA-X904-PIN",
+        "lan_matches": 1,
+        "grant_history": 0,
+        "member_mapping": 0,
+        "pool_conflicts": 0,
+        "registry_exact": 1,
+        "registry_total": 1,
+        "custody_history": 0,
+        "membership_name": 0,
+        "pending_commands": 0,
+        "snapshot_matches": 1,
+        "customer_accounts": 0,
+        "booking_name_history": 0,
+        "group2_role0_enabled": true,
+        "duplicate_uid_or_label": 0
+      },
+      {
+        "slot": "QA-X904-VIS",
+        "lan_matches": 1,
+        "grant_history": 0,
+        "member_mapping": 0,
+        "pool_conflicts": 0,
+        "registry_exact": 1,
+        "registry_total": 1,
+        "custody_history": 0,
+        "membership_name": 0,
+        "pending_commands": 0,
+        "snapshot_matches": 1,
+        "customer_accounts": 0,
+        "booking_name_history": 0,
+        "group2_role0_enabled": true,
+        "duplicate_uid_or_label": 0
+      }
+    ]
+  },
+  "scope": "DEV_QA_SOURCE_CORROBORATION_ONLY",
+  "note": "Observer signed local existing snapshot with new DPAPI key; registry aggregate read by authenticated Supabase connector in repeatable read READ ONLY with row_security off fail-on-filter guard. Registry signer has separate proof-of-possession but did NOT sign this aggregate as a direct registry query. Not a full V2 envelope, owner review consent, ledger binding or booking ACK."
+}
