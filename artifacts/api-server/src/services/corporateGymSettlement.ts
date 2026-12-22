@@ -5,6 +5,7 @@ import {validDay} from "./corporateGymDraftPolicy";
 import {syncCorporateGymAR} from "./corporateGymAR";
 import {assertCorporateFinanceReady,financeExec,financeOne} from "./corporateGymFinanceReadiness";
 import {withholdingAllocationReview,postCorporateWithholding} from "./corporateGymWithholding";
+import {corporateReceivingBankMatches} from "./corporateGymReceivingBank";
 
 type Row=Record<string,unknown>;
 const one=async(tx:IssueTx,q:Parameters<IssueTx["execute"]>[0],message:string):Promise<Row>=>{
@@ -50,6 +51,9 @@ export async function reviewCorporateSettlement(tx:IssueTx,contractId:number,req
   linked_transaction_type,linked_transaction_id,suspected_duplicate,canonical_key,matched_payment_id,matched_order_id,
   sheet_config_id,source_classification,reconciliation_status
   FROM public.bank_mutations WHERE id=${mutationId}${write?sql` FOR UPDATE`:sql``}`,"Mutasi bank canonical tidak ditemukan");
+ // A shared COA does not establish the identity of an approved receiving account.
+ if(!corporateReceivingBankMatches(process.env.GYM_CORPORATE_DEV_RECEIVING_BANK_ACCOUNT_ID,m.bank_account_id))
+   businessConflict("Rekening penerimaan corporate DEV belum disetujui atau tidak cocok dengan mutasi");
  const amount=id(m.amount),day=String(m.transaction_date),key=String(m.mutation_key??"");
  if(amount>remaining)businessConflict("Nominal mutasi melebihi sisa tagihan");
  // Owner-reviewed customer certificate and distinct AR allocation are required
@@ -110,6 +114,8 @@ export async function reviewCorporateSettlement(tx:IssueTx,contractId:number,req
 }
 export type SettlementReview=Awaited<ReturnType<typeof reviewCorporateSettlement>>;
 export async function postCorporateSettlement(tx:IssueTx,r:SettlementReview,actor:number){
+ if(!corporateReceivingBankMatches(process.env.GYM_CORPORATE_DEV_RECEIVING_BANK_ACCOUNT_ID,r.bankAccountId))
+   businessConflict("Rekening penerimaan corporate DEV berubah atau tidak disetujui");
  const number="SC-CG-BANK/"+r.bankDate.slice(0,4)+"/"+String(r.mutationId).padStart(6,"0");
  const memo=(r.remainingAfter===0?"Pelunasan":"Pembayaran sebagian")+" corporate GYM "+r.invoiceNumber;
  const who="sport_center.user:"+actor;

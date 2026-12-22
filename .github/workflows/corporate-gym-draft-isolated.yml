@@ -1,7 +1,7 @@
 name: Corporate GYM draft isolated acceptance
 on:
   pull_request:
-    branches: [qa/corporate-gym-base-3cdcd38]
+    branches: [qa/corporate-gym-base-3cdcd38, feat/corporate-gym-draft-20261221]
     paths:
       - 'artifacts/api-server/migrations/20261229_corporate_gym_report_and_recovery.sql'
       - 'artifacts/api-server/migrations/rollback/20261229_corporate_gym_phase9_pre_transaction.sql'
@@ -13,6 +13,8 @@ on:
       - 'artifacts/api-server/src/routes/companyInvoices.ts'
       - 'artifacts/api-server/src/routes/bankReconciliation.ts'
       - 'artifacts/api-server/src/services/corporateGymSettlement.ts'
+      - 'artifacts/api-server/src/services/corporateGymReceivingBank.ts'
+      - 'artifacts/api-server/scripts/corporate-gym-receiving-bank.test.mjs'
       - 'artifacts/api-server/src/services/corporateGymWithholding.ts'
       - 'artifacts/api-server/src/services/x904AutomaticCommandWorker.ts'
       - 'artifacts/api-server/src/app.ts'
@@ -76,6 +78,8 @@ jobs:
           cache: pnpm
       - name: Pure draft policy tests
         run: node --experimental-strip-types --test artifacts/api-server/scripts/corporate-gym-draft-policy.test.mjs
+      - name: Approved receiving bank identity guard (pure tests)
+        run: node --experimental-strip-types --test artifacts/api-server/scripts/corporate-gym-receiving-bank.test.mjs
       - name: X904 staged executor safety (static only)
         run: node scripts/test-x904-group-executor-contract.mjs
       - run: pnpm install --frozen-lockfile

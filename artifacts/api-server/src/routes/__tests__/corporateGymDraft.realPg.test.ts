@@ -31,6 +31,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
   let revision="";
   afterEach(()=>{ delete process.env.GYM_CORPORATE_X904_COMMANDS_ENABLED; });
   beforeAll(async()=>{
+    process.env.GYM_CORPORATE_DEV_RECEIVING_BANK_ACCOUNT_ID="1"; // disposable QA bank only
     if((await pool.query("SELECT to_regnamespace('sport_center') AS existing")).rows[0].existing) throw Error("Database must be empty");
     await pool.query(`CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN;
       CREATE ROLE sport_center_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
@@ -62,7 +63,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect(rollbackState).toEqual({report_removed:true,proof_removed:true,central_ar_intact:true});
     await pool.query(readFileSync(new URL("../../../migrations/20261229_corporate_gym_report_and_recovery.sql",import.meta.url),"utf8"));
   });
-  afterAll(async()=>{await appPool.end();await pool.end();});
+  afterAll(async()=>{delete process.env.GYM_CORPORATE_DEV_RECEIVING_BANK_ACCOUNT_ID;await appPool.end();await pool.end();});
   test("anonymous and customer refused; owner can list company",async()=>{
     expect((await request(app).get(root)).status).toBe(401);
     expect((await request(app).get(root).set("Authorization",customer)).status).toBe(403);
@@ -316,6 +317,15 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const mutation=(await pool.query(`INSERT INTO public.bank_mutations(company_id,bank_account_id,transaction_date,description,mutation_key,amount,credit_amount,debit_amount,direction,status,source,import_batch_id,import_row_id,canonical_key)
      VALUES(1,1,$1,'QA Corporate settlement','QA-CG-BANK',60000,60000,0,'IN','unmatched','bank_import',100,$2,'QA-CG-CANONICAL') RETURNING id`,[day,raw])).rows[0].id;
     const settleReview=()=>request(app).post(endpoint+"/settlement-review").set("Authorization",admin).send({mutationId:mutation});
+    try {
+      delete process.env.GYM_CORPORATE_DEV_RECEIVING_BANK_ACCOUNT_ID;
+      expect((await settleReview()).status).toBe(400);
+      process.env.GYM_CORPORATE_DEV_RECEIVING_BANK_ACCOUNT_ID="2";
+      expect((await settleReview()).status).toBe(400);
+      expect((await pool.query("SELECT status,journal_entry_id FROM public.bank_mutations WHERE id=$1",[mutation])).rows[0]).toEqual({status:"unmatched",journal_entry_id:null});
+    } finally {
+      process.env.GYM_CORPORATE_DEV_RECEIVING_BANK_ACCOUNT_ID="1";
+    }
     const sr=await settleReview();expect(sr.status).toBe(200);expect(sr.body.amount).toBe(60000);expect(sr.body.remainingAfter).toBe(90000);
     const settle=(hash=sr.body.reviewRevision)=>request(app).post(endpoint+"/settle").set("Authorization",admin).send({mutationId:mutation,reviewRevision:hash});
     expect((await settle("stale")).status).toBe(409);
