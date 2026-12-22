@@ -1,0 +1,17 @@
+{
+  "purpose": "ONE_TIME_CONNECTOR_QA_ENROLLMENT_ONLY",
+  "mode": "STABLE_PAIR_FRESH_RECHECK",
+  "project": "xssrfshdrtdfupgqwfdw",
+  "candidate": "32d9f0174e288dcf7d01d454f1b5b31e846baf7e",
+  "serial": "TDBD234200545",
+  "reviewedProofDigest": "da339d41d5d723ff4a42e255f6c7d5946145a1ff77c14f37fe8b00ed365deee3",
+  "pairDigest": "8fecfd79ece5be721c89285a798f0fa45a8fac8635e82362f4b7507dff266f65",
+  "observerRoot": "7d5556eb1ab7cf467405feb9f1dccc53071ae00dc4fb6867ab7975c495b1f54c",
+  "registryRoot": "8a74f6be4959a41333ea3d40a8ef5b1f42ee3266f3d5378152b0a1c8bd644378",
+  "createdAt": "2026-12-22T09:37:40.138Z",
+  "expiresAt": "2026-12-23T08:37:40.138Z",
+  "ownerDesignatedBoth": true,
+  "visCustody": true,
+  "workerMode": "disabled",
+  "physicalMode": "disabled"
+}
