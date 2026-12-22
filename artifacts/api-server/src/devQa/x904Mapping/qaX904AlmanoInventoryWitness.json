@@ -1,0 +1,206 @@
+{
+  "scope": "PASSIVE_INVENTORY_SOURCE_ONLY_NO_OPERATIONAL_CHANGE",
+  "review": {
+    "head": "c82566a205bed1cea182f7604026a35f2af1692d",
+    "pr": 982,
+    "id": 6461004104,
+    "ownerId": 343134351,
+    "state": "APPROVED",
+    "submittedAt": "2026-12-22T13:40:42Z"
+  },
+  "almano": {
+    "observedAt": "2026-12-22T13:41:25.9485508Z",
+    "sshReverseProcesses": 1,
+    "forwardCount": 1,
+    "devicePortIndicator": true,
+    "tasks": [
+      {
+        "role": "relay",
+        "state": "Running",
+        "definitionHash": "b2fd6353656dc207ec4eb8ed33efb9f10cd6964dc5d5df715aa76a4ee4c4d0f6",
+        "actions": 1,
+        "triggers": 1
+      },
+      {
+        "role": "autosync",
+        "state": "Disabled",
+        "definitionHash": "c18772190cb920849e561c79393d664e340f05b52fbaa1a3f4204aded76fa54c",
+        "actions": 1,
+        "triggers": 2
+      }
+    ],
+    "otherMatchingTasks": 0,
+    "source": {
+      "observedAt": "2026-12-22T13:42:32.0264707Z",
+      "sha256": "f038f71ac0c47975f80b194c467f1f588bc4039d33eb40dd76cc93e304c16cf2",
+      "bytes": 1811,
+      "astErrors": 0,
+      "sshIndicator": true,
+      "sdkIndicator": false,
+      "reparse": false
+    }
+  },
+  "vps": {
+    "observedAt": "2026-12-22T13:42:00.593157+00:00",
+    "listenerCount": 1,
+    "bindLoopback": true,
+    "listenerSshd": true,
+    "socketStates": {},
+    "commandLinePortMatches": 0,
+    "procUnreadableOrExited": 0,
+    "matchedServiceCount": 4,
+    "serviceEnvironmentMatches": 0,
+    "serviceEnvironmentUnreadable": 0,
+    "unitDefinitionMatches": 0,
+    "serviceStates": {
+      "active": 2,
+      "inactive": 1,
+      "failed": 1
+    },
+    "completeConsumerInventory": false
+  },
+  "vmscTarget": {
+    "observedAt": "2026-12-22T13:45:27.8375496Z",
+    "filesChecked": 1,
+    "endpointCandidates": 1,
+    "matchingTargetCount": 1,
+    "targetNotOutput": true,
+    "noDevicePoll": true,
+    "noNetworkProbe": true
+  },
+  "historicalSource": {
+    "historicalSourceOnly": true,
+    "files": [
+      {
+        "file": "docs/x904-almano-dev-e2e.md",
+        "sha256": "a532697acac83294c232a4724a228d62fa1179e08d562f2025ca39114100ff3f",
+        "indicators": [
+          "prod_scope",
+          "dev_scope",
+          "snapshot"
+        ]
+      },
+      {
+        "file": "docs/x904-almano-prod-autosync.md",
+        "sha256": "ff7c7544bc853e89ff971c328a7913224532963de84c6f3ad4283346d7fa22b4",
+        "indicators": [
+          "ssh_or_tunnel",
+          "device_endpoint",
+          "prod_scope",
+          "dev_scope",
+          "ingest",
+          "snapshot",
+          "scheduler",
+          "mutex",
+          "relay_task_name",
+          "sync_task_name"
+        ]
+      },
+      {
+        "file": "docs/x904-almano-prod-ingest.md",
+        "sha256": "fdb4d00d7fc822f55dd74f700339bb9676366b26177ba9a03d4c895641d26d4e",
+        "indicators": [
+          "device_endpoint",
+          "prod_scope",
+          "dev_scope",
+          "ingest",
+          "snapshot"
+        ]
+      },
+      {
+        "file": "scripts/x904-almano-runner.ps1",
+        "sha256": "4144d128be426f95ccfc0cd537ca1c142e8d9d92e8a0f7db38fe38ee886178fb",
+        "indicators": [
+          "device_endpoint",
+          "dev_scope",
+          "ingest"
+        ]
+      },
+      {
+        "file": "scripts/x904-almano-prod-runner.ps1",
+        "sha256": "0465f5b1b3be862e1515a99681bb6f80051011da800e6485d98789c9cc636199",
+        "indicators": [
+          "device_endpoint",
+          "prod_scope",
+          "ingest"
+        ]
+      },
+      {
+        "file": "scripts/x904-almano-prod-autosync.ps1",
+        "sha256": "c95bfd179c83a0c2c40a37ecf42aba4923ca94ae7f1b87813d082df998089928",
+        "indicators": [
+          "ssh_or_tunnel",
+          "prod_scope",
+          "snapshot",
+          "mutex",
+          "sync_task_name"
+        ]
+      },
+      {
+        "file": "scripts/x904-almano-sync.mjs",
+        "sha256": "4d5a4b1f95eeda6c4b5f9a43dc157d1ae4855daeb35fbbff3ef7a9b5e87f238c",
+        "indicators": [
+          "device_endpoint",
+          "device_sdk",
+          "dev_scope",
+          "ingest",
+          "snapshot"
+        ]
+      },
+      {
+        "file": "scripts/x904-almano-prod-sync.mjs",
+        "sha256": "e22fa98207b0d0ea48ab70ad5a3d5d1bacd27fc4fc3e783111cb0d938853e072",
+        "indicators": [
+          "device_endpoint",
+          "device_sdk",
+          "prod_scope",
+          "ingest",
+          "snapshot"
+        ]
+      },
+      {
+        "file": "scripts/x904-almano-snapshot.mjs",
+        "sha256": "c7a4b17f9dae4552d63576c98c8d2d582162854b8621c5412f9bb07fd18503b1",
+        "indicators": [
+          "dev_scope",
+          "ingest",
+          "snapshot"
+        ]
+      },
+      {
+        "file": "scripts/x904-almano-prod-snapshot.mjs",
+        "sha256": "d9e910dc9a9c4eee49b77f3f3c0ee7bfcb2778408fda66ab2e823376ad596232",
+        "indicators": [
+          "prod_scope",
+          "ingest",
+          "snapshot"
+        ]
+      }
+    ],
+    "rawContentsNotOutput": true
+  },
+  "devices": {
+    "online": 4,
+    "offline": 2,
+    "offlineNotVerified": true
+  },
+  "rollback": {
+    "result": "ALMANO_SOURCE_TASK_ROLLBACK_FIXTURE_PASS",
+    "passed": 47,
+    "boundaries": 4,
+    "encryptedInMemory": true,
+    "retainedBackup": false,
+    "temporaryCleanup": true,
+    "actualTasksChanged": 0,
+    "actualSourceChanged": 0,
+    "actualDeviceCommands": 0,
+    "actualDeployment": false
+  },
+  "actualExclusivity": false,
+  "actualCustomerContinuityProven": false,
+  "actualConsumerInventoryComplete": false,
+  "deviceCommands": 0,
+  "workerActivation": false,
+  "prodChanged": false,
+  "networkProbes": 0
+}
