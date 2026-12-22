@@ -7,6 +7,9 @@ on:
     paths-ignore:
       - AGENTS.md
       - .github/workflows/sport-center-dev-post-merge.yml
+      # CI-only fixture changes do not modify the application or DEV schema.
+      - .github/workflows/sport-center-ci.yml
+      - scripts/bootstrap-sport-center-ci.mjs
 
 concurrency:
   group: sport-center-dev-post-merge
