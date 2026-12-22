@@ -22,7 +22,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
   app.use(express.json());
   app.use((req,_res,next)=>{ Object.assign(req,{log:{error:()=>{}}});next(); });
   app.use(router);
-  const admin="Bearer "+createToken(1,"owner");
+  const admin="Bearer "+createToken(1,"super_admin");
   const customer="Bearer "+createToken(3,"customer");
   const root="/corporate-gym/drafts";
   let id=0,old=0;
@@ -32,8 +32,10 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     await pool.query(`CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN; CREATE ROLE service_role NOLOGIN;
       CREATE ROLE sport_center_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
       CREATE SCHEMA sport_center; GRANT USAGE ON SCHEMA sport_center TO sport_center_app,anon,authenticated;
-      CREATE TABLE sport_center.users(id int PRIMARY KEY,name text,company_name text,role text,account_status text,account_type text,payment_terms_days int,private_field text DEFAULT 'private');
-      INSERT INTO sport_center.users(id,name,company_name,role,account_status,account_type,payment_terms_days) VALUES (1,'QA Owner',null,'owner','active','personal',0),(2,'QA Company','PT QA','customer','active','company',30),(3,'QA Customer',null,'customer','active','personal',0);
+      CREATE TYPE sport_center.user_role AS ENUM ('admin','super_admin','admin_booking','finance','staff','customer','tenant','ap2_employee');
+      CREATE TYPE sport_center.user_account_type AS ENUM ('personal','company');
+      CREATE TABLE sport_center.users(id int PRIMARY KEY,name text,company_name text,role sport_center.user_role,account_status text,account_type sport_center.user_account_type,payment_terms_days int,private_field text DEFAULT 'private');
+      INSERT INTO sport_center.users(id,name,company_name,role,account_status,account_type,payment_terms_days) VALUES (1,'QA Super Admin',null,'super_admin','active','personal',0),(2,'QA Company','PT QA','customer','active','company',30),(3,'QA Customer',null,'customer','active','personal',0);
       CREATE TABLE sport_center.sport_memberships(id int PRIMARY KEY,name text); INSERT INTO sport_center.sport_memberships VALUES(10,'QA A'),(11,'QA B'),(12,'QA C');
       CREATE TABLE sport_center.gym_x904_member_mapping(membership_id int,status text,device_serial text); INSERT INTO sport_center.gym_x904_member_mapping VALUES(10,'verified','TDBD234200545'),(11,'verified','OTHER');
       CREATE TABLE sport_center.x904_user_commands(id int); CREATE TABLE sport_center.sport_membership_payments(id int); CREATE TABLE sport_center.company_invoices(id int);
@@ -85,7 +87,8 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     finally { await pool.query("REVOKE SELECT(private_field) ON sport_center.users FROM sc_corporate_ops_dev"); }
     await expect(assertCorporateOpsRole(appPool)).resolves.toBeUndefined();
   });
-  test("anonymous and customer refused; owner can list company",async()=>{
+  test("actual DEV enum: anonymous, customer and stale owner token refused; super admin can list company",async()=>{
+    expect((await request(app).get(root).set("Authorization","Bearer "+createToken(1,"owner"))).status).toBe(401);
     expect((await request(app).get(root)).status).toBe(401);
     expect((await request(app).get(root).set("Authorization",customer)).status).toBe(401);
     const r=await request(app).get(root+"/companies").set("Authorization",admin);
