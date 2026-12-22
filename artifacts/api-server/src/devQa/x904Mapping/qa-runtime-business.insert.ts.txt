@@ -1,0 +1,74 @@
+      // New tests only: map the validated QA slots to isolated route fixture aliases,
+      // never real device PIN/UID/card values or the normal operational pool in PROD.
+      test.each(["ADMIN_PIN","LAPANGAN_PIN","MANDIRI_PIN","ADMIN_VIS","LAPANGAN_VIS","MANDIRI_VIS"])("SC956_RUNTIME_BUSINESS_BRIDGE %s", async flow => {
+        const runtimeModule = "../../devQa/x904Mapping/qaConnectorRuntime.cjs";
+        const bridgeModule = "../../devQa/x904Mapping/qaRuntimeBusinessBridge.cjs";
+        const {createRuntime,scope:runtimeScope} = await import(runtimeModule);
+        const {createBridge,scope:bridgeScope} = await import(bridgeModule);
+        const kind=flow.endsWith("PIN")?"PIN":"VIS";
+        const variant=variants[kind==="PIN"?0:1];
+        const source=flow.startsWith("MANDIRI")?"gym_public_guest":"admin";
+        // Fresh authenticated actual evidence from the host, never supplied by HTTP.
+        // Jest fakes Date for business logic; performance clock remains real.
+        // The only business identity passed downstream is a disposable fixture alias.
+        const runtimePath=process.env.SC_QA_RUNTIME_ACTUAL_INPUT;
+        if(!runtimePath || !runtimePath.startsWith("/tmp/sc956-qa-business-bridge.")) throw Error("ACTUAL_RUNTIME_INPUT_REQUIRED");
+        let runtimeArgs:any;
+        const deadline=performance.now()+180000;
+        while(!runtimeArgs){
+          try { runtimeArgs=JSON.parse(readFileSync(runtimePath,"utf8")); }
+          catch(e:any){ if(e?.code!=="ENOENT" || performance.now()>=deadline) throw e; console.log("SC956_RUNTIME_EVIDENCE_WAITING"); await new Promise(resolve=>setTimeout(resolve,2000)); }
+        }
+        const selector=createRuntime({...runtimeArgs,scope:runtimeScope,workerMode:"disabled",physicalMode:"disabled",now:()=>performance.timeOrigin+performance.now()});
+        const {rows:[guard]}=await pool.query("SELECT current_database() AS db,host(inet_server_addr()) AS addr");
+        expect(guard.db).toBe("pin700_pipeline_isolated");
+        expect(guard.addr).toBe("127.0.0.1");
+        await pool.query("CREATE SCHEMA IF NOT EXISTS qa_runtime_business_fixture; CREATE TABLE IF NOT EXISTS qa_runtime_business_fixture.links(case_ref text PRIMARY KEY,booking_id integer UNIQUE,flow text NOT NULL,kind text NOT NULL,slot text NOT NULL,opaque_ref text NOT NULL,state text NOT NULL CHECK(state IN ('RESERVED','RECORDED'))); TRUNCATE qa_runtime_business_fixture.links");
+        const bridge=createBridge({scope:bridgeScope,target:"pin700_pipeline_isolated",selector,workerMode:"disabled",physicalMode:"disabled",
+          guardDatabase:async()=>{const {rows:[r]}=await pool.query("SELECT current_database() AS db,host(inet_server_addr()) AS addr"); return r.db==="pin700_pipeline_isolated" && r.addr==="127.0.0.1";},
+          reserveCase:async(m:any)=>{const r=await pool.query("INSERT INTO qa_runtime_business_fixture.links(case_ref,flow,kind,slot,opaque_ref,state) VALUES($1,$2,$3,$4,$5,'RESERVED') ON CONFLICT(case_ref) DO NOTHING",[m.caseRef,m.flow,m.kind,m.slot,m.opaqueRef]);return r.rowCount===1;},
+          fixtureCheckout:async ({slot}: {slot:string}) => {
+            expect(slot).toBe("QA-X904-"+kind);
+            if(flow.startsWith("LAPANGAN")){
+              const login=await request.post("/api/auth/login").send({email:"field-admin@isolated.invalid",password:"IsolatedFieldAdmin-905-Only"});
+              expect(login.status).toBe(200); expect(login.body.user.role).toBe("admin_booking"); matrixAdminToken=String(login.body.token);
+            }
+            let res:any;
+            if(source==="admin"){
+              res=await request.post("/api/bookings").set("Authorization","Bearer "+matrixAdminToken).send({
+                customerName:kind==="PIN"?variant.name:"MATRIX ADMIN VIS GUEST",customerPhone:"628111222333",customerId:null,facilityId:6,bookingDate:matrixDay,startTime:"08:00",durationHours:1,numberOfPeople:1,source:"admin",payerType:"personal",adminPaymentChoice:"unpaid",x904IdentityType:variant.identity,x904IdentityValue:kind==="PIN"?variant.pin:"VIS001",...(kind==="VIS"?{x904VisitorName:"MATRIX ADMIN VIS GUEST"}:{})
+              });
+              expect(res.status).toBe(201);
+              const uploaded=await request.post("/api/payments").set("Authorization","Bearer "+adminToken).send({bookingId:res.body.id,amount:30000,proofUrl:"https://isolated.invalid/payment-proof.jpeg",paymentMethod:"QRIS",paymentProvider:"mandiri_direct"});
+              expect(uploaded.status).toBe(201);
+            }else{
+              res=await submit(true,matrixDay,kind==="PIN"?variant.name:"MATRIX PUBLIC VIS GUEST",kind==="PIN"?variant.pin:"",false);
+              expect(res.status).toBe(201);
+            }
+            const id=Number(res.body.id);
+            expect((await matrixBooking(id)).source).toBe(source);
+            expect(await commands()).toHaveLength(0);
+            await matrixConfirm(id);
+            expect((await payment(id)).status).toBe("confirmed");
+            const g=await grant(id);
+            expect(g.identity_type).toBe(variant.identity);
+            expect(g.user_pin).toBe(variant.pin);
+            expect(g.device_uid).toBe(variant.uid);
+            expect(g.access_state).toBe("pending");
+            expect(await commands()).toHaveLength(0);
+            return id;
+          },
+          finalizeCase:async(m:any)=>{const r=await pool.query("UPDATE qa_runtime_business_fixture.links SET booking_id=$1,state='RECORDED' WHERE case_ref=$2 AND flow=$3 AND kind=$4 AND slot=$5 AND opaque_ref=$6 AND state='RESERVED'",[m.bookingId,m.caseRef,m.flow,m.kind,m.slot,m.opaqueRef]);return r.rowCount===1;}
+        });
+        const input={flow,kind,caseRef:"QA_RUNTIME_CASE:"+randomUUID()};
+        const result=await bridge.checkout(input);
+        expect(result.status).toBe(201);
+        expect(result.physicalCommandsEnabled).toBe(false);
+        expect(result.operationalBookingWrites).toBe(false);
+        expect((await pool.query("SELECT booking_id,flow,kind,slot,state FROM qa_runtime_business_fixture.links WHERE case_ref=$1",[input.caseRef])).rows[0]).toEqual({booking_id:result.bookingId,flow,kind,slot:"QA-X904-"+kind,state:"RECORDED"});
+        expect((await bridge.checkout(input)).status).toBe(409);
+        expect(await counts()).toEqual({bookings:1,payments:1,grants:1});
+        expect(await commands()).toHaveLength(0);
+        console.log("SC956_RUNTIME_BUSINESS_BRIDGE_PASS "+flow);
+      }, 240000);
+
