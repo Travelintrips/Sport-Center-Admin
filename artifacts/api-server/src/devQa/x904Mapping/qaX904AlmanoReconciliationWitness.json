@@ -1,0 +1,179 @@
+{
+  "scope": "SOURCE_ONLY_COMPARE_AND_SDK_FIXTURE",
+  "review": {
+    "pr": 984,
+    "head": "a4afdee404c950229c2f58608e9ce6ba396704b7",
+    "id": 6461183257,
+    "approvedAt": "2026-12-22T13:49:58Z"
+  },
+  "localObservedAt": "2026-12-22T14:05:05.101Z",
+  "repoObservedAt": "2026-12-22T14:05:12.988Z",
+  "sourceReconciliation": [
+    {
+      "role": "x904-almano-prod-runner.ps1",
+      "localHash": "a5c4b20ca327b4cc632de393406f98a598d29226c06ec33e2e75ea575bd89d46",
+      "repoHash": "0465f5b1b3be862e1515a99681bb6f80051011da800e6485d98789c9cc636199",
+      "normalizedMatch": false,
+      "localLines": 48,
+      "repoLines": 52,
+      "commonLines": 36,
+      "changedLocal": 12,
+      "changedRepo": 16,
+      "localIndicators": {
+        "auth": 1,
+        "config": 4,
+        "control": 6,
+        "endpoint": 2,
+        "ingest": 3,
+        "other": 1,
+        "write": 2
+      },
+      "repoIndicators": {
+        "auth": 1,
+        "config": 4,
+        "control": 7,
+        "endpoint": 3,
+        "ingest": 3,
+        "other": 3,
+        "write": 2
+      }
+    },
+    {
+      "role": "x904-almano-prod-snapshot.mjs",
+      "localHash": "f28d14c6e4f38d9bf9f88449cef9f887db0a6d8d74c3abd946c6a7364bd03bbd",
+      "repoHash": "d9e910dc9a9c4eee49b77f3f3c0ee7bfcb2778408fda66ab2e823376ad596232",
+      "normalizedMatch": true,
+      "localLines": 96,
+      "repoLines": 96,
+      "commonLines": 96,
+      "changedLocal": 0,
+      "changedRepo": 0,
+      "localIndicators": {},
+      "repoIndicators": {}
+    },
+    {
+      "role": "x904-almano-prod-sync.mjs",
+      "localHash": "65a7171d48b3c5a3e28cc46aa8cb025a788d68a866f77840bd05c5c3dfe0a152",
+      "repoHash": "e22fa98207b0d0ea48ab70ad5a3d5d1bacd27fc4fc3e783111cb0d938853e072",
+      "normalizedMatch": false,
+      "localLines": 92,
+      "repoLines": 92,
+      "commonLines": 91,
+      "changedLocal": 1,
+      "changedRepo": 1,
+      "localIndicators": {
+        "ingest": 1
+      },
+      "repoIndicators": {
+        "ingest": 1
+      }
+    },
+    {
+      "role": "x904-almano-runner.ps1",
+      "localHash": "24b6b86a3c30b2138b1c66bcf0d504ab26566ef0053a3f414be24d12b72a6474",
+      "repoHash": "4144d128be426f95ccfc0cd537ca1c142e8d9d92e8a0f7db38fe38ee886178fb",
+      "normalizedMatch": true,
+      "localLines": 48,
+      "repoLines": 48,
+      "commonLines": 48,
+      "changedLocal": 0,
+      "changedRepo": 0,
+      "localIndicators": {},
+      "repoIndicators": {}
+    },
+    {
+      "role": "x904-almano-snapshot.mjs",
+      "localHash": "165e2b6a996e6a94ed92a6ee9ca775c5da43b396f208afdb85bc9ab675f1122c",
+      "repoHash": "c7a4b17f9dae4552d63576c98c8d2d582162854b8621c5412f9bb07fd18503b1",
+      "normalizedMatch": true,
+      "localLines": 96,
+      "repoLines": 96,
+      "commonLines": 96,
+      "changedLocal": 0,
+      "changedRepo": 0,
+      "localIndicators": {},
+      "repoIndicators": {}
+    },
+    {
+      "role": "x904-almano-sync.mjs",
+      "localHash": "ee02d456f08761a6ccf6bfc4288763f92ebfb5e9e2137610d916e453a84d5d38",
+      "repoHash": "4d5a4b1f95eeda6c4b5f9a43dc157d1ae4855daeb35fbbff3ef7a9b5e87f238c",
+      "normalizedMatch": true,
+      "localLines": 92,
+      "repoLines": 92,
+      "commonLines": 92,
+      "changedLocal": 0,
+      "changedRepo": 0,
+      "localIndicators": {},
+      "repoIndicators": {}
+    },
+    {
+      "role": "Run-X904-ProdAutoSync.ps1",
+      "localHash": "151c8a1fbc8d701e4e1c492072b05a2ca17939a28daff4f5770fa17639d2196b",
+      "repoHash": "c95bfd179c83a0c2c40a37ecf42aba4923ca94ae7f1b87813d082df998089928",
+      "normalizedMatch": false,
+      "localLines": 102,
+      "repoLines": 102,
+      "commonLines": 101,
+      "changedLocal": 1,
+      "changedRepo": 1,
+      "localIndicators": {
+        "other": 1
+      },
+      "repoIndicators": {
+        "other": 1
+      }
+    }
+  ],
+  "sdk": [
+    {
+      "role": "unregistered-source",
+      "sha256": "cc8845f07fa480840fbf49fe77157a186d3920b207b9ec4f39c69d2cc42a1add",
+      "bytes": 4142,
+      "mutexIndicator": false,
+      "mutatorIndicator": false,
+      "deviceSdk": true
+    },
+    {
+      "role": "unregistered-source",
+      "sha256": "8e277ace7b7a9116125904fc71ecb0292d4f9c4e843260226ff2cf4561e06f29",
+      "bytes": 2348,
+      "mutexIndicator": false,
+      "mutatorIndicator": false,
+      "deviceSdk": true
+    },
+    {
+      "role": "x904-almano-prod-sync.mjs",
+      "sha256": "65a7171d48b3c5a3e28cc46aa8cb025a788d68a866f77840bd05c5c3dfe0a152",
+      "bytes": 4108,
+      "mutexIndicator": false,
+      "mutatorIndicator": false,
+      "deviceSdk": true
+    },
+    {
+      "role": "x904-almano-sync.mjs",
+      "sha256": "ee02d456f08761a6ccf6bfc4288763f92ebfb5e9e2137610d916e453a84d5d38",
+      "bytes": 4101,
+      "mutexIndicator": false,
+      "mutatorIndicator": false,
+      "deviceSdk": true
+    },
+    {
+      "role": "unregistered-source",
+      "sha256": "6079e32dae8b41fa2a1f301c6923cb96bc5b3e6ae4f39266bc4087f7e1a9b610",
+      "bytes": 2389,
+      "mutexIndicator": false,
+      "mutatorIndicator": false,
+      "deviceSdk": true
+    }
+  ],
+  "rawSourceNotOutput": true,
+  "noDeviceIo": true,
+  "offlineHosts": 2,
+  "offlineHold": true,
+  "actualExclusivity": false,
+  "actualSourceReplaced": false,
+  "deviceCommands": 0,
+  "workerActivation": false,
+  "prodChanged": false
+}
