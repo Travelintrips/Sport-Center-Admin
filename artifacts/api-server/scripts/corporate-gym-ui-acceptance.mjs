@@ -115,6 +115,38 @@ createRoot(document.getElementById("root")!).render(<QueryClientProvider client=
  await page.getByText("Jendela cetak diblokir. Izinkan pop-up lalu coba lagi.").waitFor();
  await page.evaluate(()=>{window.open=window.__cgOriginalOpen;});
  console.log("PASS print: standalone draft, correct values, no personal identifiers or API calls, blocked-popup feedback");
+ // Verify Chromium's actual print renderer, not just a DOM stub. Suppress only the native OS print dialog.
+ async function verifyA4Print(expectedCompany,expectedContract){
+  const before=calls.length;
+  await page.evaluate(()=>{
+   const nativeOpen=window.open;
+   window.__cgA4NativeOpen=nativeOpen;
+   window.open=(...args)=>{
+    const popup=nativeOpen.apply(window,args);
+    if(popup)popup.print=()=>{};
+    return popup;
+   };
+  });
+  const [printPopup]=await Promise.all([page.waitForEvent("popup"),page.getByRole("button",{name:"Cetak Preview"}).click()]);
+  try{
+   await printPopup.waitForLoadState("domcontentloaded");
+   assert.equal(await printPopup.title(),"DRAFT — Preview invoice Corporate Membership");
+   const printText=await printPopup.locator("body").innerText();
+   for(const value of ["DRAFT — BUKAN INVOICE RESMI",expectedCompany,expectedContract,"2099-01-31","250.000","Jangan digunakan sebagai permintaan pembayaran."])assert.ok(printText.includes(value),value);
+   assert.ok(!printText.includes("QA001")&&!printText.includes("QA Employee")&&!printText.includes("QA002")&&!printText.includes("QA Replacement"));
+   await printPopup.emulateMedia({media:"print"});
+   const pdf=(await printPopup.pdf({preferCSSPageSize:true,printBackground:true})).toString("latin1");
+   assert.equal((pdf.match(/\/Type\s*\/Page\b/g)||[]).length,1,"expected a one-page corporate draft PDF");
+   const pageBox=pdf.match(/\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/);
+   assert.ok(pageBox&&Math.abs(Number(pageBox[1])-595.28)<2&&Math.abs(Number(pageBox[2])-841.89)<2,"expected portrait A4 media box");
+   assert.equal(calls.length,before);
+  }finally{
+   await printPopup.close();
+   await page.evaluate(()=>{window.open=window.__cgA4NativeOpen;});
+  }
+ }
+ await verifyA4Print(contract.company_name,contract.contract_number);
+ console.log("PASS print PDF: actual one-page portrait A4 Chromium output; no native printing or API calls");
  await verifyResponsive("normal and preview");
  await page.getByRole("button",{name:"Ganti",exact:true}).click();
  await verifyResponsive("replacement controls");
@@ -129,6 +161,18 @@ createRoot(document.getElementById("root")!).render(<QueryClientProvider client=
  assert.equal(calls.filter(c=>c.method==="POST").every(c=>["/11/invoice-preview","/11/roster"].includes(c.path)),true);
  assert.deepEqual(unexpected,[]);
  console.log("PASS 2/2: employee replacement, same quota/price, no external calls");
+ // Exercise long, unbroken contract metadata through the same operator UI and print function.
+ contract.company_name="QA Corporate Alpha "+ "International Sport Wellness Partnership ".repeat(6).trim();
+ contract.contract_number="QA-"+ "CONTRACT2026".repeat(8);
+ await page.reload();
+ await page.getByRole("button",{name:/QA Corporate Alpha/}).click();
+ await page.locator("#cg-invoice-date").fill("2099-01-01");
+ await page.getByRole("button",{name:"Hitung Preview"}).click();
+ await page.getByText("Tanggal invoice 2099-01-01 · Jatuh tempo 2099-01-31").waitFor();
+ await verifyA4Print(contract.company_name,contract.contract_number);
+ assert.deepEqual(unexpected,[]);
+ console.log("PASS print PDF extended metadata: one A4 page, no employee identifiers or external calls");
+
 } finally {
  await browser?.close();
  vite?.kill("SIGTERM");
