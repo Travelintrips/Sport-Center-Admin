@@ -12,6 +12,26 @@ function AssertGymPaidActivationOpen($command) {
   $wib=[DateTime]::UtcNow.AddHours(7)
   Require ($wib.Hour -ge 6 -and $wib.Hour -lt 23) 'GYM_CLOSED'
 }
+# Corporate commands must obtain a fresh lease/eligibility receipt from the
+# dedicated DEV connection immediately before the device write. The existing
+# production worker's credential/connection is never reused for this RPC.
+function AssertCorporateClaimCurrent($command) {
+  if ([string]$command.payload.source -cne 'CORPORATE_GYM_CONTRACT') { return }
+  $pooler=[string]$env:SC_X904_CORPORATE_DEV_POOLER
+  $ca='C:/SportCenter-X904-Gateway-DEV/certs/supabase-ca.crt'
+  $passFile='C:/SportCenter-X904-Gateway-DEV/secrets/pgpass-dev'
+  $psql='C:\Program Files\PostgreSQL\17\bin\psql.exe'
+  Require ($pooler -cmatch '^aws-[0-9]+-[a-z0-9-]+\.pooler\.supabase\.com$' -and (Test-Path -LiteralPath $ca) -and (Test-Path -LiteralPath $passFile) -and (Test-Path -LiteralPath $psql)) 'CORPORATE_DEV_RECHECK_NOT_CONFIGURED'
+  $id=[string]$command.commandId;$lease=[string]$command.leaseToken
+  Require ($id -cmatch '^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$' -and $lease -cmatch '^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$') 'NO_TRUSTED_LEASE'
+  $savedPw=$env:PGPASSWORD;$savedFile=$env:PGPASSFILE
+  try {
+    $env:PGPASSWORD=$null;$env:PGPASSFILE=$passFile
+    $devConn="host=$pooler port=5432 dbname=postgres user=x904_vmsc_evidence_login.xssrfshdrtdfupgqwfdw sslmode=verify-full sslrootcert=$ca connect_timeout=3"
+    $result=& $psql $devConn -X -w -t -A -v ON_ERROR_STOP=1 -c "SELECT sport_center.cg_revalidate_claimed_command('$id'::uuid,'$lease'::uuid);" 2>&1
+    Require ($LASTEXITCODE -eq 0 -and (($result|Out-String).Trim()) -ceq 't') 'CORPORATE_ENTITLEMENT_RECHECK_DENIED'
+  } finally { $env:PGPASSWORD=$savedPw;$env:PGPASSFILE=$savedFile }
+}
 try {
   $raw=[Console]::In.ReadToEnd()
   Require ($raw.Length -gt 0 -and $raw.Length -lt 16384) 'INVALID_INPUT'
@@ -60,6 +80,9 @@ try {
     if($pin -ceq [string]$cmd.userPin){
       $matches++
       Require ($name -ceq [string]$cmd.payload.expectedName -and $priv -eq 0) 'TARGET_CHANGED_REVIEW_REQUIRED'
+      if([string]$cmd.payload.source -ceq 'CORPORATE_GYM_CONTRACT' -and [string]$cmd.commandType -ceq 'ACTIVATE_USER'){
+        Require ([bool]$enabled) 'CORPORATE_ACCOUNT_DISABLED'
+      }
     }
   }
   Require ($count -gt 0 -and $count -le 10000 -and $matches -eq 1 -and $count -eq [int]$proof.userCount) 'USER_SNAPSHOT_CHANGED'
@@ -83,6 +106,7 @@ try {
       Require (-not (@($a,$b,$c,$d,$e) -contains 2)) 'SUSPEND_GROUP_CAN_UNLOCK'
     }
   }
+  AssertCorporateClaimCurrent $cmd
   if($before -ne $desired){
     AssertGymPaidActivationOpen $cmd
     Require ([bool]$zk.SetUserGroup(1,[int]$cmd.userPin,$desired)) 'SET_GROUP_FAILED'

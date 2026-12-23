@@ -14,6 +14,7 @@ import { allowWhatsAppProviderSend } from "../lib/whatsappSafety";
 import { getFonnteConfig } from "../lib/fonnteConfig";
 import { allocateInvoicePphRounding, discloseInvoicePphRounding } from "../lib/invoicePphAllocation";
 import { allocateCorporateInvoiceNumber } from "../lib/corporateInvoiceNumber";
+import { readCorporateGymInvoiceDocument } from "../services/corporateGymInvoiceDocument";
 import {
   calculateBookingWithholdingTax,
   calculateInclusiveInvoiceTax,
@@ -30,6 +31,21 @@ const uploadMiddleware = multer({
 });
 
 const router = Router();
+
+// The registry is additive and may not exist on an older DEV baseline.
+// If present, its DB trigger also prevents legacy writes from every caller.
+async function protectedGymInvoiceIds(executor:Pick<typeof db,"execute">=db):Promise<Set<number>> {
+  const registry=await executor.execute(sql`SELECT to_regclass('sport_center.corporate_gym_invoice_bindings') IS NOT NULL AS present`);
+  if(registry.rows[0]?.present!==true)return new Set();
+  const rows=await executor.execute(sql`SELECT invoice_id FROM sport_center.corporate_gym_invoice_bindings`);
+  return new Set(rows.rows.map(row=>Number(row.invoice_id)));
+}
+async function rejectGymInvoiceMutation(id:number,res:any) {
+  if(!(await protectedGymInvoiceIds()).has(id))return false;
+  res.status(409).json({code:"CORPORATE_GYM_FINANCE_REQUIRED",error:"Invoice GYM corporate terkunci; gunakan jalur rekonsiliasi Finance resmi."});
+  return true;
+}
+
 
 function periodDateRange(periodMonth: string) {
   const [year, month] = periodMonth.split("-").map(Number);
@@ -621,10 +637,12 @@ async function handleGenerateInvoice(req: any, res: any) {
       )
     ).orderBy(desc(companyInvoicesTable.createdAt), desc(companyInvoicesTable.id));
     // Prefer an open invoice for aggregation. Paid invoices must never be modified.
-    const openInvoice = invoicesForPeriod.find((invoice) =>
+    const protectedIds=await protectedGymInvoiceIds(tx);
+    const ordinaryInvoices=invoicesForPeriod.filter(invoice=>!protectedIds.has(invoice.id));
+    const openInvoice = ordinaryInvoices.find((invoice) =>
       invoice.status === "unpaid" && Number(invoice.paidAmount ?? 0) === 0,
     );
-    const existingInvoice = openInvoice ?? invoicesForPeriod[0];
+    const existingInvoice = openInvoice ?? ordinaryInvoices[0];
 
     // Maximum two invoices per company per billing month.
     // A third invoice must never be created, even via a direct API call.
@@ -859,7 +877,14 @@ router.get("/company-invoices/:id", adminMiddleware, async (req, res) => {
     if (!inv) { res.status(404).json({ error: "Not found" }); return; }
 
     const [company] = await db.select().from(usersTable).where(eq(usersTable.id, inv.companyCustomerId)).limit(1);
-    const items = await resolveInvoiceItems(id, inv);
+    const corporateMembership = await readCorporateGymInvoiceDocument(id);
+    // A bound membership invoice never backfills from booking data on a GET.
+    const items = corporateMembership
+      ? await db.select().from(companyInvoiceItemsTable).where(eq(companyInvoiceItemsTable.invoiceId,id))
+      : await resolveInvoiceItems(id, inv);
+    if(corporateMembership && (items.length!==1 || items[0]?.bookingId!=null)) {
+      res.status(409).json({error:"Snapshot item invoice membership tidak lengkap"});return;
+    }
 
     // Ambil dokumentasi corporate untuk setiap booking dalam invoice
     const bookingIds = items.map((i) => i.bookingId).filter(Boolean) as number[];
@@ -882,7 +907,10 @@ router.get("/company-invoices/:id", adminMiddleware, async (req, res) => {
       documentation: docsByBookingId[item.bookingId] ?? [],
     }));
 
-    res.json({ ...invoiceData, items: itemsWithDocs });
+    res.json({ ...invoiceData, items: itemsWithDocs, ...(corporateMembership?{corporateMembership,
+      dpp:corporateMembership.subtotal,dppNilaiLain:corporateMembership.dppNilaiLain,ppnAmount:corporateMembership.ppn,
+      pphAmount:corporateMembership.pph,pphRate:corporateMembership.pphRate,grandTotal:corporateMembership.gross,
+      netAmount:corporateMembership.net,status:corporateMembership.status}: {}) });
   } catch (err) {
     req.log.error({ err }, "Get company invoice error");
     res.status(500).json({ error: "Internal server error" });
@@ -892,6 +920,7 @@ router.get("/company-invoices/:id", adminMiddleware, async (req, res) => {
 router.post("/company-invoices/:id/rebuild-items", adminMiddleware, async (req, res) => {
   try {
     const id = parseInt(String(req.params.id));
+    if(await rejectGymInvoiceMutation(id,res))return;
     const [inv] = await db.select().from(companyInvoicesTable).where(eq(companyInvoicesTable.id, id)).limit(1);
     if (!inv) { res.status(404).json({ error: "Not found" }); return; }
     if (inv.status !== "unpaid" || Number(inv.paidAmount ?? 0) > 0) {
@@ -954,6 +983,7 @@ router.post("/company-invoices/:id/rebuild-items", adminMiddleware, async (req, 
 router.post("/company-invoices/:id/apply-withholding", adminMiddleware, async (req, res) => {
   try {
     const id = parseInt(String(req.params.id));
+    if(await rejectGymInvoiceMutation(id,res))return;
     const rate = Number(req.body?.rate ?? 10);
     const confirmPaidInvoice = req.body?.confirmPaidInvoice === true;
     const reason = String(req.body?.reason ?? "").trim();
@@ -1117,6 +1147,7 @@ router.post("/company-invoices/:id/apply-withholding", adminMiddleware, async (r
 router.patch("/company-invoices/:id", adminMiddleware, async (req, res) => {
   try {
     const id = parseInt(String(req.params.id));
+    if(await rejectGymInvoiceMutation(id,res))return;
     const [inv] = await db.select().from(companyInvoicesTable).where(eq(companyInvoicesTable.id, id)).limit(1);
     if (!inv) { res.status(404).json({ error: "Not found" }); return; }
 
@@ -1253,6 +1284,7 @@ router.get("/company-invoices/:id/audit-trail", adminMiddleware, async (req, res
 router.post("/company-invoices/:id/upload-payment-proof", adminMiddleware, uploadMiddleware.single("file"), async (req, res) => {
   try {
     const id = parseInt(String(req.params.id));
+    if(await rejectGymInvoiceMutation(id,res))return;
     const paymentNotes = String(req.body?.paymentNotes || "").trim() || null;
     const markPaid = req.body?.markPaid === "true" || req.body?.markPaid === true;
     const paymentMethod = normalizeCompanyPaymentMethod(req.body?.paymentMethod);
@@ -1345,6 +1377,7 @@ router.post("/company-invoices/:id/upload-payment-proof", adminMiddleware, uploa
 router.post("/company-invoices/:id/send-wa", adminMiddleware, async (req, res) => {
   try {
     const id = parseInt(String(req.params.id));
+    if(await rejectGymInvoiceMutation(id,res))return;
     const [inv] = await db.select().from(companyInvoicesTable).where(eq(companyInvoicesTable.id, id)).limit(1);
     if (!inv) { res.status(404).json({ error: "Not found" }); return; }
 
