@@ -31,7 +31,7 @@ function printDraft(company: string, preview: Preview) {
   doc.title = "DRAFT — Preview invoice Corporate Membership";
   doc.documentElement.lang = "id";
   const style = doc.createElement("style");
-  style.textContent = "body{font:16px/1.5 system-ui,sans-serif;color:#171717;margin:36px}h1{font-size:24px}h2{font-size:20px}dl{display:grid;grid-template-columns:1fr 1fr;gap:8px 16px}dt,dd{margin:0;overflow-wrap:anywhere}dd{text-align:right}hr{border:0;border-top:1px solid #999}small{display:block}@media print{body{margin:0}@page{margin:18mm}}";
+  style.textContent = "@page{size:A4 portrait;margin:12mm}*{box-sizing:border-box}body{font:14px/1.45 system-ui,sans-serif;color:#171717;background:#fff;max-width:186mm;margin:24px auto;padding:0 16px}h1{font-size:20px;line-height:1.25;margin:0 0 8px;padding:10px 12px;border:2px solid #9b2c2c;color:#7a1e1e;overflow-wrap:anywhere}h2{font-size:19px;line-height:1.3;margin:16px 0 12px;overflow-wrap:anywhere}dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0;margin:0 0 14px;border-top:1px solid #aaa}dt,dd{margin:0;padding:8px 4px;border-bottom:1px solid #ddd;overflow-wrap:anywhere;min-width:0}dd{text-align:right;font-variant-numeric:tabular-nums}dt:last-of-type,dd:last-of-type{font-weight:700;border-bottom:2px solid #555}small{display:block;font-size:12px;line-height:1.45;padding:10px 12px;border:1px solid #999;overflow-wrap:anywhere;break-inside:avoid}@media print{body{font-size:12px;margin:0;padding:0;max-width:none}h1{font-size:18px}h2{font-size:16px}small{font-size:11px}h1,h2{break-after:avoid}dt,dd{break-inside:avoid}}";
   doc.head.append(style);
   const append = (tag: string, value: string) => {
     const el = doc.createElement(tag);
