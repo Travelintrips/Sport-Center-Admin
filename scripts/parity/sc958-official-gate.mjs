@@ -3,7 +3,8 @@
 // and a fresh signed result for the exact gate and GitHub merge-test checkout.
 // No check-run/status write API, private key, DB connection or raw log transport.
 import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
@@ -92,9 +93,18 @@ export function networkDenied(status,log) {
   return status===1&&typeof log==='string'&&/\(EADDRNOTALLOWED\) address not in tenant allow_list/i.test(log);
 }
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim();
-function newContext(gate,env,event,now) {
+// Read parent IDs from the hashed commit object, which is available even
+// in a depth-1 Actions checkout. Never accept a missing or additional parent.
+export function commitParents(commit) {
+  const header=commit.split('\n\n',1)[0];
+  const parents=header.split('\n').filter(l=>l.startsWith('parent ')).map(l=>l.slice(7));
+  requireThat(parents.length===2&&parents.every(p=>HEX40.test(p)),'CHECKOUT_NOT_EXACT_MERGE');
+  return parents;
+}
+export function newContext(gate,env,event,now) {
   const p=event.pull_request, checkoutSha=git('rev-parse','HEAD'), checkoutTreeSha=git('rev-parse','HEAD^{tree}');
-  requireThat(checkoutSha===env.GITHUB_SHA&&git('rev-parse','HEAD^1')===p.base.sha&&git('rev-parse','HEAD^2')===p.head.sha,'CHECKOUT_NOT_EXACT_MERGE');
+  const parents=commitParents(git('cat-file','commit',checkoutSha));
+  requireThat(checkoutSha===env.GITHUB_SHA&&parents[0]===p.base.sha&&parents[1]===p.head.sha,'CHECKOUT_NOT_EXACT_MERGE');
   const workflowRef=env.GITHUB_WORKFLOW_REF||'',prefix=REPO+'/',suffix='@refs/pull/958/merge';
   requireThat(workflowRef.startsWith(prefix)&&workflowRef.endsWith(suffix),'WRONG_WORKFLOW_REF');
   const workflow=workflowRef.slice(prefix.length,-suffix.length);
@@ -118,25 +128,47 @@ async function commentsSince(c,token) {
   }
   throw new Error('COMMENT_PAGINATION_LIMIT');
 }
-async function main(gate) {
+async function main(gate,mode='direct') {
   requireThat(Object.hasOwn(GATES,gate),'UNKNOWN_GATE');
   const env=process.env;
   let event=null;
   if(env.GITHUB_EVENT_NAME==='pull_request') event=JSON.parse(readFileSync(env.GITHUB_EVENT_PATH,'utf8'));
   const enabled=eligible(env,event);
+  requireThat(['direct','prepare','verify'].includes(mode),'INVALID_MODE');
+  const challengeFile=()=>{requireThat(env.RUNNER_TEMP&&env.GITHUB_OUTPUT,'MISSING_ACTIONS_PATH');return join(env.RUNNER_TEMP,'sc958-'+gate+'.challenge');};
+  if(mode==='verify'){
+    requireThat(enabled&&env.SC958_RECEIPT_READER_TOKEN,'DELEGATION_NOT_APPROVED');
+    const raw=readFileSync(challengeFile(),'utf8').trim();
+    const m=/^SC958_OFFICIAL_GATE_CHALLENGE_V1 ([A-Za-z0-9_-]+)$/.exec(raw);
+    requireThat(m,'INVALID_CHALLENGE_FILE');
+    const c=parse(decode(m[1],16000));validateContext(c);
+    const expected=newContext(gate,env,event,c.issuedAt);
+    requireThat(canonical({...expected,nonce:c.nonce})===canonical(c),'WRONG_CHALLENGE');
+    requireThat(Math.floor(Date.now()/1000)>=c.issuedAt&&Math.floor(Date.now()/1000)<c.expiresAt,'EXPIRED_CHALLENGE');
+    return await waitProof(c,env.SC958_RECEIPT_READER_TOKEN);
+  }
   // Remove the receipt-reader token from the actual gate subprocess.
   const childEnv={...env};delete childEnv.SC958_RECEIPT_READER_TOKEN;
   // Unapproved runs retain precisely the original live command and failure.
   const result=spawnSync('pnpm',GATES[gate].args,{env:childEnv,encoding:'utf8',stdio:enabled?'pipe':'inherit',maxBuffer:4*1024*1024});
   if(result.error||result.signal)throw new Error('LIVE_COMMAND_EXECUTION_ERROR');
-  if(result.status===0){console.log('SC958_DIRECT_LIVE_GATE=PASS '+gate);return;}
+  if(result.status===0){if(mode==='prepare'){challengeFile();appendFileSync(env.GITHUB_OUTPUT,'delegated=false\n');}console.log('SC958_DIRECT_LIVE_GATE=PASS '+gate);return;}
   if(!enabled||!networkDenied(result.status,(result.stdout||'')+'\n'+(result.stderr||'')))throw new Error('DIRECT_LIVE_GATE_FAILED');
   requireThat(env.SC958_RECEIPT_READER_TOKEN,'MISSING_READ_TOKEN');
   const c=newContext(gate,env,event,Math.floor(Date.now()/1000));
-  console.log('SC958_OFFICIAL_GATE_CHALLENGE_V1 '+Buffer.from(canonical(c)).toString('base64url'));
+  const line='SC958_OFFICIAL_GATE_CHALLENGE_V1 '+Buffer.from(canonical(c)).toString('base64url');
+  console.log(line);
+  if(mode==='prepare'){
+    writeFileSync(challengeFile(),line+'\n',{flag:'wx',mode:0o600});
+    appendFileSync(env.GITHUB_OUTPUT,'delegated=true\n');
+    console.log('SC958_CHALLENGE_PREPARED');return;
+  }
+  return await waitProof(c,env.SC958_RECEIPT_READER_TOKEN);
+}
+async function waitProof(c,token) {
   console.log('SC958_NETWORK_DENIED_AWAITING_FRESH_SIGNED_LIVE_GATE');
   while(Math.floor(Date.now()/1000)<c.expiresAt) {
-    const comment=selectProof(await commentsSince(c,env.SC958_RECEIPT_READER_TOKEN),c.nonce);
+    const comment=selectProof(await commentsSince(c,token),c.nonce);
     if(comment){
       const r=verifyProof(c,comment,Math.floor(Date.now()/1000));
       console.log('SC958_DELEGATED_LIVE_GATE_VERIFIED '+JSON.stringify(r));return;
@@ -146,5 +178,5 @@ async function main(gate) {
   throw new Error('FRESH_LIVE_PROOF_MISSING');
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
-  main(process.argv[2]).catch(e=>{console.error('SC958_GATE_FAIL '+(typeof e?.message==='string'&&/^[A-Z_]+$/.test(e.message)?e.message:'UNEXPECTED_ERROR'));process.exitCode=1;});
+  main(process.argv[2],process.argv[3]).catch(e=>{console.error('SC958_GATE_FAIL '+(typeof e?.message==='string'&&/^[A-Z_]+$/.test(e.message)?e.message:'UNEXPECTED_ERROR'));process.exitCode=1;});
 }

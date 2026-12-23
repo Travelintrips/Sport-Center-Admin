@@ -83,3 +83,50 @@ test('unapproved run succeeds only if direct command succeeds',()=>{
   assert.match(r.stdout,/SC958_DIRECT_LIVE_GATE=PASS/);
  } finally {rmSync(dir,{recursive:true,force:true});}
 });
+
+// A real depth-1 checkout includes commit parent IDs but not parent objects.
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import {commitParents} from './sc958-official-gate.mjs';
+test('shallow merge checkout emits transportable challenge and preserves failure policy',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'sc958-shallow-'));
+ const origin=join(dir,'origin'), clone=join(dir,'clone');
+ const g=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+ try {
+  g('init','-b','main',origin); g('-C',origin,'config','user.name','QA');g('-C',origin,'config','user.email','qa@example.invalid');
+  writeFileSync(join(origin,'base'),'base');g('-C',origin,'add','.');g('-C',origin,'commit','-m','base');
+  const base=g('-C',origin,'rev-parse','HEAD');
+  g('-C',origin,'checkout','-b','candidate');writeFileSync(join(origin,'head'),'head');g('-C',origin,'add','.');g('-C',origin,'commit','-m','head');
+  const head=g('-C',origin,'rev-parse','HEAD');
+  g('-C',origin,'checkout','main');g('-C',origin,'merge','--no-ff','candidate','-m','merge');
+  const merge=g('-C',origin,'rev-parse','HEAD');
+  g('clone','--depth=1','file://'+origin,clone);
+  assert.throws(()=>g('-C',clone,'rev-parse','HEAD^1'));
+  assert.deepEqual(commitParents(g('-C',clone,'cat-file','commit','HEAD')),[base,head]);
+  assert.throws(()=>commitParents('tree '+base+'\nparent '+head+'\n\nbody'),/CHECKOUT_NOT_EXACT_MERGE/);
+  const event=join(dir,'event.json'), output=join(dir,'output'), fake=join(dir,'pnpm');
+  writeFileSync(event,JSON.stringify({pull_request:{number:958,head:{repo:{full_name:repo},sha:head},base:{repo:{full_name:repo},sha:base,ref:'main'}}}));
+  writeFileSync(output,'');
+  writeFileSync(fake,'#!/bin/sh\n[ -z "$SC958_RECEIPT_READER_TOKEN" ] || exit 99\necho "(EADDRNOTALLOWED) address not in tenant allow_list"\nexit 1\n',{mode:0o700});
+  const entry=fileURLToPath(new URL('./sc958-official-gate.mjs',import.meta.url));
+  const env={PATH:dir+':/usr/bin:/bin',GITHUB_EVENT_NAME:'pull_request',GITHUB_REPOSITORY:repo,GITHUB_EVENT_PATH:event,GITHUB_SHA:merge,GITHUB_WORKFLOW_REF:repo+'/.github/workflows/shared-dev-sql-integrity.yml@refs/pull/958/merge',GITHUB_JOB:'inspect-shared-dev',GITHUB_RUN_ID:'123',GITHUB_RUN_ATTEMPT:'1',SC958_APPROVED_HEAD:head,SC958_APPROVED_BASE:base,SC958_RECEIPT_READER_TOKEN:'synthetic-token',RUNNER_TEMP:dir,GITHUB_OUTPUT:output};
+  const run=(mode,vars=env)=>spawnSync(process.execPath,[entry,'shared-dev-sql-integrity',mode],{env:vars,cwd:clone,encoding:'utf8'});
+  const r=run('prepare');assert.equal(r.status,0,r.stderr);
+  assert.equal(readFileSync(output,'utf8'),'delegated=true\n');
+  const file=join(dir,'sc958-shared-dev-sql-integrity.challenge'), line=readFileSync(file,'utf8').trim();
+  assert.match(line,/^SC958_OFFICIAL_GATE_CHALLENGE_V1 [A-Za-z0-9_-]+$/);
+  assert.match(r.stdout,/SC958_CHALLENGE_PREPARED/);
+  const context=JSON.parse(Buffer.from(line.split(' ')[1],'base64url'));
+  assert.equal(context.checkoutSha,merge);assert.equal(context.baseSha,base);assert.equal(context.headSha,head);
+  // Changed run attempt and unapproved head must fail without contacting GitHub.
+  const wrong=run('verify',{...env,GITHUB_RUN_ATTEMPT:'2'});assert.equal(wrong.status,1);assert.match(wrong.stderr,/WRONG_CHALLENGE/);
+  const absent=run('verify',{...env,SC958_APPROVED_HEAD:''});assert.equal(absent.status,1);assert.match(absent.stderr,/DELEGATION_NOT_APPROVED/);
+  const denied=run('prepare',{...env,SC958_APPROVED_HEAD:''});assert.equal(denied.status,1);assert.match(denied.stderr,/DIRECT_LIVE_GATE_FAILED/);
+  // A different direct failure is never eligible for delegation.
+  writeFileSync(fake,'#!/bin/sh\necho "password authentication failed"\nexit 1\n',{mode:0o700});
+  const bad=run('prepare');assert.equal(bad.status,1);assert.match(bad.stderr,/DIRECT_LIVE_GATE_FAILED/);
+  // Ordinary direct pass explicitly skips the delegated route.
+  writeFileSync(fake,'#!/bin/sh\nexit 0\n',{mode:0o700});writeFileSync(output,'');
+  const pass=run('prepare');assert.equal(pass.status,0);assert.equal(readFileSync(output,'utf8'),'delegated=false\n');
+ } finally {rmSync(dir,{recursive:true,force:true});}
+});

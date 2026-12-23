@@ -152,15 +152,32 @@ jobs:
           node --test artifacts/api-server/scripts/cst-dev-connection.test.mjs
 
       - name: Verify real DEV Gym X904 RLS checkout policy parity (read-only)
+        id: sc958_sport_center_x904_rls_parity
         env:
           SC958_APPROVED_HEAD: ${{ vars.SC958_DELEGATED_CI_APPROVED_HEAD }}
           SC958_APPROVED_BASE: ${{ vars.SC958_DELEGATED_CI_APPROVED_BASE }}
           SC958_RECEIPT_READER_TOKEN: ${{ github.token }}
         # Direct live command remains mandatory unless an approved, fresh live gate proof is verified.
         # Original: pnpm --filter @workspace/api-server exec node scripts/verify-dev-x904-checkout-rls.mjs
-        run: node scripts/parity/sc958-official-gate.mjs sport-center-x904-rls-parity
+        run: node scripts/parity/sc958-official-gate.mjs sport-center-x904-rls-parity prepare
+      - name: Publish sanitized challenge sport-center-x904-rls-parity
+        if: steps.sc958_sport_center_x904_rls_parity.outputs.delegated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc958-challenge-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-sport-center-x904-rls-parity
+          path: ${{ runner.temp }}/sc958-sport-center-x904-rls-parity.challenge
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify signed evidence sport-center-x904-rls-parity
+        if: steps.sc958_sport_center_x904_rls_parity.outputs.delegated == 'true'
+        env:
+          SC958_APPROVED_HEAD: ${{ vars.SC958_DELEGATED_CI_APPROVED_HEAD }}
+          SC958_APPROVED_BASE: ${{ vars.SC958_DELEGATED_CI_APPROVED_BASE }}
+          SC958_RECEIPT_READER_TOKEN: ${{ github.token }}
+        run: node scripts/parity/sc958-official-gate.mjs sport-center-x904-rls-parity verify
 
       - name: Verify shared DEV SQL integrity before merge (read-only)
+        id: sc958_shared_dev_sql_integrity
         env:
           PARITY_TARGET: DEV
           SC958_APPROVED_HEAD: ${{ vars.SC958_DELEGATED_CI_APPROVED_HEAD }}
@@ -168,7 +185,22 @@ jobs:
           SC958_RECEIPT_READER_TOKEN: ${{ github.token }}
         # Direct live command remains mandatory unless an approved, fresh live gate proof is verified.
         # Original: pnpm --filter @workspace/scripts run shared-dev:integrity:verify
-        run: node scripts/parity/sc958-official-gate.mjs shared-dev-sql-integrity
+        run: node scripts/parity/sc958-official-gate.mjs shared-dev-sql-integrity prepare
+      - name: Publish sanitized challenge shared-dev-sql-integrity
+        if: steps.sc958_shared_dev_sql_integrity.outputs.delegated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc958-challenge-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-shared-dev-sql-integrity
+          path: ${{ runner.temp }}/sc958-shared-dev-sql-integrity.challenge
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify signed evidence shared-dev-sql-integrity
+        if: steps.sc958_shared_dev_sql_integrity.outputs.delegated == 'true'
+        env:
+          SC958_APPROVED_HEAD: ${{ vars.SC958_DELEGATED_CI_APPROVED_HEAD }}
+          SC958_APPROVED_BASE: ${{ vars.SC958_DELEGATED_CI_APPROVED_BASE }}
+          SC958_RECEIPT_READER_TOKEN: ${{ github.token }}
+        run: node scripts/parity/sc958-official-gate.mjs shared-dev-sql-integrity verify
 
       - name: Verify Gym X904 admin isolation and navigation
         run: node scripts/verify-gym-x904-admin-contract.mjs

@@ -17,10 +17,17 @@ receipt, synthetic test proof or enrollment receipt is accepted by itself.
 A fresh successful full rerun on the authorized host is required.
 
 The runner prints `SC958_OFFICIAL_GATE_CHALLENGE_V1 <base64url canonical JSON>`
-from its process after network denial. The random nonce, 15-minute window,
+from its process after network denial. The prepare step writes the same single
+canonical challenge line to a private temporary file, then the workflow uploads
+only that file as a run/attempt/job/gate-scoped artifact (one-day retention).
+The following required verification step reloads the original local file,
+revalidates the exact checkout and binding, and waits for the signed response.
+Direct success skips both artifact and verifier. An upload or verifier failure
+fails the job; neither can substitute for a valid receipt. The random nonce, 15-minute window,
 repository, PR, head/base, actual merge-test commit/tree, run ID, attempt, workflow,
 job, gate, command manifest and enrolled Ed25519 fingerprint are signed context.
-The workflow checks exact merge parents and expected workflow/job binding.
+The workflow checks the two exact merge parents directly from the hashed commit
+object, including on a depth-one checkout, and expected workflow/job binding.
 The public proof is a single unedited owner comment on PR 958:
 `SC958_OFFICIAL_GATE_PROOF_V1 <nonce> <base64url payload> <base64url signature>`.
 Payload fields: schema `sc958-official-gate-proof/v1`, challenge (the exact
@@ -36,7 +43,9 @@ is verified. No check status write, external runner registration, or merge.
 
 Before activation: separately review the signer outside candidate code; its
 private key must remain inaccessible to live gate code. A trusted operator must
-verify the challenge from the actual GitHub job log, independently read back
+verify the challenge from the actual GitHub job log or the uniquely named
+artifact on that exact run/attempt (not a comment supplied by an untrusted party),
+independently read back
 the official run/attempt metadata, exact approved head/base, merge-test checkout
 and tree; recompute the command manifest from the fixed gate mapping and tree;
 execute the entire original command read-only, validate successful result and
