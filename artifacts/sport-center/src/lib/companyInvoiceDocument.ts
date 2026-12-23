@@ -91,10 +91,32 @@ export function renderCompanyInvoiceDocument(invoice: any, ds: DocTemplateSettin
     .badge-paid { background:#dcfce7; color:#15803d; padding:3px 10px; border-radius:99px; font-size:11px; font-weight:700; }
     .section-title { font-size:11px; color:#9ca3af; font-weight:700; text-transform:uppercase; letter-spacing:.05em; margin-bottom:6px; }
     .payment-box { border:1px solid #e5e7eb; border-radius:6px; padding:12px 14px; background:#f0fdf4; margin-top:14px; }
-  </style></head><body>
+${m?`    /* Corporate-only print layout. Long content may paginate naturally;
+       never truncate any invoice data to force a fixed page count. */
+    @page { size: A4; margin: 12mm 14mm; }
+    @media print {
+      body { margin:0; line-height:1.25; }
+      .cg-header, .cg-party { margin-bottom:8px !important; gap:10px !important; }
+      .cg-header h1 { font-size:18px; }
+      .cg-header img { max-height:36px !important; margin-bottom:3px !important; }
+      .cg-header > div, .cg-party > div { min-width:0; overflow-wrap:anywhere; }
+      body > hr { margin:6px 0 8px !important; }
+      .cg-party .info-box { padding:8px; }
+      body > table { margin-top:5px; }
+      body > table th, body > table td { padding:4px 6px !important; }
+      .cg-summary { margin-top:8px !important; }
+      .cg-summary td { padding:4px 9px !important; }
+      .cg-summary .grand-row td { padding:6px 9px !important; }
+      .payment-box { margin-top:8px; padding:8px 10px; }
+      .payment-box > div:last-child { line-height:1.35 !important; overflow-wrap:anywhere; }
+      .cg-signature { margin-top:12px !important; }
+      .cg-signature img { height:48px !important; margin:2px 0 !important; }
+      .cg-signature-space { height:46px !important; }
+      .cg-footer { overflow-wrap:anywhere; }
+    }\n`:""}  </style></head><body>
 
   <!-- HEADER -->
-  <div class="flex" style="margin-bottom:14px;">
+  <div class="flex${m?" cg-header":""}" style="margin-bottom:14px;">
     <div>
       ${ds.logoUrl ? `<img src="${ds.logoUrl}" alt="Logo" style="max-height:48px;margin-bottom:6px;display:block;"/>` : ""}
       <h1>${ds.centerName}</h1>
@@ -109,7 +131,7 @@ export function renderCompanyInvoiceDocument(invoice: any, ds: DocTemplateSettin
   <hr style="margin:0 0 14px;border:none;border-top:2px solid #ea580c;"/>
 
   <!-- TAGIHAN KEPADA + PERIODE -->
-  <div class="flex" style="gap:16px;margin-bottom:14px;">
+  <div class="flex${m?" cg-party":""}" style="gap:16px;margin-bottom:14px;">
     <div class="info-box" style="flex:1;">
       <div class="section-title">Tagihan Kepada</div>
       <div style="font-weight:700;font-size:13px;">${invoice.companyName}</div>
@@ -147,7 +169,7 @@ export function renderCompanyInvoiceDocument(invoice: any, ds: DocTemplateSettin
   </tfoot></table>
 
   <!-- TAX SUMMARY BOX -->
-  <div style="margin-top:14px;border:1px solid #e5e7eb;border-radius:6px;overflow:hidden;">
+  <div${m?' class="cg-summary"':""} style="margin-top:14px;border:1px solid #e5e7eb;border-radius:6px;overflow:hidden;">
     <table style="margin:0;">
       <colgroup><col style="width:60%"/><col style="width:40%"/></colgroup>
       <tbody>
@@ -182,12 +204,12 @@ export function renderCompanyInvoiceDocument(invoice: any, ds: DocTemplateSettin
 
   <!-- TANDA TANGAN FINANCE — invoice perusahaan tidak memerlukan TTD PIC/customer -->
   <!-- TANDA TANGAN -->
-  <div style="margin-top:28px;display:flex;justify-content:flex-end;page-break-inside:avoid;break-inside:avoid;">
+  <div${m?' class="cg-signature"':""} style="margin-top:28px;display:flex;justify-content:flex-end;page-break-inside:avoid;break-inside:avoid;">
     <div style="text-align:center;min-width:200px;margin-left:auto;">
       <div style="font-size:12px;color:#374151;margin-bottom:4px;">Hormat kami,</div>
       ${ds.signatureUrl
         ? `<img src="${ds.signatureUrl}" alt="Tanda Tangan" style="height:72px;width:auto;object-fit:contain;margin:4px 0;" />`
-        : `<div style="height:80px;"></div>`
+        : `<div${m?' class="cg-signature-space"':""} style="height:80px;"></div>`
       }
       <div style="border-bottom:1px solid #374151;width:140px;margin:0 auto 6px;"></div>
       <div style="font-weight:700;font-size:11.5px;color:#111827;">${ds.financeName || "Admin Sport Center"}</div>
@@ -197,7 +219,7 @@ export function renderCompanyInvoiceDocument(invoice: any, ds: DocTemplateSettin
   </div>
 
   <hr style="margin:20px 0 10px;border:none;border-top:1px solid #e5e7eb;"/>
-  <div style="font-size:9px;color:#9ca3af;text-align:center;">Dokumen ini diterbitkan secara otomatis oleh sistem ${ds.centerName} · ${invoice.invoiceNumber} · ${today}</div>
+  <div${m?' class="cg-footer"':""} style="font-size:9px;color:#9ca3af;text-align:center;">Dokumen ini diterbitkan secara otomatis oleh sistem ${ds.centerName} · ${invoice.invoiceNumber} · ${today}</div>
   <script>window.onload=function(){window.print();};</script>
 </body></html>`;
   return html;
