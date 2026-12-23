@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Building2, Users, ReceiptText, Fingerprint, ArrowLeftRight } from "lucide-react";
+import { Building2, Users, ReceiptText, Fingerprint, ArrowLeftRight, Printer } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -22,10 +22,52 @@ async function api<T>(path = "", body?: object): Promise<T> {
   if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`);
   return data as T;
 }
+// Build a standalone document from the existing preview; never copy employee identifiers or issue an invoice.
+function printDraft(company: string, preview: Preview) {
+  const popup = window.open("", "_blank", "popup,width=900,height=700");
+  if (!popup) return false;
+  popup.opener = null;
+  const doc = popup.document;
+  doc.title = "DRAFT — Preview invoice Corporate Membership";
+  doc.documentElement.lang = "id";
+  const style = doc.createElement("style");
+  style.textContent = "body{font:16px/1.5 system-ui,sans-serif;color:#171717;margin:36px}h1{font-size:24px}h2{font-size:20px}dl{display:grid;grid-template-columns:1fr 1fr;gap:8px 16px}dt,dd{margin:0;overflow-wrap:anywhere}dd{text-align:right}hr{border:0;border-top:1px solid #999}small{display:block}@media print{body{margin:0}@page{margin:18mm}}";
+  doc.head.append(style);
+  const append = (tag: string, value: string) => {
+    const el = doc.createElement(tag);
+    el.textContent = value;
+    doc.body.append(el);
+  };
+  append("h1", "DRAFT — BUKAN INVOICE RESMI");
+  append("h2", company);
+  const details = doc.createElement("dl");
+  for (const [label, value] of [
+    ["Nomor kontrak", preview.contractNumber],
+    ["Periode", preview.periodStart + " — " + preview.periodEnd],
+    ["Tanggal invoice (rencana)", preview.invoiceDate],
+    ["Jatuh tempo (rencana)", preview.dueDate],
+    ["Kuota kontrak", String(preview.seatCount)],
+    ["Karyawan terdaftar", String(preview.roster.length)],
+    ["Tarif per karyawan", money(preview.ratePerSeat)],
+    ["Subtotal sebelum pajak", money(preview.subtotalBeforeTax)],
+  ]) {
+    const term = doc.createElement("dt");
+    const description = doc.createElement("dd");
+    term.textContent = label;
+    description.textContent = value;
+    details.append(term, description);
+  }
+  doc.body.append(details);
+  append("small", "Hanya preview. Belum ada nomor invoice, pajak final, AR, GL, pembayaran atau aktivasi X904. Jangan digunakan sebagai permintaan pembayaran.");
+  popup.focus();
+  popup.print();
+  return true;
+}
 const fieldClass = "w-full rounded-md border bg-background px-3 py-2 text-sm";
 export default function CorporateGymMembership() {
   const qc = useQueryClient();
   const [selected, setSelected] = useState<number | null>(null);
+  const [contractSearch, setContractSearch] = useState("");
   const [companyId, setCompanyId] = useState("");
   const [number, setNumber] = useState("");
   const [startDate, setStart] = useState(today);
@@ -47,9 +89,11 @@ export default function CorporateGymMembership() {
   const contracts = useQuery({ queryKey: ["gym-corporate-drafts"], queryFn: () => api<Contract[]>(), enabled });
   const roster = useQuery({ queryKey: ["gym-corporate-roster", selected], queryFn: () => api<Roster[]>(`/${selected}/roster`), enabled: enabled && selected !== null });
   const contract = contracts.data?.find(c => c.id === selected);
+  const search = contractSearch.trim().toLocaleLowerCase("id-ID");
+  const filteredContracts = contracts.data?.filter(c => [c.company_name, c.contract_number].some(value => value.toLocaleLowerCase("id-ID").includes(search)));
   const create = useMutation({
     mutationFn: () => api<{ id: number }>("", { companyId: Number(companyId), contractNumber: number, startDate, endDate, seatCount: Number(seatCount), ratePerSeat: Number(rate), topDays: Number(top), billingCycle: cycle }),
-    onSuccess: async data => { setSelected(data.id); setMonth(startDate.slice(0,7)); setNumber(""); setPreview(null); setReplaces(null); setMessage("Draft kontrak disimpan"); await qc.invalidateQueries({ queryKey: ["gym-corporate-drafts"] }); },
+    onSuccess: async data => { setSelected(data.id); setContractSearch(""); setMonth(startDate.slice(0,7)); setNumber(""); setPreview(null); setReplaces(null); setMessage("Draft kontrak disimpan"); await qc.invalidateQueries({ queryKey: ["gym-corporate-drafts"] }); },
     onError: error => setMessage(errText(error)),
   });
   const add = useMutation({
@@ -93,9 +137,13 @@ export default function CorporateGymMembership() {
       </CardContent></Card>
       <Card><CardContent className="space-y-3 p-4">
         <h2 className="flex items-center gap-2 font-semibold"><Users size={18}/> Daftar kontrak</h2>
+        <div><Label htmlFor="cg-contract-search">Cari kontrak</Label>
+          <div className="flex gap-2"><Input id="cg-contract-search" type="search" placeholder="Perusahaan atau nomor kontrak" value={contractSearch} onChange={e => setContractSearch(e.target.value)}/>{contractSearch && <Button type="button" variant="outline" onClick={() => setContractSearch("")}>Hapus</Button>}</div>
+        </div>
+        {search && contracts.data?.length && !filteredContracts?.length ? <p role="status" className="text-sm text-muted-foreground">Tidak ada kontrak yang cocok.</p> : null}
         {contracts.isLoading ? <p>Memuat...</p> : contracts.data?.length === 0 ? <p className="text-sm text-muted-foreground">Belum ada draft kontrak.</p> : null}
         <div className="space-y-2">
-          {contracts.data?.map(c => <button disabled={busy} key={c.id} type="button" onClick={() => selectContract(c.id)} className={`w-full rounded-lg border p-3 text-left text-sm transition-colors ${selected===c.id ? "border-primary bg-primary/5" : "hover:bg-muted"}`}>
+          {filteredContracts?.map(c => <button disabled={busy} key={c.id} type="button" onClick={() => selectContract(c.id)} className={`w-full rounded-lg border p-3 text-left text-sm transition-colors ${selected===c.id ? "border-primary bg-primary/5" : "hover:bg-muted"}`}>
             <div className="flex items-center justify-between"><span className="font-semibold">{c.company_name}</span><Badge variant="outline">{c.assigned_seats}/{c.seat_count} karyawan</Badge></div>
             <p className="text-muted-foreground">{c.contract_number} · TOP {c.top_days} hari</p>
             <p>{c.start_date} — {c.end_date} · {money(c.rate_per_seat)}/orang</p>
@@ -127,6 +175,7 @@ export default function CorporateGymMembership() {
           <Button type="submit" disabled={busy}>Hitung Preview</Button>
         </form>
         {preview && <div className="rounded-lg border p-4 space-y-2">
+          <div className="flex flex-wrap justify-between items-center gap-2"><Badge variant="outline">DRAFT · Bukan invoice resmi</Badge><Button type="button" variant="outline" disabled={busy} onClick={() => { if (!printDraft(contract.company_name, preview)) setMessage("Jendela cetak diblokir. Izinkan pop-up lalu coba lagi."); }}><Printer size={16} className="mr-1"/> Cetak Preview</Button></div>
           <p className="font-semibold">{contract.company_name} · {preview.contractNumber}</p><p className="text-sm">Periode {preview.periodStart} — {preview.periodEnd}</p><p className="text-sm">Tanggal invoice {preview.invoiceDate} · Jatuh tempo {preview.dueDate}</p>
           <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-y py-3"><span>{preview.seatCount} karyawan × {money(preview.ratePerSeat)}</span><strong>{money(preview.subtotalBeforeTax)}</strong></div>
           <p className="text-sm text-muted-foreground">Subtotal sebelum pajak; nomor invoice, AR, GL, pembayaran dan akses X904 belum diterbitkan. Tarif bulanan tidak diprorata.</p>
