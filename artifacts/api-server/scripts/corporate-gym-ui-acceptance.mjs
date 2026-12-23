@@ -73,7 +73,18 @@ createRoot(document.getElementById("root")!).render(<QueryClientProvider client=
   await route.fulfill({status,json:data});
  });
  await page.goto(origin+"/cg-ui-acceptance.fixture.html");
+ await page.getByRole("button",{name:/QA Corporate Alpha/}).waitFor();
+ const search=page.getByLabel("Cari kontrak");
+ await search.fill("nonexistent");
+ await page.getByText("Tidak ada kontrak yang cocok.").waitFor();
+ assert.equal(await page.getByRole("button",{name:/QA Corporate Alpha/}).count(),0);
+ await search.fill("  qa-cg-11  ");
+ await page.getByRole("button",{name:/QA Corporate Alpha/}).waitFor();
+ await page.getByRole("button",{name:"Hapus",exact:true}).click();
+ assert.equal(await search.inputValue(),"");
+ await search.fill("corporate alpha");
  await page.getByRole("button",{name:/QA Corporate Alpha/}).click();
+ console.log("PASS search: company, contract number, case, spaces, no match and clear");
  await page.locator("#cg-month").waitFor();
  assert.equal(await page.locator("#cg-month").inputValue(),"2099-01");
  await page.locator("#cg-invoice-date").fill("2099-01-01");
@@ -81,6 +92,29 @@ createRoot(document.getElementById("root")!).render(<QueryClientProvider client=
  await page.getByText("Tanggal invoice 2099-01-01 · Jatuh tempo 2099-01-31").waitFor();
  assert.equal(await page.getByRole("button",{name:/Finance|Enrollment|ACK|Suspend/}).count(),0);
  console.log("PASS 1/2: preview works independently, no Finance or device controls");
+ // Intercept print into a detached document: validate content without invoking an OS print dialog.
+ const beforePrint=calls.length;
+ await page.evaluate(()=>{
+  const originalOpen=window.open;
+  window.open=()=>{
+   const document=window.document.implementation.createHTMLDocument("");
+   window.__cgPrintProbe={document,opener:window,focus:()=>{},print:()=>{window.__cgPrintProbe.printed=true;}};
+   return window.__cgPrintProbe;
+  };
+  window.__cgOriginalOpen=originalOpen;
+ });
+ await page.getByRole("button",{name:"Cetak Preview"}).click();
+ const print=await page.evaluate(()=>({text:window.__cgPrintProbe.document.body.textContent,printed:window.__cgPrintProbe.printed,detached:window.__cgPrintProbe.opener===null}));
+ assert.equal(print.printed,true);
+ assert.equal(print.detached,true);
+ for(const text of ["DRAFT — BUKAN INVOICE RESMI","QA Corporate Alpha","QA-CG-11","2099-01-31","250.000","Jangan digunakan sebagai permintaan pembayaran."])assert.ok(print.text.includes(text),text);
+ assert.ok(!print.text.includes("QA001")&&!print.text.includes("QA Employee"));
+ assert.equal(calls.length,beforePrint);
+ await page.evaluate(()=>{window.open=()=>null;});
+ await page.getByRole("button",{name:"Cetak Preview"}).click();
+ await page.getByText("Jendela cetak diblokir. Izinkan pop-up lalu coba lagi.").waitFor();
+ await page.evaluate(()=>{window.open=window.__cgOriginalOpen;});
+ console.log("PASS print: standalone draft, correct values, no personal identifiers or API calls, blocked-popup feedback");
  await verifyResponsive("normal and preview");
  await page.getByRole("button",{name:"Ganti",exact:true}).click();
  await verifyResponsive("replacement controls");
