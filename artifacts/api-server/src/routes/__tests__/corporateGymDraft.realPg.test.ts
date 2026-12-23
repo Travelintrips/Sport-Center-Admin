@@ -7,6 +7,7 @@ import {createHash} from "node:crypto";
 import { pool as appPool } from "@workspace/db";
 import { createToken } from "../../lib/auth";
 import router from "../corporateGymDrafts";
+import { processX904AutomaticCommands } from "../../services/x904AutomaticCommandWorker";
 
 const url=process.env.CORPORATE_GYM_ISOLATED_PG;
 if (url && (url !== "postgresql://postgres:isolated@127.0.0.1:55473/corporate_gym_isolated" ||
@@ -423,6 +424,103 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect(access.body).toMatchObject({status:"review_required",reason:"ACCOUNT_DISABLED_NEEDS_EXISTING_ENROLLMENT_ENABLE_ACK"});
     expect((await pool.query("SELECT count(*)::int n FROM sport_center.x904_user_commands WHERE user_pin='803'")).rows[0].n).toBe(1);
     await expect(appPool.query("INSERT INTO sport_center.x904_user_commands(device_serial,command_type,user_pin,payload,requested_by,idempotency_key) VALUES('TDBD234200545','ACTIVATE_USER','803','{}',1,'qa-forbidden')")).rejects.toMatchObject({code:"23514"});
+    // A fresh independent *synthetic* enabled-account observation permits group
+    // activation. This is not an implementation of a physical ENABLE_USER route.
+    const newSnapshot=async(group:number,enabled:boolean)=>{
+      const observed=users.map(u=>u.pin==="803"?{...u,group,enabled}:u);
+      await pool.query("INSERT INTO sport_center.gym_x904_access_snapshots(device_serial,observed_at,user_count,users) VALUES('TDBD234200545',now(),3,$1::jsonb)",[JSON.stringify(observed)]);
+    };
+    const plan=()=>request(app).post(base+"/roster/"+rid+"/access-review").set("Authorization",admin);
+    const claimAllowed=async(commandId:string)=>(await pool.query("SELECT sport_center.cg_claim_allowed($1) AS allowed",[commandId])).rows[0].allowed;
+    const claim=async(commandId:string)=>{
+      const receipt=(await pool.query("SELECT sport_center.x904_claim_user_command() AS receipt")).rows[0].receipt;
+      expect(receipt?.commandId).toBe(commandId);
+      return String(receipt.leaseToken);
+    };
+    const revalidate=async(commandId:string,lease:string)=>(await pool.query("SELECT sport_center.cg_revalidate_claimed_command($1,$2) AS allowed",[commandId,lease])).rows[0].allowed;
+    const ack=async(commandId:string,target:number,uid=803)=>{
+      await pool.query("UPDATE sport_center.x904_user_commands SET state='completed',completed_at=now()-interval '1 second',result=$2::jsonb WHERE command_id=$1",
+        [commandId,JSON.stringify({readBackConfirmed:true,deviceUid:uid,beforeCount:3,afterCount:3,afterGroup:target})]);
+    };
+    await newSnapshot(2,true);
+    const activate=await plan();
+    expect(activate.status).toBe(200);
+    expect(activate.body).toMatchObject({status:"awaiting_ack",targetGroup:1,eligibility:"eligible_top"});
+    const activeId=activate.body.commandId;
+    expect(await claimAllowed(activeId)).toBe(true);
+    await newSnapshot(2,false);
+    expect(await claimAllowed(activeId)).toBe(false);
+    await newSnapshot(2,true);
+    const activeLease=await claim(activeId);
+    expect(await revalidate(activeId,activeLease)).toBe(true);
+    expect(await revalidate(activeId,"00000000-0000-4000-8000-000000000001")).toBe(false);
+    await newSnapshot(2,false);
+    expect(await revalidate(activeId,activeLease)).toBe(false);
+    await newSnapshot(2,true);
+    expect(await revalidate(activeId,activeLease)).toBe(true);
+    // Negative ACK: mismatched UID and no independent group-1 observation.
+    await ack(activeId,1,804);
+    expect((await plan()).body).toMatchObject({status:"review_required",reason:"PREVIOUS_COMMAND_ACK_OR_SNAPSHOT_REQUIRED"});
+    await ack(activeId,1);
+    expect((await plan()).body).toMatchObject({status:"review_required",reason:"PREVIOUS_COMMAND_ACK_OR_SNAPSHOT_REQUIRED"});
+    await newSnapshot(1,true);
+    expect((await plan()).body).toMatchObject({status:"ack_confirmed",targetGroup:1});
+    // Date simulation on the disposable DB only: last grace day is inclusive,
+    // the next day suspends via the bounded cycle, not a scheduled/physical worker.
+    const setDaysLate=(days:number)=>pool.query("UPDATE sport_center.corporate_gym_invoice_bindings SET issued_on=$2::date-$3::int-30,due_on=$2::date-$3::int WHERE finance_request_id=$1",[intent.body.id,day,days]);
+    const cycle=()=>request(app).post(root+"/qa/access-cycle").set("Authorization",admin);
+    await setDaysLate(7);
+    const grace=await cycle();expect(grace.status).toBe(200);
+    expect(grace.body.find((x:any)=>x.rosterId===rid)).toMatchObject({status:"ack_confirmed",targetGroup:1,eligibility:"eligible_top"});
+    await setDaysLate(8);
+    // Test the existing automatic scheduler's one-shot function, NOT its start
+    // function or timer. The exact disposable DB guard above is mandatory.
+    // These three fixture columns model the existing non-login automation role.
+    await pool.query("ALTER TABLE sport_center.users ADD COLUMN registration_source text, ADD COLUMN email text, ADD COLUMN password_hash text");
+    await pool.query("INSERT INTO sport_center.users(id,name,role,account_status,account_type,registration_source) VALUES(90,'X904 AUTOMATION SERVICE','customer','inactive','personal','system_x904_automation')");
+    const planned=async()=> (await pool.query("SELECT command_id,requested_by,state FROM sport_center.x904_user_commands WHERE user_pin='803' AND command_type='SUSPEND_USER'")).rows;
+    const flags=["GYM_X904_AUTOMATIC_COMMANDS_ENABLED","GYM_X904_AUTOMATIC_SCOPE","GYM_X904_AUTOMATIC_ALLOWED_PINS","GYM_X904_AUTOMATIC_REQUESTED_BY"] as const;
+    const saved=flags.map(key=>process.env[key]);
+    try{
+      process.env.GYM_X904_AUTOMATIC_SCOPE="qa_single_pin";
+      process.env.GYM_X904_AUTOMATIC_ALLOWED_PINS="803";
+      process.env.GYM_X904_AUTOMATIC_REQUESTED_BY="90";
+      process.env.GYM_X904_AUTOMATIC_COMMANDS_ENABLED="false";
+      await processX904AutomaticCommands();
+      expect(await planned()).toHaveLength(0);
+      // The opt-in exists only within this disposable Jest process; no live
+      // environment, scheduler, VMSC runner, SDK or physical device is started.
+      process.env.GYM_X904_AUTOMATIC_COMMANDS_ENABLED="true";
+      process.env.GYM_X904_AUTOMATIC_REQUESTED_BY="1";
+      await processX904AutomaticCommands();
+      expect(await planned()).toHaveLength(0);
+      process.env.GYM_X904_AUTOMATIC_REQUESTED_BY="90";
+      await processX904AutomaticCommands();
+      expect(await planned()).toEqual([expect.objectContaining({requested_by:90,state:"queued"})]);
+      await processX904AutomaticCommands();
+      expect(await planned()).toHaveLength(1);
+    }finally{
+      for(const [index,key] of flags.entries()){
+        if(saved[index]===undefined)delete process.env[key];
+        else process.env[key]=saved[index];
+      }
+    }
+    const overdue=await cycle();expect(overdue.status).toBe(200);
+    const suspend=overdue.body.find((x:any)=>x.rosterId===rid);
+    expect(suspend).toMatchObject({status:"awaiting_ack",targetGroup:2,commandId:(await planned())[0].command_id});
+    expect((await cycle()).body.find((x:any)=>x.rosterId===rid)).toMatchObject({commandId:suspend.commandId,targetGroup:2});
+    expect(await claimAllowed(suspend.commandId)).toBe(true);
+    const suspendLease=await claim(suspend.commandId);
+    expect(await revalidate(suspend.commandId,suspendLease)).toBe(true);
+    await setDaysLate(7);
+    expect(await revalidate(suspend.commandId,suspendLease)).toBe(false);
+    await setDaysLate(8);
+    expect(await revalidate(suspend.commandId,suspendLease)).toBe(true);
+    await ack(suspend.commandId,2);
+    await newSnapshot(2,true);
+    expect((await plan()).body).toMatchObject({status:"ack_confirmed",targetGroup:2,eligibility:"suspend"});
+    // Restore original invoice dates: no fixture time-travel state leaks into later tests.
+    await setDaysLate(-30);
     expect((await pool.query("SELECT count(*)::int n FROM sport_center.sport_membership_payments")).rows[0].n).toBe(0);
     delete process.env.GYM_CORPORATE_X904_COMMANDS_ENABLED;
   });
