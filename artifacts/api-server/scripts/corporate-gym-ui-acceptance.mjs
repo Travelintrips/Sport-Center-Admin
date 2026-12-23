@@ -186,14 +186,24 @@ createRoot(document.getElementById("root")!).render(<QueryClientProvider client=
    const settings={centerName:"QA Sport Center",centerAddress:"QA Address",phone:"",logoUrl:null,bankHolder:"QA Holder",bankName:"QA Bank",bankAccount:"QA-ONLY",financeName:"QA Finance",financeTitle:"Finance",signatureUrl:null,prefixes:{}};
    const base={invoiceNumber:"QA-CG-DOC",companyName:"QA <img src=x onerror=alert(1)>",periodMonth:"2099-01",status:"partial_paid",items:[],totalAmount:277500,dpp:250000,dppNilaiLain:229167,ppnAmount:27500,pphRate:10,pphAmount:25000,grandTotal:277500,netAmount:252500};
    const membership={kind:"corporate_gym",contractNumber:"QA-CG-11",issuedOn:"2099-01-01",dueOn:"2099-01-31",periodStart:"2099-01-01",periodEnd:"2099-01-31",seatCount:1,ratePerSeat:250000,topDays:30,billingCycle:"monthly",proration:"full_period",subtotal:250000,dppNilaiLain:229167,ppn:27500,pph:25000,pphRate:10,gross:277500,net:252500,cash:100000,withheld:0,cashRemaining:152500,grossRemaining:177500,status:"partial_paid"};
-   return {partial:render({...base,corporateMembership:membership},settings,"1 Februari 2099"),
+   return {unpaid:render({...base,corporateMembership:{...membership,cash:0,withheld:0,cashRemaining:252500,grossRemaining:277500,status:"unpaid"}},settings,"1 Februari 2099"),
+    partial:render({...base,corporateMembership:membership},settings,"1 Februari 2099"),
+    extended:render({...base,companyName:"QA PT Corporate Nusantara — Divisi Operasional, Transportasi dan Teknologi",picName:"QA Person In Charge",picPhone:"QA-ONLY",picEmail:"qa@example.invalid",billingAddress:"QA Gedung Operasional, Lantai 5, Jalan Pengujian Dokumen 100, Tangerang",notes:"Catatan QA: pembayaran sebagian hanya simulasi, bukan penagihan.",corporateMembership:membership},settings,"1 Februari 2099"),
     paid:render({...base,corporateMembership:{...membership,cash:252500,withheld:25000,cashRemaining:0,grossRemaining:0,status:"paid"}},settings,"2 Februari 2099"),
     legacy:render({...base,companyName:"QA Booking",status:"unpaid",items:[{customerName:"QA Guest",facilityName:"QA Court",durationHours:2,subtotal:277500,totalAmount:277500}]},settings,"1 Februari 2099")};
  });
  const docPage=await browser.newPage({viewport:{width:1000,height:1200}});
  const docUnexpected=[];
  await docPage.route("**/*",r=>{docUnexpected.push(r.request().url());return r.abort();});
- const loadDoc=async html=>docPage.setContent(html.replace('<script>window.onload=function(){window.print();};</script>',""));
+ const loadDoc=async html=>docPage.setContent(html.replace('<script>window.onload=function(){window.print();};</script>',"").replace("<body>",'<body><div style="padding:12px;border:2px solid #b91c1c;font-weight:bold;text-align:center">QA SINTETIS — BUKAN INVOICE RESMI / JANGAN BAYAR</div>'));
+ const assertSingleA4=async label=>{
+   const bytes=await docPage.pdf({format:"A4",printBackground:true,preferCSSPageSize:true});
+   assert.equal(bytes.subarray(0,5).toString(),"%PDF-",label);
+   const raw=bytes.toString("latin1");
+   assert.equal((raw.match(/\/Type\s*\/Page\b/g)??[]).length,1,label+" page count");
+   const boxes=[...raw.matchAll(/\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/g)];
+   assert.ok(boxes.length>0&&boxes.every(b=>Math.abs(Number(b[1])-595.28)<3&&Math.abs(Number(b[2])-841.89)<3),label+" A4 dimensions");
+ };
  try {
    await loadDoc(docs.partial);
    const body=await docPage.locator("body").innerText();
@@ -202,17 +212,25 @@ createRoot(document.getElementById("root")!).render(<QueryClientProvider client=
    assert.equal(await docPage.locator("img").count(),0);
    const visual=await docPage.evaluate(()=>({client:document.documentElement.clientWidth,scroll:document.documentElement.scrollWidth}));
    assert.ok(visual.scroll<=visual.client);
-   const pdfBytes=await docPage.pdf({format:"A4",printBackground:true});
-   assert.equal(pdfBytes.subarray(0,5).toString(),"%PDF-");
+   await assertSingleA4("partial");
+   await loadDoc(docs.unpaid);
+   assert.ok((await docPage.locator("body").innerText()).includes("BELUM LUNAS"));
+   await assertSingleA4("unpaid");
    await loadDoc(docs.paid);
    const paidDoc=await docPage.locator("body").innerText();
    assert.ok(paidDoc.includes("LUNAS")&&paidDoc.includes("Tagihan kas telah lunas.")&&!paidDoc.includes("Harap melakukan pembayaran"));
+   await assertSingleA4("paid");
+   await loadDoc(docs.extended);
+   const extendedDoc=await docPage.locator("body").innerText();
+   for(const expected of ["QA Person In Charge","QA Gedung Operasional","Catatan QA","Hormat kami","Sisa piutang bruto","177.500"])assert.ok(extendedDoc.includes(expected),expected);
+   await assertSingleA4("extended");
    await loadDoc(docs.legacy);
    const legacyDoc=await docPage.locator("body").innerText();
    assert.ok(legacyDoc.includes("Detail Pemakaian Fasilitas")&&legacyDoc.includes("2 jam")&&!legacyDoc.includes("Detail Corporate Membership"));
+   assert.ok(!docs.legacy.includes("cg-summary")&&!docs.legacy.includes("margin: 12mm 14mm"));
    assert.deepEqual(docUnexpected,[]);
    assert.deepEqual(unexpected,[]);
-   console.log("DOCUMENT UI PASS: existing template A4 PDF, stored TOP and quota, partial/lunas projection, escaped text, legacy booking, no external calls");
+   console.log("DOCUMENT UI PASS: 4/4 single-page A4 corporate PDFs, stored TOP and quota, partial/lunas projection, extended metadata, escaped text, legacy booking, no external calls");
  }finally{await docPage.close();}
 
 } finally {
