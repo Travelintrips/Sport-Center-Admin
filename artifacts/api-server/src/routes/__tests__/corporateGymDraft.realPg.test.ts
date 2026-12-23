@@ -7,6 +7,7 @@ import {createHash} from "node:crypto";
 import { pool as appPool } from "@workspace/db";
 import { createToken } from "../../lib/auth";
 import router from "../corporateGymDrafts";
+import { processX904AutomaticCommands } from "../../services/x904AutomaticCommandWorker";
 
 const url=process.env.CORPORATE_GYM_ISOLATED_PG;
 if (url && (url !== "postgresql://postgres:isolated@127.0.0.1:55473/corporate_gym_isolated" ||
@@ -472,9 +473,41 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const grace=await cycle();expect(grace.status).toBe(200);
     expect(grace.body.find((x:any)=>x.rosterId===rid)).toMatchObject({status:"ack_confirmed",targetGroup:1,eligibility:"eligible_top"});
     await setDaysLate(8);
+    // Test the existing automatic scheduler's one-shot function, NOT its start
+    // function or timer. The exact disposable DB guard above is mandatory.
+    // These three fixture columns model the existing non-login automation role.
+    await pool.query("ALTER TABLE sport_center.users ADD COLUMN registration_source text, ADD COLUMN email text, ADD COLUMN password_hash text");
+    await pool.query("INSERT INTO sport_center.users(id,name,role,account_status,account_type,registration_source) VALUES(90,'X904 AUTOMATION SERVICE','customer','inactive','personal','system_x904_automation')");
+    const planned=async()=> (await pool.query("SELECT command_id,requested_by,state FROM sport_center.x904_user_commands WHERE user_pin='803' AND command_type='SUSPEND_USER'")).rows;
+    const flags=["GYM_X904_AUTOMATIC_COMMANDS_ENABLED","GYM_X904_AUTOMATIC_SCOPE","GYM_X904_AUTOMATIC_ALLOWED_PINS","GYM_X904_AUTOMATIC_REQUESTED_BY"] as const;
+    const saved=flags.map(key=>process.env[key]);
+    try{
+      process.env.GYM_X904_AUTOMATIC_SCOPE="qa_single_pin";
+      process.env.GYM_X904_AUTOMATIC_ALLOWED_PINS="803";
+      process.env.GYM_X904_AUTOMATIC_REQUESTED_BY="90";
+      process.env.GYM_X904_AUTOMATIC_COMMANDS_ENABLED="false";
+      await processX904AutomaticCommands();
+      expect(await planned()).toHaveLength(0);
+      // The opt-in exists only within this disposable Jest process; no live
+      // environment, scheduler, VMSC runner, SDK or physical device is started.
+      process.env.GYM_X904_AUTOMATIC_COMMANDS_ENABLED="true";
+      process.env.GYM_X904_AUTOMATIC_REQUESTED_BY="1";
+      await processX904AutomaticCommands();
+      expect(await planned()).toHaveLength(0);
+      process.env.GYM_X904_AUTOMATIC_REQUESTED_BY="90";
+      await processX904AutomaticCommands();
+      expect(await planned()).toEqual([expect.objectContaining({requested_by:90,state:"queued"})]);
+      await processX904AutomaticCommands();
+      expect(await planned()).toHaveLength(1);
+    }finally{
+      for(const [index,key] of flags.entries()){
+        if(saved[index]===undefined)delete process.env[key];
+        else process.env[key]=saved[index];
+      }
+    }
     const overdue=await cycle();expect(overdue.status).toBe(200);
     const suspend=overdue.body.find((x:any)=>x.rosterId===rid);
-    expect(suspend).toMatchObject({status:"awaiting_ack",targetGroup:2,eligibility:"suspend"});
+    expect(suspend).toMatchObject({status:"awaiting_ack",targetGroup:2,commandId:(await planned())[0].command_id});
     expect((await cycle()).body.find((x:any)=>x.rosterId===rid)).toMatchObject({commandId:suspend.commandId,targetGroup:2});
     expect(await claimAllowed(suspend.commandId)).toBe(true);
     const suspendLease=await claim(suspend.commandId);
