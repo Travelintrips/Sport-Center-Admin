@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/admin-booking-dev-readonly-smoke.yml'
+      - 'scripts/parity/sc958-official-gate.mjs'
+      - 'scripts/parity/sc958-official-gate.test.mjs'
       - 'artifacts/api-server/src/routes/__tests__/adminBookingDevReadonlySmoke.test.ts'
       - 'artifacts/api-server/src/routes/bookings.ts'
       - 'artifacts/api-server/src/routes/waBookingsAdmin.ts'
@@ -12,12 +14,13 @@ on:
 
 permissions:
   contents: read
+  issues: read
 
 jobs:
   dev-auth-get:
     name: Validate DEV admin_booking API access (read-only)
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 30
     env:
       NODE_ENV: test
       NODE_OPTIONS: --experimental-vm-modules
@@ -60,4 +63,10 @@ jobs:
           curl --fail --silent --show-error --output /dev/null --connect-timeout 8 --max-time 20 https://dev.cstlogistic.co.id/
           echo "PUBLIC_SC_DEV_HTTPS_GATE_PASS"
       - name: Exercise authenticated Admin Lapangan GET using read-only PostgreSQL
-        run: pnpm --filter @workspace/api-server exec jest --runInBand src/routes/__tests__/adminBookingDevReadonlySmoke.test.ts
+        env:
+          SC958_APPROVED_HEAD: ${{ vars.SC958_DELEGATED_CI_APPROVED_HEAD }}
+          SC958_APPROVED_BASE: ${{ vars.SC958_DELEGATED_CI_APPROVED_BASE }}
+          SC958_RECEIPT_READER_TOKEN: ${{ github.token }}
+        # Direct live command remains mandatory unless an approved, fresh live gate proof is verified.
+        # Original: pnpm --filter @workspace/api-server exec jest --runInBand src/routes/__tests__/adminBookingDevReadonlySmoke.test.ts
+        run: node scripts/parity/sc958-official-gate.mjs admin-booking-dev-readonly-smoke

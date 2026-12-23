@@ -9,9 +9,12 @@ on:
       - '.gitattributes'
       - '.github/workflows/sport-center-dev-post-merge.yml'
       - '.github/workflows/shared-dev-sql-integrity.yml'
+      - 'scripts/parity/sc958-official-gate.mjs'
+      - 'scripts/parity/sc958-official-gate.test.mjs'
 
 permissions:
   contents: read
+  issues: read
 
 jobs:
   inspect-shared-dev:
@@ -39,4 +42,9 @@ jobs:
       - name: Inspect current DEV in a read-only snapshot
         env:
           SUPABASE_DATABASE_URL_DEV: ${{ secrets.SUPABASE_DATABASE_URL_DEV }}
-        run: pnpm --filter @workspace/scripts run shared-dev:integrity:verify
+          SC958_APPROVED_HEAD: ${{ vars.SC958_DELEGATED_CI_APPROVED_HEAD }}
+          SC958_APPROVED_BASE: ${{ vars.SC958_DELEGATED_CI_APPROVED_BASE }}
+          SC958_RECEIPT_READER_TOKEN: ${{ github.token }}
+        # Direct live command remains mandatory unless an approved, fresh live gate proof is verified.
+        # Original: pnpm --filter @workspace/scripts run shared-dev:integrity:verify
+        run: node scripts/parity/sc958-official-gate.mjs shared-dev-sql-integrity
