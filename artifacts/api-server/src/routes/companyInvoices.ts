@@ -14,6 +14,7 @@ import { allowWhatsAppProviderSend } from "../lib/whatsappSafety";
 import { getFonnteConfig } from "../lib/fonnteConfig";
 import { allocateInvoicePphRounding, discloseInvoicePphRounding } from "../lib/invoicePphAllocation";
 import { allocateCorporateInvoiceNumber } from "../lib/corporateInvoiceNumber";
+import { readCorporateGymInvoiceDocument } from "../services/corporateGymInvoiceDocument";
 import {
   calculateBookingWithholdingTax,
   calculateInclusiveInvoiceTax,
@@ -876,7 +877,14 @@ router.get("/company-invoices/:id", adminMiddleware, async (req, res) => {
     if (!inv) { res.status(404).json({ error: "Not found" }); return; }
 
     const [company] = await db.select().from(usersTable).where(eq(usersTable.id, inv.companyCustomerId)).limit(1);
-    const items = await resolveInvoiceItems(id, inv);
+    const corporateMembership = await readCorporateGymInvoiceDocument(id);
+    // A bound membership invoice never backfills from booking data on a GET.
+    const items = corporateMembership
+      ? await db.select().from(companyInvoiceItemsTable).where(eq(companyInvoiceItemsTable.invoiceId,id))
+      : await resolveInvoiceItems(id, inv);
+    if(corporateMembership && (items.length!==1 || items[0]?.bookingId!=null)) {
+      res.status(409).json({error:"Snapshot item invoice membership tidak lengkap"});return;
+    }
 
     // Ambil dokumentasi corporate untuk setiap booking dalam invoice
     const bookingIds = items.map((i) => i.bookingId).filter(Boolean) as number[];
@@ -899,7 +907,10 @@ router.get("/company-invoices/:id", adminMiddleware, async (req, res) => {
       documentation: docsByBookingId[item.bookingId] ?? [],
     }));
 
-    res.json({ ...invoiceData, items: itemsWithDocs });
+    res.json({ ...invoiceData, items: itemsWithDocs, ...(corporateMembership?{corporateMembership,
+      dpp:corporateMembership.subtotal,dppNilaiLain:corporateMembership.dppNilaiLain,ppnAmount:corporateMembership.ppn,
+      pphAmount:corporateMembership.pph,pphRate:corporateMembership.pphRate,grandTotal:corporateMembership.gross,
+      netAmount:corporateMembership.net,status:corporateMembership.status}: {}) });
   } catch (err) {
     req.log.error({ err }, "Get company invoice error");
     res.status(500).json({ error: "Internal server error" });

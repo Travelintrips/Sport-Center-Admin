@@ -7,6 +7,7 @@ import {createHash} from "node:crypto";
 import { pool as appPool } from "@workspace/db";
 import { createToken } from "../../lib/auth";
 import router from "../corporateGymDrafts";
+import { readCorporateGymInvoiceDocument } from "../../services/corporateGymInvoiceDocument";
 import { processX904AutomaticCommands } from "../../services/x904AutomaticCommandWorker";
 
 const url=process.env.CORPORATE_GYM_ISOLATED_PG;
@@ -202,6 +203,10 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const receipt=results.find(r=>r.status===201)!.body;
     expect(receipt.invoiceId).toBe(results.find(r=>r.status===200)!.body.invoiceId);
     expect(receipt).toMatchObject({gross:111000,net:101000,paymentStatus:"unpaid",accessStatus:"not_authorized"});
+    const doc=await readCorporateGymInvoiceDocument(receipt.invoiceId);
+    expect(doc).toMatchObject({kind:"corporate_gym",contractNumber:"QA-ISSUE",seatCount:1,ratePerSeat:100000,subtotal:100000,gross:111000,net:101000,cash:0,withheld:0,cashRemaining:101000,grossRemaining:111000,status:"unpaid",issuedOn:review.body.issueDate,dueOn:review.body.dueDate});
+    expect(JSON.stringify(doc)).not.toContain("QA Issue Employee");
+    expect(await readCorporateGymInvoiceDocument(1)).toBeNull();
     expect(await counts()).toEqual({...before,bindings:1,receipts:1,entries:1,projection:3,invoices:2,local:1});
     const invoice=(await pool.query("SELECT invoice_number,invoice_status,status,grand_total::int,net_amount::int,paid_amount::int,remaining_amount::int FROM sport_center.company_invoices WHERE id=$1",[receipt.invoiceId])).rows[0];
     expect(invoice).toEqual({invoice_number:receipt.invoiceNumber,invoice_status:"unpaid",status:"unpaid",grand_total:111000,net_amount:101000,paid_amount:0,remaining_amount:101000});
@@ -545,6 +550,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect(review.status).toBe(200);expect(review.body).toMatchObject({amount:50000,pph:10000,remainingAfter:51000});
     expect((await request(app).post(ep+"/settle").set("Authorization",admin).send({mutationId:mutation,reviewRevision:review.body.reviewRevision})).status).toBe(201);
     expect(await ar()).toMatchObject({status:"PARTIAL",gross_amount:111000,paid_amount:50000,outstanding_amount:61000});
+    expect(await readCorporateGymInvoiceDocument(info.invoice_id)).toMatchObject({cash:50000,withheld:0,cashRemaining:51000,grossRemaining:61000,status:"partial_paid"});
     const aging=await request(app).get(root+"/"+info.contract_id+"/ar-aging").set("Authorization",admin);
     expect(aging.status).toBe(200);expect(aging.body.totals).toMatchObject({gross:"111000",bankCash:"50000",withholding:"0",outstanding:"61000"});
     expect((await request(app).get(root+"/"+info.contract_id+"/ar-aging").set("Authorization",ordinaryAdmin)).status).toBe(403);
@@ -575,6 +581,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const gl=await pool.query("SELECT c.code,l.debit::int,l.credit::int FROM public.accounting_entries e JOIN public.accounting_entry_lines l ON l.entry_id=e.id JOIN public.chart_of_accounts c ON c.id=l.account_id WHERE e.id=$1 ORDER BY c.code",[finish.body.withholdingEntryId]);
     expect(gl.rows).toEqual([{code:"1-1030-CST",debit:0,credit:10000},{code:"1-1075-CST",debit:10000,credit:0}]);
     expect(await ar()).toMatchObject({status:"PAID",gross_amount:111000,paid_amount:111000,outstanding_amount:0});
+    expect(await readCorporateGymInvoiceDocument(info.invoice_id)).toMatchObject({cash:101000,withheld:10000,cashRemaining:0,grossRemaining:0,status:"paid"});
     const finalAging=await request(app).get(root+"/"+info.contract_id+"/ar-aging").set("Authorization",admin);
     expect(finalAging.body.totals).toMatchObject({gross:"111000",bankCash:"101000",withholding:"10000",outstanding:"0"});
     expect((await request(app).get(proofPath).set("Authorization",admin)).body.allocated).toBe(true);

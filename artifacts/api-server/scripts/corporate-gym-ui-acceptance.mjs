@@ -180,6 +180,41 @@ createRoot(document.getElementById("root")!).render(<QueryClientProvider client=
  ]);
  assert.deepEqual(unexpected,[]);
  console.log("FINANCE UI PASS 3/3: private synthetic PPh upload, explicit confirmation, allocation, zero AR and no external calls");
+ // Real browser renders the existing shared invoice template against a synthetic issued membership snapshot.
+ const docs=await page.evaluate(async()=>{
+   const {renderCompanyInvoiceDocument:render}=await import("/src/lib/companyInvoiceDocument.ts");
+   const settings={centerName:"QA Sport Center",centerAddress:"QA Address",phone:"",logoUrl:null,bankHolder:"QA Holder",bankName:"QA Bank",bankAccount:"QA-ONLY",financeName:"QA Finance",financeTitle:"Finance",signatureUrl:null,prefixes:{}};
+   const base={invoiceNumber:"QA-CG-DOC",companyName:"QA <img src=x onerror=alert(1)>",periodMonth:"2099-01",status:"partial_paid",items:[],totalAmount:277500,dpp:250000,dppNilaiLain:229167,ppnAmount:27500,pphRate:10,pphAmount:25000,grandTotal:277500,netAmount:252500};
+   const membership={kind:"corporate_gym",contractNumber:"QA-CG-11",issuedOn:"2099-01-01",dueOn:"2099-01-31",periodStart:"2099-01-01",periodEnd:"2099-01-31",seatCount:1,ratePerSeat:250000,topDays:30,billingCycle:"monthly",proration:"full_period",subtotal:250000,dppNilaiLain:229167,ppn:27500,pph:25000,pphRate:10,gross:277500,net:252500,cash:100000,withheld:0,cashRemaining:152500,grossRemaining:177500,status:"partial_paid"};
+   return {partial:render({...base,corporateMembership:membership},settings,"1 Februari 2099"),
+    paid:render({...base,corporateMembership:{...membership,cash:252500,withheld:25000,cashRemaining:0,grossRemaining:0,status:"paid"}},settings,"2 Februari 2099"),
+    legacy:render({...base,companyName:"QA Booking",status:"unpaid",items:[{customerName:"QA Guest",facilityName:"QA Court",durationHours:2,subtotal:277500,totalAmount:277500}]},settings,"1 Februari 2099")};
+ });
+ const docPage=await browser.newPage({viewport:{width:1000,height:1200}});
+ const docUnexpected=[];
+ await docPage.route("**/*",r=>{docUnexpected.push(r.request().url());return r.abort();});
+ const loadDoc=async html=>docPage.setContent(html.replace('<script>window.onload=function(){window.print();};</script>',""));
+ try {
+   await loadDoc(docs.partial);
+   const body=await docPage.locator("body").innerText();
+   for(const expected of ["Tanggal Terbit: 2099-01-01","Jatuh Tempo: 2099-01-31","TOP 30 hari","1 karyawan","250.000","BAYAR SEBAGIAN","Sisa tagihan kas","152.500","Sisa piutang bruto","177.500","PPh teralokasi","QA Bank"])assert.ok(body.includes(expected),expected);
+   assert.ok(!body.includes("0 jam")&&!body.includes("Jumlah Sesi"));
+   assert.equal(await docPage.locator("img").count(),0);
+   const visual=await docPage.evaluate(()=>({client:document.documentElement.clientWidth,scroll:document.documentElement.scrollWidth}));
+   assert.ok(visual.scroll<=visual.client);
+   const pdfBytes=await docPage.pdf({format:"A4",printBackground:true});
+   assert.equal(pdfBytes.subarray(0,5).toString(),"%PDF-");
+   await loadDoc(docs.paid);
+   const paidDoc=await docPage.locator("body").innerText();
+   assert.ok(paidDoc.includes("LUNAS")&&paidDoc.includes("Tagihan kas telah lunas.")&&!paidDoc.includes("Harap melakukan pembayaran"));
+   await loadDoc(docs.legacy);
+   const legacyDoc=await docPage.locator("body").innerText();
+   assert.ok(legacyDoc.includes("Detail Pemakaian Fasilitas")&&legacyDoc.includes("2 jam")&&!legacyDoc.includes("Detail Corporate Membership"));
+   assert.deepEqual(docUnexpected,[]);
+   assert.deepEqual(unexpected,[]);
+   console.log("DOCUMENT UI PASS: existing template A4 PDF, stored TOP and quota, partial/lunas projection, escaped text, legacy booking, no external calls");
+ }finally{await docPage.close();}
+
 } finally {
  await browser?.close();
  vite?.kill("SIGTERM");
