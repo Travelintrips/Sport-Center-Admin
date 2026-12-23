@@ -15,6 +15,10 @@ let browser, vite, htmlCreated=false, entryCreated=false;
 const contract = {id:11,company_id:1,company_name:"QA Corporate Alpha",contract_number:"QA-CG-11",start_date:"2099-01-01",end_date:"2099-12-31",seat_count:1,rate_per_seat:"250000",top_days:30,billing_cycle:"monthly",assigned_seats:1};
 const employee = {id:21,employee_code:"QA001",employee_name:"QA Employee",membership_id:null,replaced_at:null,x904_mapping:"unmapped"};
 let replacement = [];
+let financeReady=false, invoice=null, proof=null, cash=0, withheld=0, staleIssue=true;
+const ep='/11/finance-request/41';
+const pdf=Buffer.from('%PDF-1.4\n% SYNTHETIC UI QA ONLY\n%%EOF\n');
+const bankReview=(id)=>({kind:'review',requestId:41,invoiceNumber:'QA-CG-INV-41',mutationId:id,bankDate:'2099-01-31',amount:id===81?100000:152500,remainingAfter:id===81?152500:0,withholding:id===82?proof:null,description:'QA synthetic receipt',bankCoa:{code:'QA-BANK',name:'QA Bank'},reviewRevision:'bank-rev-'+id});
 try {
  await writeFile(html,'<!doctype html><html><body><div id="root"></div><script type="module" src="/cg-ui-acceptance.fixture.tsx"></script></body></html>',{flag:"wx"}); htmlCreated=true;
  await writeFile(entry,`import React from "react";
@@ -43,9 +47,45 @@ createRoot(document.getElementById("root")!).render(<QueryClientProvider client=
   if(method==="GET"&&path==="/companies")data=[{id:1,name:contract.company_name,payment_terms_days:30}];
   else if(method==="GET"&&path==="")data=[contract];
   else if(method==="GET"&&path==="/11/roster")data=[employee];
-  else if(method==="GET"&&path==="/11/credit")data={revision:"synthetic-rev",approval:{approved_at:"2099-01-01",grace_days:7,proration:"full_period",approved_company_limit:"5000000"},requests:[],replacements:replacement};
+  else if(method==="GET"&&path==="/11/credit")data={revision:"synthetic-rev",approval:{approved_at:"2099-01-01",grace_days:7,proration:"full_period",approved_company_limit:"5000000"},requests:invoice?[invoice]:[],replacements:replacement};
   else if(method==="GET"&&path==="/11/access")data={queueEnabled:false,rows:[],enrollments:[]};
-  else if(method==="GET"&&path==="/11/ar-aging"){status=503;data={error:"Finance unavailable (fixture)"};}
+  else if(method==="GET"&&path==="/11/ar-aging"){
+   if(!financeReady){status=503;data={error:"Finance unavailable (fixture)"};}
+   else{const gross=invoice?.status==="issued"?277500:0, outstanding=gross-cash-withheld;
+    data={asOf:"2099-01-31",totals:{gross:String(gross),bankCash:String(cash),withholding:String(withheld),outstanding:String(outstanding),notDue:String(outstanding),days1to30:"0",days31to60:"0",days61to90:"0",over90:"0"},invoices:[]};}
+  }
+  else if(financeReady&&method==="POST"&&path==="/11/finance-request"){
+   assert.deepEqual(req.postDataJSON(),{rosterRevision:"synthetic-rev",periodMonth:"2099-01",grossReservation:300000});
+   assert.equal(invoice,null);invoice={id:41,period_key:"2099-01",subtotal_before_tax:"250000",reserved_gross:"300000",proposed_due_date:"2099-01-31",status:"pending"};status=201;data={id:41};
+  }
+  else if(financeReady&&method==="GET"&&path===ep+"/review"){
+   assert.equal(invoice.status,"pending");data={kind:"review",requestId:41,issueDate:"2099-01-01",dueDate:"2099-01-31",periodStart:"2099-01-01",periodEnd:"2099-01-31",reviewRevision:staleIssue?"old-rev":"issue-rev",tax:{dpp:250000,ppn:27500,gross:277500,pph:25000,net:252500}};
+  }
+  else if(financeReady&&method==="POST"&&path===ep+"/issue"){
+   assert.equal(invoice.status,"pending");
+   if(staleIssue){assert.deepEqual(req.postDataJSON(),{reviewRevision:"old-rev"});staleIssue=false;status=409;data={error:"QA review sudah berubah"};}
+   else{assert.deepEqual(req.postDataJSON(),{reviewRevision:"issue-rev"});Object.assign(invoice,{status:"issued",invoice_id:51,invoice_number:"QA-CG-INV-41",issued_on:"2099-01-01",due_on:"2099-01-31",grand_total:"277500",net_amount:"252500",pph_amount:"25000",public_entry_id:61,payment_status:"unpaid",remaining_amount:"252500",settlement_mutation_id:null});status=201;data={invoiceId:51,invoiceNumber:invoice.invoice_number,entryId:61,paymentStatus:"unpaid",accessStatus:"not_authorized",reused:false};}
+  }
+  else if(financeReady&&method==="POST"&&path===ep+"/settlement-review"){
+   const b=req.postDataJSON();assert.equal(invoice.status,"issued");assert.ok([81,82].includes(b.mutationId));
+   if(b.mutationId===82&&!proof?.reviewed){status=400;data={error:"QA bukti potong belum diperiksa"};}
+   else{assert.equal(cash,b.mutationId===81?0:100000);data=bankReview(b.mutationId);}
+  }
+  else if(financeReady&&method==="POST"&&path===ep+"/settle"){
+   const b=req.postDataJSON();assert.deepEqual(b,{mutationId:cash===0?81:82,reviewRevision:"bank-rev-"+(cash===0?81:82)});
+   if(b.mutationId===81){cash=100000;Object.assign(invoice,{payment_status:"partial_paid",remaining_amount:"152500",settlement_mutation_id:81});}
+   else{assert.equal(proof.reviewed,true);cash=252500;withheld=25000;proof.allocated=true;Object.assign(invoice,{payment_status:"paid",remaining_amount:"0",settlement_mutation_id:82});}
+   status=201;data={paymentStatus:invoice.payment_status,remainingAmount:Number(invoice.remaining_amount)};
+  }
+  else if(financeReady&&method==="GET"&&path===ep+"/withholding-proof")data=proof;
+  else if(financeReady&&method==="POST"&&path===ep+"/withholding-proof"){
+   assert.equal(proof,null);
+   assert.deepEqual(req.postDataJSON(),{taxType:"pph23",certificateReference:"QA-PROOF-41",certificateDate:"2099-01-31",amount:25000,pdfBase64:pdf.toString("base64")});
+   proof={documentId:71,invoiceNumber:invoice.invoice_number,taxType:"pph23",certificateReference:"QA-PROOF-41",certificateDate:"2099-01-31",amount:25000,sha256:"synthetic-only",reviewRevision:"proof-rev",reviewed:false,allocated:false};status=201;data=proof;
+  }
+  else if(financeReady&&method==="POST"&&path===ep+"/withholding-proof/confirm"){
+   assert.deepEqual(req.postDataJSON(),{reviewRevision:"proof-rev",confirmOriginal:true});assert.equal(proof.reviewed,false);proof.reviewed=true;data=proof;
+  }
   else if(method==="POST"&&path==="/11/invoice-preview"){const b=req.postDataJSON();assert.equal(b.periodMonth,"2099-01");data={contractNumber:contract.contract_number,periodStart:"2099-01-01",periodEnd:"2099-01-31",invoiceDate:b.invoiceDate,dueDate:"2099-01-31",seatCount:1,ratePerSeat:250000,subtotalBeforeTax:250000,roster:[employee]};}
   else if(method==="POST"&&path==="/11/replacement-request"){const b=req.postDataJSON();assert.equal(b.oldRosterId,21);assert.equal(b.rosterRevision,"synthetic-rev");assert.equal(b.employeeCode,"QA002");replacement=[{id:31,old_roster_id:21,new_employee_code:b.employeeCode,new_employee_name:b.employeeName,desired_effective_date:b.effectiveDate,status:"pending"}];data={id:31};}
   else{unexpected.push(method+" "+path);status=500;data={error:"Unexpected fixture request"};}
@@ -80,6 +120,66 @@ createRoot(document.getElementById("root")!).render(<QueryClientProvider client=
  assert.equal(calls.filter(c=>c.method==="POST").every(c=>["/11/invoice-preview","/11/replacement-request"].includes(c.path)),true);
  assert.deepEqual(unexpected,[]);
  console.log("PASS 3/3: replacement request, ACK and enrollment disabled, zero external calls");
+ // Additional independent finance UI acceptance: fixture state only, no bank reader or database.
+ financeReady=true;
+ const financeStart=calls.length;
+ await page.getByRole("button",{name:"Buka Finance"}).click();
+ await page.getByRole("heading",{name:"AR Aging · 2099-01-31"}).waitFor();
+ await page.locator("#cg-reserve").fill("300000");
+ await page.getByRole("button",{name:"Ajukan Invoice ke Finance"}).click();
+ await page.getByRole("button",{name:"Review Penerbitan Invoice"}).click();
+ await page.getByRole("heading",{name:"Review invoice sebelum terbit"}).waitFor();
+ assert.equal(calls.filter(c=>c.path===ep+"/issue").length,0);
+ await page.getByRole("button",{name:"Terbitkan Invoice dan AR (Owner)"}).click();
+ await page.getByText("QA review sudah berubah",{exact:true}).waitFor();
+ assert.equal(await page.getByRole("button",{name:"Terbitkan Invoice dan AR (Owner)"}).count(),0);
+ await page.getByRole("button",{name:"Review Penerbitan Invoice"}).click();
+ await page.getByRole("button",{name:"Terbitkan Invoice dan AR (Owner)"}).click();
+ await page.getByText(/Invoice QA-CG-INV-41 · Bruto/).waitFor();
+ await page.getByText(/Piutang bruto tersisa.*277.500/).waitFor();
+ console.log("FINANCE UI PASS 1/3: invoice review, stale revision rejected, explicit issuance, gross AR");
+ const bank=async(id)=>{
+   await page.getByRole("button",{name:"Rekonsiliasi Bank",exact:true}).click();
+   await page.locator("#cg-bank").fill(String(id));
+   await page.getByRole("button",{name:"Review Mutasi Bank"}).click();
+ };
+ await bank(81);
+ await page.getByRole("heading",{name:"Konfirmasi rekonsiliasi"}).waitFor();
+ assert.equal(calls.filter(c=>c.path===ep+"/settle").length,0);
+ await page.getByRole("button",{name:"Konfirmasi Rekonsiliasi (Owner)"}).click();
+ await page.getByText(/Bayar sebagian · Sisa.*152.500/).waitFor();
+ await page.getByText(/Piutang bruto tersisa.*177.500/).waitFor();
+ await bank(82);
+ await page.getByText("QA bukti potong belum diperiksa",{exact:true}).waitFor();
+ assert.equal(await page.getByRole("button",{name:"Konfirmasi Rekonsiliasi (Owner)"}).count(),0);
+ await page.getByRole("button",{name:"Batal",exact:true}).click();
+ console.log("FINANCE UI PASS 2/3: partial cash; separate gross AR; final settlement denied without proof");
+ await page.getByRole("button",{name:"Bukti Potong PPh"}).click();
+ await page.locator("#cg-proof-type").selectOption("pph23");
+ await page.locator("#cg-proof-ref").fill("QA-PROOF-41");
+ await page.locator("#cg-proof-date").fill("2099-01-31");
+ await page.locator("#cg-proof-file").setInputFiles({name:"qa-only.pdf",mimeType:"application/pdf",buffer:pdf});
+ await page.getByRole("button",{name:"Simpan Bukti Privat"}).click();
+ await page.getByText("Menunggu pemeriksaan Owner",{exact:true}).waitFor();
+ assert.ok(await page.getByRole("button",{name:"Konfirmasi Bukti (Owner)"}).isDisabled());
+ await page.getByRole("checkbox",{name:/Saya telah memeriksa dokumen asli/}).check();
+ await page.getByRole("button",{name:"Konfirmasi Bukti (Owner)"}).click();
+ await page.getByText("Sudah diperiksa Owner",{exact:true}).waitFor();
+ await page.getByRole("button",{name:"Tutup",exact:true}).click();
+ await bank(82);
+ await page.getByText(/Alokasi PPh terpisah.*QA-PROOF-41/).waitFor();
+ await page.getByRole("button",{name:"Konfirmasi Rekonsiliasi (Owner)"}).click();
+ await page.getByText(/Invoice QA-CG-INV-41.*Lunas/).waitFor();
+ await page.getByText(/Piutang bruto tersisa.*Rp\s*0$/).waitFor();
+ assert.equal(await page.getByRole("button",{name:"Rekonsiliasi Bank",exact:true}).count(),0);
+ await page.getByRole("button",{name:"Bukti Potong PPh"}).click();
+ await page.getByText("Sudah dialokasikan",{exact:true}).waitFor();
+ assert.deepEqual({cash,withheld,outstanding:277500-cash-withheld},{cash:252500,withheld:25000,outstanding:0});
+ assert.deepEqual(calls.slice(financeStart).filter(c=>c.method==="POST").map(c=>c.path),[
+  "/11/finance-request",ep+"/issue",ep+"/issue",ep+"/settlement-review",ep+"/settle",ep+"/settlement-review",ep+"/withholding-proof",ep+"/withholding-proof/confirm",ep+"/settlement-review",ep+"/settle"
+ ]);
+ assert.deepEqual(unexpected,[]);
+ console.log("FINANCE UI PASS 3/3: private synthetic PPh upload, explicit confirmation, allocation, zero AR and no external calls");
 } finally {
  await browser?.close();
  vite?.kill("SIGTERM");
