@@ -1,5 +1,7 @@
 name: Corporate GYM standalone operations isolated acceptance
 on:
+  push:
+    branches: [qa/corporate-gym-ops-base-d4bd42af]
   pull_request:
     branches: [qa/corporate-gym-ops-base-d4bd42af]
     paths:
