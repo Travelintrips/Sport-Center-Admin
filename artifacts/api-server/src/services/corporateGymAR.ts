@@ -1,10 +1,11 @@
 import {sql} from "drizzle-orm";
 import type {IssueTx} from "./corporateGymInvoiceIssuance";
 import {CorporateGymInputError} from "./corporateGymDraftPolicy";
+import {financeExec} from "./corporateGymFinanceReadiness";
 // Derive the balance from the immutable cash + certificate allocations.
 // Never put Sport Center user/invoice IDs in BizPortal identity columns.
 export async function syncCorporateGymAR(tx:IssueTx,invoiceId:number){
- const r=await tx.execute(sql`INSERT INTO public.ar_subledger(company_id,invoice_id,customer_id,invoice_number,invoice_date,due_date,
+ const r=await financeExec(tx,sql`INSERT INTO public.ar_subledger(company_id,invoice_id,customer_id,invoice_number,invoice_date,due_date,
   currency,gross_amount,outstanding_amount,paid_amount,status,gl_entry_id,period,notes,sc_corporate_invoice_id,sc_corporate_customer_id)
  SELECT 1,NULL,NULL,i.invoice_number,b.issued_on,b.due_on,'IDR',i.grand_total,i.grand_total-cash.total-wh.total,cash.total+wh.total,
   CASE WHEN cash.total+wh.total=i.grand_total THEN 'PAID' WHEN cash.total+wh.total>0 THEN 'PARTIAL' ELSE 'OPEN' END,p.public_entry_id,
