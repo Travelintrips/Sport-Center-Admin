@@ -1,0 +1,41 @@
+name: X904 observer witness isolated CI
+on:
+  pull_request:
+    branches: [qa/x904-com-session-evidence-20261223]
+    paths:
+      - 'artifacts/api-server/src/devQa/x904Mapping/qaX904ObserverWitness.cjs'
+      - 'artifacts/api-server/src/devQa/x904Mapping/qaX904ObserverWitness.test.cjs'
+      - '.github/workflows/x904-observer-witness-isolated.yml'
+permissions:
+  contents: read
+jobs:
+  observer-witness:
+    name: Observer witness offline regression (${{ matrix.os }})
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'qa/x904-observer-witness-receiver-20261223' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      NODE_ENV: test
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Verify exact tested files and candidate HEAD
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          node --version
+          node -e "const c=require('node:crypto'),fs=require('node:fs'),cp=require('node:child_process'); for(const [f,h] of Object.entries({'qaX904ObserverWitness.cjs':'48a74f423ac700935a6d37090d82eb60bf28325e375c39b60beb7823c3d05cd5','qaX904ObserverWitness.test.cjs':'517095820ed4ea922ba49d7640cdfc0cd287d7f3779761dc1d6849e55c52c595'})){const p='artifacts/api-server/src/devQa/x904Mapping/'+f,b=cp.execFileSync('git',['cat-file','blob','HEAD:'+p]),digest=v=>c.createHash('sha256').update(v).digest('hex'); if(digest(b)!==h)throw Error('COMMITTED_BLOB_DRIFT '+f); fs.writeFileSync(p,b); if(digest(fs.readFileSync(p))!==h)throw Error('TESTED_FILE_DRIFT '+f); console.log(f+' SHA256 '+h);}"
+      - name: Offline signature, receipt and durable replay regression
+        run: node --test artifacts/api-server/src/devQa/x904Mapping/qaX904ObserverWitness.test.cjs
+      - name: Scope
+        shell: bash
+        run: echo 'ISOLATED_QA_ONLY — no live credentials, device, booking DB, dispatch, deployment or actual binding' >> "$GITHUB_STEP_SUMMARY"
