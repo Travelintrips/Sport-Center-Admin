@@ -222,10 +222,13 @@ $cg$;
 REVOKE ALL ON FUNCTION sport_center.cg_finance_posted_invoice(integer,integer) FROM PUBLIC,anon,authenticated;
 GRANT EXECUTE ON FUNCTION sport_center.cg_finance_posted_invoice(integer,integer) TO sport_center_app;
 
--- The projection SELECT reads only invoices already bound to a Corporate GYM finance request.
-GRANT SELECT ON sport_center.company_invoices TO sc_cg_finance_dev_v1;
-CREATE POLICY cg_ar_finance_invoice_read ON sport_center.company_invoices FOR SELECT TO sc_cg_finance_dev_v1
- USING(EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b WHERE b.invoice_id=company_invoices.id));
+-- Expose only the bound invoice fields needed for AR projection. Do not grant
+-- the bridge role direct SELECT on the shared company invoice table.
+CREATE VIEW sport_center.cg_finance_bound_invoices WITH (security_barrier=true) AS
+ SELECT i.id,i.invoice_number,i.grand_total,i.company_customer_id,b.finance_request_id,b.issued_on,b.due_on
+ FROM sport_center.company_invoices i
+ JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id=i.id;
+GRANT SELECT ON sport_center.cg_finance_bound_invoices TO sc_cg_finance_dev_v1;
 
 -- Move only the Corporate GYM AR projection into the already-created,
 -- non-inheriting finance bridge role. sport_center_app retains its pre-existing
