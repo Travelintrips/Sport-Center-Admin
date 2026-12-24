@@ -213,6 +213,36 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const ar=(await pool.query(`SELECT e.status,e.entry_status,e.total_debit::int,e.total_credit::int,sum(l.debit)::int debit,sum(l.credit)::int credit
       FROM public.accounting_entries e JOIN public.accounting_entry_lines l ON l.entry_id=e.id WHERE e.id=$1 GROUP BY e.id`,[receipt.entryId])).rows[0];
     expect(ar).toEqual({status:"posted",entry_status:"POSTED",total_debit:111000,total_credit:111000,debit:111000,credit:111000});
+    const attribution=(await pool.query(`SELECT i.company_customer_id AS customer_company,e.company_id AS posting_company,
+      count(DISTINCT l.company_id)::int AS line_companies
+      FROM sport_center.company_invoices i JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id=i.id
+      JOIN sport_center.corporate_gym_invoice_postings p USING(finance_request_id)
+      JOIN public.accounting_entries e ON e.id=p.public_entry_id
+      JOIN public.accounting_entry_lines l ON l.entry_id=e.id
+      WHERE i.id=$1 GROUP BY i.id,e.id`,[receipt.invoiceId])).rows[0];
+    expect(attribution).toEqual({customer_company:2,posting_company:1,line_companies:1});
+    expect((await pool.query("SELECT company_id FROM public.accounting_entry_lines WHERE entry_id=$1",[receipt.entryId])).rows.every((x:any)=>x.company_id===1)).toBe(true);
+    // The app role retains the legacy AR path but cannot see or mutate Corporate GYM rows.
+    const appAr=await appPool.query(`SELECT
+      count(*) FILTER(WHERE invoice_number='QA-BIZPORTAL-LEGACY')::int AS legacy_rows,
+      count(*) FILTER(WHERE sc_corporate_invoice_id IS NOT NULL)::int AS corporate_rows
+      FROM public.ar_subledger`);
+    expect(appAr.rows[0]).toEqual({legacy_rows:1,corporate_rows:0});
+    const arPolicy=(await pool.query(`SELECT policyname,roles::text FROM pg_policies
+      WHERE schemaname='public' AND tablename='ar_subledger' AND policyname LIKE 'cg_ar_%' ORDER BY policyname`)).rows;
+    expect(arPolicy).toEqual([
+      {policyname:"cg_ar_app_legacy_scope",roles:"{sport_center_app}"},
+      {policyname:"cg_ar_insert",roles:"{sc_cg_finance_dev_v1}"},
+      {policyname:"cg_ar_scope",roles:"{sc_cg_finance_dev_v1}"},
+      {policyname:"cg_ar_select",roles:"{sc_cg_finance_dev_v1}"},
+      {policyname:"cg_ar_update",roles:"{sc_cg_finance_dev_v1}"}
+    ]);
+    // Reversal is deliberately unavailable: immutable source and journal fail closed.
+    await expect(pool.query("DELETE FROM public.ar_subledger WHERE sc_corporate_invoice_id=$1",[receipt.invoiceId])).rejects.toMatchObject({code:"23514"});
+    await expect(pool.query("UPDATE public.accounting_entries SET description=description||' QA-UNSAFE' WHERE id=$1",[receipt.entryId])).rejects.toMatchObject({code:"23514"});
+    expect((await pool.query("SELECT is_voided,is_reversed,void_entry_id FROM public.accounting_entries WHERE id=$1",[receipt.entryId])).rows[0])
+      .toEqual({is_voided:false,is_reversed:false,void_entry_id:null});
+
     expect((await pool.query("SELECT count(*)::int n,sum(tax_amount)::int tax FROM public.gl_tax_lines")).rows[0]).toEqual({n:1,tax:11000});
     expect((await pool.query("SELECT count(*)::int n,sum(tax_amount)::int tax FROM sport_center.tax_transactions")).rows[0]).toEqual({n:1,tax:11000});
     await expect(appPool.query("UPDATE sport_center.company_invoices SET paid_amount=1 WHERE id=$1",[receipt.invoiceId])).rejects.toMatchObject({code:"23514"});
@@ -231,7 +261,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const day=String((await pool.query("SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day")).rows[0].day);
     const month=day.slice(0,7),start=month+"-01";
     const finish=new Date(Date.UTC(Number(day.slice(0,4)),Number(day.slice(5,7)),0)).toISOString().slice(0,10);
-    await pool.query("INSERT INTO sport_center.users(id,name,company_name,role,account_status,account_type,payment_terms_days,allow_monthly_billing,monthly_credit_limit) VALUES(5,'QA Company 2','PT QA 2','customer','active','company',30,true,3000000)");
+    await pool.query("INSERT INTO sport_center.users(id,name,company_name,role,account_status,account_type,payment_terms_days,allow_monthly_billing,monthly_credit_limit) VALUES(5,'Diva Servis','PT Diva Servis','customer','active','company',30,true,3000000)");
     await pool.query("INSERT INTO sport_center.sport_memberships VALUES(20,'QA CORPORATE OLD'),(21,'QA CORPORATE NEW')");
     await pool.query("INSERT INTO sport_center.gym_x904_member_mapping(membership_id,status,device_serial,user_pin) VALUES(20,'verified','TDBD234200545','801'),(21,'verified','TDBD234200545','802')");
     await pool.query("INSERT INTO sport_center.gym_x904_lan_users(device_serial,user_pin,device_uid,display_name,device_role) VALUES('TDBD234200545','801',801,'QA CORPORATE OLD',0),('TDBD234200545','802',802,'QA CORPORATE NEW',0)");
@@ -261,6 +291,16 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect(review.status).toBe(200);
     const invoice=await request(app).post(endpoint+"/issue").set("Authorization",admin).send({reviewRevision:review.body.reviewRevision});
     expect(invoice.status).toBe(201);
+    const divaLedger=(await pool.query(`SELECT i.company_customer_id,e.company_id AS posting_company,
+      count(DISTINCT l.company_id)::int AS line_companies
+      FROM sport_center.company_invoices i JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id=i.id
+      JOIN sport_center.corporate_gym_invoice_postings p USING(finance_request_id)
+      JOIN public.accounting_entries e ON e.id=p.public_entry_id
+      JOIN public.accounting_entry_lines l ON l.entry_id=e.id
+      WHERE i.id=$1 GROUP BY i.id,e.id`,[invoice.body.invoiceId])).rows[0];
+    expect(divaLedger).toEqual({company_customer_id:5,posting_company:1,line_companies:1});
+    expect((await pool.query("SELECT count(*)::int AS n FROM public.accounting_entries WHERE company_id=5 AND source_id=$1",[invoice.body.invoiceId])).rows[0].n).toBe(0);
+
     const access=(rid:number)=>request(app).post(base+"/roster/"+rid+"/access-review").set("Authorization",admin);
     let first=await access(oldId);expect({status:first.status,body:first.body}).toMatchObject({status:200});expect(first.body).toMatchObject({status:"awaiting_ack",targetGroup:1,eligibility:"eligible_top"});
     expect((await access(oldId)).body.commandId).toBe(first.body.commandId);
