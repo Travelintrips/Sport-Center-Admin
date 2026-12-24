@@ -225,9 +225,10 @@ GRANT EXECUTE ON FUNCTION sport_center.cg_finance_posted_invoice(integer,integer
 -- Expose only the bound invoice fields needed for AR projection. Do not grant
 -- the bridge role direct SELECT on the shared company invoice table.
 CREATE VIEW sport_center.cg_finance_bound_invoices WITH (security_barrier=true) AS
- SELECT i.id,i.invoice_number,i.grand_total,i.company_customer_id,b.finance_request_id,b.issued_on,b.due_on
+ SELECT i.id,i.invoice_number,i.grand_total,i.company_customer_id,b.finance_request_id,b.issued_on,b.due_on,f.contract_id
  FROM sport_center.company_invoices i
- JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id=i.id;
+ JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id=i.id
+ JOIN sport_center.corporate_gym_finance_requests f ON f.id=b.finance_request_id;
 GRANT SELECT ON sport_center.cg_finance_bound_invoices TO sc_cg_finance_dev_v1;
 
 -- Move only the Corporate GYM AR projection into the already-created,

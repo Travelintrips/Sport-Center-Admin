@@ -636,6 +636,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect(await ar()).toMatchObject({status:"PAID",gross_amount:111000,paid_amount:111000,outstanding_amount:0});
     expect(await readCorporateGymInvoiceDocument(info.invoice_id)).toMatchObject({cash:101000,withheld:10000,cashRemaining:0,grossRemaining:0,status:"paid"});
     const finalAging=await request(app).get(root+"/"+info.contract_id+"/ar-aging").set("Authorization",admin);
+    expect(finalAging.status).toBe(200);
     expect(finalAging.body.totals).toMatchObject({gross:"111000",bankCash:"101000",withholding:"10000",outstanding:"0"});
     expect((await request(app).get(proofPath).set("Authorization",admin)).body.allocated).toBe(true);
     expect((await pool.query("SELECT count(*)::int n FROM sport_center.corporate_gym_withholding_allocations WHERE finance_request_id=$1",[info.id])).rows[0].n).toBe(1);
@@ -667,7 +668,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     try{
       const ar=(await login.query("SELECT invoice_id,gross_amount::int,paid_amount::int,outstanding_amount::int,ar_balance::int,cash_paid::int,withheld::int,verified FROM public.cg_corporate_ar_aging_dev")).rows;
       expect(ar.length).toBeGreaterThan(0);expect(ar.every(r=>r.verified&&r.ar_balance===r.outstanding_amount&&r.cash_paid+r.withheld===r.paid_amount)).toBe(true);
-      expect(ar.some(r=>r.gross_amount===111000&&r.withheld===10000&&r.cash_paid===101000&&r.outstanding_amount===0),JSON.stringify(ar)).toBe(true);
+      expect(ar).toContainEqual(expect.objectContaining({gross_amount:111000,withheld:10000,cash_paid:101000,outstanding_amount:0}));
       expect((await login.query("SELECT count(*)::int n FROM public.cg_corporate_gl_dev WHERE source='bank_reconciliation'")).rows[0].n).toBeGreaterThan(0);
       await expect(other.query("SELECT * FROM public.cg_corporate_ar_aging_dev")).rejects.toMatchObject({code:"42501"});
       expect((await unapproved.query("SELECT sport_center.cg_finance_runtime_allowed() AS allowed")).rows[0].allowed).toBe(false);
