@@ -590,7 +590,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     const ar=async()=> (await pool.query("SELECT company_id,invoice_id,customer_id,sc_corporate_invoice_id,sc_corporate_customer_id,status,gross_amount::int,paid_amount::int,outstanding_amount::int FROM public.ar_subledger WHERE sc_corporate_invoice_id=$1",[info.invoice_id])).rows[0];
     expect(await ar()).toMatchObject({company_id:1,invoice_id:null,customer_id:null,sc_corporate_invoice_id:info.invoice_id,status:"OPEN",gross_amount:111000,paid_amount:0,outstanding_amount:111000});
     expect((await appPool.query("SELECT count(*)::int n FROM public.ar_subledger WHERE notes='sport_center:corporate-gym:v1'")).rows[0].n).toBe(0);
-    await expect(appPool.query("UPDATE public.ar_subledger SET paid_amount=1,outstanding_amount=gross_amount-1,status='PARTIAL' WHERE sc_corporate_invoice_id=$1",[info.invoice_id])).rejects.toMatchObject({code:"23514"});
+    expect((await appPool.query("UPDATE public.ar_subledger SET paid_amount=1,outstanding_amount=gross_amount-1,status='PARTIAL' WHERE sc_corporate_invoice_id=$1",[info.invoice_id])).rowCount).toBe(0);
     const day=(await pool.query("SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day")).rows[0].day;
     const ep=root+"/"+info.contract_id+"/finance-request/"+info.id;
     const seed=async(key:string,n:number)=>{
@@ -667,7 +667,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     try{
       const ar=(await login.query("SELECT invoice_id,gross_amount::int,paid_amount::int,outstanding_amount::int,ar_balance::int,cash_paid::int,withheld::int,verified FROM public.cg_corporate_ar_aging_dev")).rows;
       expect(ar.length).toBeGreaterThan(0);expect(ar.every(r=>r.verified&&r.ar_balance===r.outstanding_amount&&r.cash_paid+r.withheld===r.paid_amount)).toBe(true);
-      expect(ar.some(r=>r.gross_amount===111000&&r.withheld===10000&&r.cash_paid===101000&&r.outstanding_amount===0)).toBe(true);
+      expect(ar.some(r=>r.gross_amount===111000&&r.withheld===10000&&r.cash_paid===101000&&r.outstanding_amount===0),JSON.stringify(ar)).toBe(true);
       expect((await login.query("SELECT count(*)::int n FROM public.cg_corporate_gl_dev WHERE source='bank_reconciliation'")).rows[0].n).toBeGreaterThan(0);
       await expect(other.query("SELECT * FROM public.cg_corporate_ar_aging_dev")).rejects.toMatchObject({code:"42501"});
       expect((await unapproved.query("SELECT sport_center.cg_finance_runtime_allowed() AS allowed")).rows[0].allowed).toBe(false);
