@@ -12,24 +12,24 @@ CREATE UNIQUE INDEX cg_ar_one_per_invoice ON public.ar_subledger(sc_corporate_in
 CREATE UNIQUE INDEX cg_ar_one_per_gl ON public.ar_subledger(gl_entry_id) WHERE sc_corporate_invoice_id IS NOT NULL;
 ALTER TABLE public.ar_subledger ENABLE ROW LEVEL SECURITY;
 -- Restrictive scope remains effective even if another permissive policy is added.
-CREATE POLICY cg_ar_scope ON public.ar_subledger AS RESTRICTIVE FOR ALL TO sport_center_app
+CREATE POLICY cg_ar_scope ON public.ar_subledger AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1
  USING(company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1')
  WITH CHECK(company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1');
-CREATE POLICY cg_ar_select ON public.ar_subledger FOR SELECT TO sport_center_app USING(
+CREATE POLICY cg_ar_select ON public.ar_subledger FOR SELECT TO sc_cg_finance_dev_v1 USING(
  company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1');
-CREATE POLICY cg_ar_insert ON public.ar_subledger FOR INSERT TO sport_center_app WITH CHECK(
+CREATE POLICY cg_ar_insert ON public.ar_subledger FOR INSERT TO sc_cg_finance_dev_v1 WITH CHECK(
  company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1'
  AND EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b JOIN sport_center.corporate_gym_invoice_postings p USING(finance_request_id)
  WHERE b.invoice_id=ar_subledger.sc_corporate_invoice_id AND p.public_entry_id=ar_subledger.gl_entry_id));
-CREATE POLICY cg_ar_update ON public.ar_subledger FOR UPDATE TO sport_center_app
+CREATE POLICY cg_ar_update ON public.ar_subledger FOR UPDATE TO sc_cg_finance_dev_v1
  USING(company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1')
  WITH CHECK(company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1');
-GRANT SELECT ON public.ar_subledger TO sport_center_app;
+GRANT SELECT ON public.ar_subledger TO sc_cg_finance_dev_v1;
 GRANT INSERT(company_id,invoice_id,customer_id,invoice_number,invoice_date,due_date,currency,gross_amount,
  outstanding_amount,paid_amount,status,gl_entry_id,period,notes,sc_corporate_invoice_id,sc_corporate_customer_id)
- ON public.ar_subledger TO sport_center_app;
-GRANT UPDATE(outstanding_amount,paid_amount,status,updated_at) ON public.ar_subledger TO sport_center_app;
-GRANT USAGE ON SEQUENCE public.ar_subledger_id_seq TO sport_center_app;
+ ON public.ar_subledger TO sc_cg_finance_dev_v1;
+GRANT UPDATE(outstanding_amount,paid_amount,status,updated_at) ON public.ar_subledger TO sc_cg_finance_dev_v1;
+GRANT USAGE ON SEQUENCE public.ar_subledger_id_seq TO sc_cg_finance_dev_v1;
 
 -- Read-only evidence, callable only inside the integrity guards. No public RPC.
 CREATE FUNCTION sport_center.cg_ar_expected(p_invoice integer)
