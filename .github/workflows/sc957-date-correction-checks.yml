@@ -1,0 +1,74 @@
+name: SC957 payment date correction isolated checks
+
+on:
+  pull_request:
+    paths:
+      - "artifacts/api-server/src/lib/paymentDateCorrectionPolicy*"
+      - "artifacts/api-server/src/routes/bookings.ts"
+      - "artifacts/api-server/src/routes/__tests__/adminMultiFacility.realPg.test.ts"
+      - ".github/workflows/sc957-date-correction-checks.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  policy-typecheck:
+    name: Synthetic policy tests and API typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NODE_ENV: test
+      APP_ENV: development
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Policy tests with synthetic inputs only
+        run: NODE_OPTIONS=--experimental-vm-modules pnpm --filter @workspace/api-server exec jest --runInBand --runTestsByPath src/lib/paymentDateCorrectionPolicy.test.ts
+      - name: Typecheck API and workspace libraries
+        run: pnpm --filter @workspace/api-server run typecheck
+
+  actual-http-isolated-db:
+    name: Locked payment dates through HTTP on disposable PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: admin_multi_ci_only
+          POSTGRES_DB: multifacility_checkout_isolated
+        ports:
+          - 55444:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d multifacility_checkout_isolated"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Actual PATCH for locked and unallocated synthetic receipts
+        env:
+          NODE_ENV: test
+          SESSION_SECRET: isolated-admin-multifacility-ci-not-a-production-secret
+          SUPABASE_DATABASE_URL_DEV: postgresql://postgres:admin_multi_ci_only@127.0.0.1:55444/multifacility_checkout_isolated
+          ADMIN_MULTIFACILITY_ISOLATED_PG_URL: postgresql://postgres:admin_multi_ci_only@127.0.0.1:55444/multifacility_checkout_isolated
+        run: >-
+          pnpm --filter @workspace/api-server exec node --experimental-vm-modules
+          ./node_modules/jest/bin/jest.js --runInBand
+          src/routes/__tests__/adminMultiFacility.realPg.test.ts
+          --testNamePattern="SC957|payment-date filter ignores"

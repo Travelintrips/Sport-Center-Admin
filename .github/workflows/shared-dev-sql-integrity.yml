@@ -9,9 +9,12 @@ on:
       - '.gitattributes'
       - '.github/workflows/sport-center-dev-post-merge.yml'
       - '.github/workflows/shared-dev-sql-integrity.yml'
+      - 'scripts/parity/sc958-official-gate.mjs'
+      - 'scripts/parity/sc958-official-gate.test.mjs'
 
 permissions:
   contents: read
+  issues: read
 
 jobs:
   inspect-shared-dev:
@@ -37,6 +40,27 @@ jobs:
       - name: Verify strict parity and shared-DEV integrity tests
         run: pnpm --filter @workspace/scripts run parity:dev:test
       - name: Inspect current DEV in a read-only snapshot
+        id: sc958_shared_dev_sql_integrity
         env:
           SUPABASE_DATABASE_URL_DEV: ${{ secrets.SUPABASE_DATABASE_URL_DEV }}
-        run: pnpm --filter @workspace/scripts run shared-dev:integrity:verify
+          SC958_APPROVED_HEAD: ${{ vars.SC958_DELEGATED_CI_APPROVED_HEAD }}
+          SC958_APPROVED_BASE: ${{ vars.SC958_DELEGATED_CI_APPROVED_BASE }}
+          SC958_RECEIPT_READER_TOKEN: ${{ github.token }}
+        # Direct live command remains mandatory unless an approved, fresh live gate proof is verified.
+        # Original: pnpm --filter @workspace/scripts run shared-dev:integrity:verify
+        run: node scripts/parity/sc958-official-gate.mjs shared-dev-sql-integrity prepare
+      - name: Publish sanitized challenge shared-dev-sql-integrity
+        if: steps.sc958_shared_dev_sql_integrity.outputs.delegated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc958-challenge-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-shared-dev-sql-integrity
+          path: ${{ runner.temp }}/sc958-shared-dev-sql-integrity.challenge
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify signed evidence shared-dev-sql-integrity
+        if: steps.sc958_shared_dev_sql_integrity.outputs.delegated == 'true'
+        env:
+          SC958_APPROVED_HEAD: ${{ vars.SC958_DELEGATED_CI_APPROVED_HEAD }}
+          SC958_APPROVED_BASE: ${{ vars.SC958_DELEGATED_CI_APPROVED_BASE }}
+          SC958_RECEIPT_READER_TOKEN: ${{ github.token }}
+        run: node scripts/parity/sc958-official-gate.mjs shared-dev-sql-integrity verify

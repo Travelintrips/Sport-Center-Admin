@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/admin-booking-dev-readonly-smoke.yml'
+      - 'scripts/parity/sc958-official-gate.mjs'
+      - 'scripts/parity/sc958-official-gate.test.mjs'
       - 'artifacts/api-server/src/routes/__tests__/adminBookingDevReadonlySmoke.test.ts'
       - 'artifacts/api-server/src/routes/bookings.ts'
       - 'artifacts/api-server/src/routes/waBookingsAdmin.ts'
@@ -12,12 +14,13 @@ on:
 
 permissions:
   contents: read
+  issues: read
 
 jobs:
   dev-auth-get:
     name: Validate DEV admin_booking API access (read-only)
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 30
     env:
       NODE_ENV: test
       NODE_OPTIONS: --experimental-vm-modules
@@ -60,4 +63,26 @@ jobs:
           curl --fail --silent --show-error --output /dev/null --connect-timeout 8 --max-time 20 https://dev.cstlogistic.co.id/
           echo "PUBLIC_SC_DEV_HTTPS_GATE_PASS"
       - name: Exercise authenticated Admin Lapangan GET using read-only PostgreSQL
-        run: pnpm --filter @workspace/api-server exec jest --runInBand src/routes/__tests__/adminBookingDevReadonlySmoke.test.ts
+        id: sc958_admin_booking_dev_readonly_smoke
+        env:
+          SC958_APPROVED_HEAD: ${{ vars.SC958_DELEGATED_CI_APPROVED_HEAD }}
+          SC958_APPROVED_BASE: ${{ vars.SC958_DELEGATED_CI_APPROVED_BASE }}
+          SC958_RECEIPT_READER_TOKEN: ${{ github.token }}
+        # Direct live command remains mandatory unless an approved, fresh live gate proof is verified.
+        # Original: pnpm --filter @workspace/api-server exec jest --runInBand src/routes/__tests__/adminBookingDevReadonlySmoke.test.ts
+        run: node scripts/parity/sc958-official-gate.mjs admin-booking-dev-readonly-smoke prepare
+      - name: Publish sanitized challenge admin-booking-dev-readonly-smoke
+        if: steps.sc958_admin_booking_dev_readonly_smoke.outputs.delegated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc958-challenge-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-admin-booking-dev-readonly-smoke
+          path: ${{ runner.temp }}/sc958-admin-booking-dev-readonly-smoke.challenge
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify signed evidence admin-booking-dev-readonly-smoke
+        if: steps.sc958_admin_booking_dev_readonly_smoke.outputs.delegated == 'true'
+        env:
+          SC958_APPROVED_HEAD: ${{ vars.SC958_DELEGATED_CI_APPROVED_HEAD }}
+          SC958_APPROVED_BASE: ${{ vars.SC958_DELEGATED_CI_APPROVED_BASE }}
+          SC958_RECEIPT_READER_TOKEN: ${{ github.token }}
+        run: node scripts/parity/sc958-official-gate.mjs admin-booking-dev-readonly-smoke verify

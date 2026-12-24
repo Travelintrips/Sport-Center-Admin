@@ -1,0 +1,53 @@
+name: SC958 isolated least-privilege preview projection
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/sc958-readonly-projection.yml"
+      - "artifacts/api-server/src/devStaging.ts"
+      - "artifacts/api-server/src/lib/devReadOnlyPreview.ts"
+      - "artifacts/api-server/src/lib/devReadOnlyProjectionApp.ts"
+      - "artifacts/api-server/src/lib/devReadOnlyProjection.realPg.test.ts"
+permissions:
+  contents: read
+jobs:
+  projection:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sc958_projection_isolated
+        ports:
+          - 127.0.0.1:55446:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d sc958_projection_isolated"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @workspace/api-server exec playwright install --with-deps chromium
+      - name: Actual restricted role, auth, browser and Jakarta-date projection
+        working-directory: artifacts/api-server
+        run: >-
+          env -i PATH="$PATH" HOME="$HOME"
+          NODE_ENV=test APP_ENV=development WA_DRY_RUN=true DB_POOL_MAX=1
+          SC958_PROJECTION_ISOLATED=true SESSION_SECRET=sc958-projection-disposable-only
+          PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=15000"
+          SUPABASE_DATABASE_URL_DEV=postgresql://sc_booking_dev_readonly_958@127.0.0.1:55446/sc958_projection_isolated
+          node --experimental-vm-modules ./node_modules/jest/bin/jest.js --runInBand src/lib/devReadOnlyProjection.realPg.test.ts
+      - name: Build actual candidate launcher (no runtime credentials)
+        run: >-
+          env -i PATH="$PATH" HOME="$HOME"
+          pnpm --filter @workspace/api-server exec node build.mjs --dev-staging
+      - run: test -s artifacts/api-server/dev-staging-dist/devStaging.mjs
