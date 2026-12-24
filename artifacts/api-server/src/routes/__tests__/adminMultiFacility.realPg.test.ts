@@ -870,6 +870,70 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
     }
   },20000);
 
+  test.each(["draft", "calculated", "bank_mutation_id", "canonical_bank_mutation_id"])(
+    "SC957: standalone reconciliation-sync rejects protected evidence %s without writes",
+    async (protection) => {
+      const member = await seedMembershipDateReceipt("2026-11-01", "2026-12-01", "2026-11-03");
+      const booking = await seedMembershipDateBooking(member.id, "ISOLATED-RESYNC-" + protection);
+      const payment = await seedMembershipDateMirror(booking.id, member.id, "2026-11-03", "fixture-resync-" + protection);
+      const mutation = (await pool.query(`INSERT INTO sport_center.bank_mutations
+        (company_id,bank_account_id,transaction_date,description,credit_amount,debit_amount,amount,direction,mutation_key,status,matched_payment_id,matched_order_id)
+        VALUES (1,'fixture-bank','2026-11-07','SYNTHETIC RESYNC',300000,0,300000,'IN',$1,'unmatched',$2,$3) RETURNING id`,
+        ["SC-PAY-" + payment.id, payment.id, booking.id])).rows[0];
+      await pool.query(`INSERT INTO sport_center.bank_reconciliation_matches
+        (mutation_id,candidate_type,candidate_id,match_score,status)
+        VALUES ($1,'payment',$2,60,'candidate')`, [mutation.id, payment.id]);
+      if (protection === "draft" || protection === "calculated") {
+        const batch = (await pool.query("INSERT INTO sport_center.payment_settlement_batches(status) VALUES ($1) RETURNING id", [protection])).rows[0];
+        await pool.query("INSERT INTO sport_center.payment_settlement_items(settlement_id,payment_id,item_status) VALUES ($1,$2,'active')", [batch.id,payment.id]);
+      } else {
+        const column = protection === "bank_mutation_id" ? "bank_mutation_id" : "canonical_bank_mutation_id";
+        await pool.query(`INSERT INTO sport_center.payment_settlement_batches(status,${column}) VALUES ('draft',$1)`, [mutation.id]);
+      }
+      const snapshot = async () => ({
+        bank:(await pool.query("SELECT * FROM sport_center.bank_mutations ORDER BY id")).rows,
+        matches:(await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches ORDER BY id")).rows,
+        payments:(await pool.query("SELECT * FROM sport_center.sport_payments ORDER BY id")).rows,
+        batches:(await pool.query("SELECT * FROM sport_center.payment_settlement_batches ORDER BY id")).rows,
+        items:(await pool.query("SELECT * FROM sport_center.payment_settlement_items ORDER BY id")).rows,
+      });
+      const before = await snapshot();
+      const response = await request.post("/api/payments/" + payment.id + "/reconciliation-sync")
+        .set("Authorization", "Bearer " + rescheduleToken).send({});
+      expect(response.status).toBe(423);
+      expect(response.body.code).toBe("RECONCILIATION_LOCKED");
+      expect(await snapshot()).toEqual(before);
+    },
+  );
+
+  test("SC957: standalone reconciliation-sync matcher failure rolls back preparation and allows retry", async () => {
+    const member = await seedMembershipDateReceipt("2026-11-01", "2026-12-01", "2026-11-03");
+    const booking = await seedMembershipDateBooking(member.id, "ISOLATED-RESYNC-ATOMIC");
+    const payment = await seedMembershipDateMirror(booking.id, member.id, "2026-11-03", "fixture-resync-atomic");
+    const snapshot = async () => ({
+      bank:(await pool.query("SELECT * FROM sport_center.bank_mutations ORDER BY id")).rows,
+      matches:(await pool.query("SELECT * FROM sport_center.bank_reconciliation_matches ORDER BY id")).rows,
+      payments:(await pool.query("SELECT * FROM sport_center.sport_payments ORDER BY id")).rows,
+    });
+    const before = await snapshot();
+    const sync = () => request.post("/api/payments/" + payment.id + "/reconciliation-sync")
+      .set("Authorization", "Bearer " + rescheduleToken).send({});
+    await pool.query(`CREATE FUNCTION sport_center.qa_fail_resync_matcher() RETURNS trigger LANGUAGE plpgsql AS $qa$
+      BEGIN RAISE EXCEPTION 'ISOLATED_RESYNC_MATCHER_FAILURE'; END; $qa$;
+      CREATE TRIGGER qa_fail_resync_matcher BEFORE UPDATE ON sport_center.bank_mutations
+      FOR EACH ROW EXECUTE FUNCTION sport_center.qa_fail_resync_matcher();`);
+    try {
+      expect((await sync()).status).toBe(500);
+      expect(await snapshot()).toEqual(before);
+    } finally {
+      await pool.query("DROP TRIGGER qa_fail_resync_matcher ON sport_center.bank_mutations; DROP FUNCTION sport_center.qa_fail_resync_matcher()");
+    }
+    const response = await sync();
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ok:true,paymentId:payment.id,created:true});
+    expect((await pool.query("SELECT count(*)::int n FROM sport_center.bank_mutations WHERE mutation_key=$1", ["SC-PAY-" + payment.id])).rows[0].n).toBe(1);
+  });
+
   test("SC957: settled payment rejects date PATCH with no allocation and no date writes", async () => {
     const membership = await seedMembershipDateReceipt("2026-12-11", "2027-01-11", "2026-12-07");
     const booking = await seedMembershipDateBooking(membership.id, "ISOLATED-SC-SETTLED-DATE");
@@ -1007,7 +1071,9 @@ suite("admin two-court checkout — real HTTP and PostgreSQL", () => {
       JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace
       WHERE n.nspname='sport_center' AND t.typname='recon_candidate_type' ORDER BY e.enumsortorder`)).rows.map((row: any) => row.enumlabel);
     expect(await enumLabels()).toEqual(["payment","order","invoice","expense"]);
+    const beforeFailedSync = (await pool.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1", [mutationId])).rows;
     expect((await sync()).status).toBe(500);
+    expect((await pool.query("SELECT * FROM sport_center.bank_mutations WHERE id=$1", [mutationId])).rows).toEqual(beforeFailedSync);
     const failedAudit = (await pool.query(`SELECT "after" FROM sport_center.audit_logs
       WHERE action='PAYMENT_RECONCILIATION_RESYNC' AND entity_id=$1 ORDER BY id DESC LIMIT 1`, [f.paymentId])).rows[0];
     expect(JSON.stringify(failedAudit)).toContain("group_payment");

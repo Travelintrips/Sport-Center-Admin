@@ -68,11 +68,16 @@ describe("admin payment date correction (membership mirror and settlement bounda
     // Both callers must use the same preparation helper. Its finality check
     // must precede all bank-mutation writes, even for a stale receipt status.
     expect(sync).toContain("await db.transaction");
-    expect(sync).toContain("return preparePaymentReconciliation(tx, id)");
+    expect(sync).toContain("const prepared = await preparePaymentReconciliation(tx, id)");
+    expect(sync).toContain("await runMatching(prepared.matchingMutationIds, tx)");
+    expect(sync.indexOf("await runMatching(prepared.matchingMutationIds, tx)")).toBeGreaterThan(sync.indexOf("await preparePaymentReconciliation(tx, id)"));
+    expect(sync).toContain("return { prepared, matchingResult }");
     const guard = preparation.indexOf("FROM sport_center.payment_settlement_items i");
     expect(guard).toBeGreaterThan(-1);
     expect(preparation).toContain("i.item_status = 'active'");
-    expect(preparation).toContain("b.status IN ('posted', 'reconciled')");
+    expect(preparation).not.toContain("b.status IN ('posted', 'reconciled')");
+    expect(preparation).toContain("hasProtectedSettlementEvidence(row)");
+    expect(preparation.indexOf("hasProtectedSettlementEvidence(row)")).toBeLessThan(preparation.indexOf(".delete(bankReconciliationMatchesTable)"));
     expect(preparation).toContain("RECONCILIATION_LOCKED");
     expect(preparation.indexOf("const stableKey")).toBeGreaterThan(guard);
     expect(preparation.indexOf(".insert(bankMutationsTable)")).toBeGreaterThan(guard);

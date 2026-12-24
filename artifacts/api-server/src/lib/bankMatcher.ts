@@ -1122,7 +1122,7 @@ type MatchingOutcome = "autoMatched" | "needsReview" | "unmatched" | "duplicates
 // linkage has been cleared. An active allocation is protected even while
 // its batch is draft, so matching cannot rewrite evidence during posting.
 // Protect direct settlement bank links too, without mutating allocations.
-function hasProtectedSettlementEvidence(mutation: BankMutation) {
+export function hasProtectedSettlementEvidence(mutation: BankMutation) {
   return sql`(
     EXISTS (
       SELECT 1 FROM sport_center.payment_settlement_items i

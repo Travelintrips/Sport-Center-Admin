@@ -1265,25 +1265,40 @@ router.post("/payments/:id/reconciliation-sync", adminMiddleware, async (req, re
   }
 
   try {
-    const prepared = await db.transaction(async (tx) => {
-      return preparePaymentReconciliation(tx, id);
-    });
-
-    let matchingResult: Awaited<ReturnType<typeof runMatching>>;
-    try {
-      matchingResult = await runMatching(prepared.matchingMutationIds);
-    } catch (error) {
-      await logAudit({
-        ...getUserFromReq(req),
-        action: "PAYMENT_RECONCILIATION_RESYNC",
-        entity: "payment",
-        entityId: id,
-        before: prepared.before,
-        after: { ...prepared.after, mutationId: prepared.mutationId, matchingError: String(error) },
-        ...getClientInfo(req),
-      });
-      throw error;
-    }
+    // The candidate rewrite and scoped matching are one transaction.
+    // A protected/missing mutation or matcher failure must roll back both.
+    let attempted: Awaited<ReturnType<typeof preparePaymentReconciliation>> | undefined;
+    const { prepared, matchingResult } = await (async () => {
+      try {
+        return await db.transaction(async (tx) => {
+          const prepared = await preparePaymentReconciliation(tx, id);
+          attempted = prepared;
+          const matchingResult = await runMatching(prepared.matchingMutationIds, tx);
+          return { prepared, matchingResult };
+        });
+      } catch (error) {
+        // Failure audit is recorded only after rollback, outside the transaction.
+        if (attempted) {
+          await logAudit({
+            ...getUserFromReq(req),
+            action: "PAYMENT_RECONCILIATION_RESYNC",
+            entity: "payment",
+            entityId: id,
+            before: attempted.before,
+            after: { ...attempted.after, mutationId: attempted.mutationId, matchingError: String(error), rolledBack: true },
+            ...getClientInfo(req),
+          });
+        }
+        if (error instanceof Error && error.message === "MATCHER_FINALITY_CHANGED") {
+          throw new ReconciliationSyncError(
+            "Rekonsiliasi terkunci: bukti settlement berubah saat sinkronisasi.",
+            423,
+            "RECONCILIATION_LOCKED",
+          );
+        }
+        throw error;
+      }
+    })();
 
     const [refreshedMutation] = await db
       .select({

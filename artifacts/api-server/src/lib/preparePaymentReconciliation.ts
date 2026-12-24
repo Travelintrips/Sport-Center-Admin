@@ -1,5 +1,6 @@
 import { db, paymentsTable, bookingsTable, bankMutationsTable, bankReconciliationMatchesTable } from "@workspace/db";
 import { eq, and, sql } from "drizzle-orm";
+import { hasProtectedSettlementEvidence } from "./bankMatcher";
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -45,21 +46,18 @@ export async function preparePaymentReconciliation(tx: Transaction, id: number) 
     );
   }
 
-  // A stale payment-level settlement status must not bypass the posted
-  // batch's finality. Do not create or refresh a bank candidate for an
-  // active receipt in a posted/reconciled settlement batch.
-  const finalBatch = await tx.execute(sql`
-    SELECT b.id
+  // An active allocation is protected even in a draft or calculated batch.
+  // The standalone resync must enforce the same boundary as a date PATCH.
+  const activeAllocation = await tx.execute(sql`
+    SELECT 1
     FROM sport_center.payment_settlement_items i
-    JOIN sport_center.payment_settlement_batches b ON b.id = i.settlement_id
     WHERE i.payment_id = ${id}
       AND i.item_status = 'active'
-      AND b.status IN ('posted', 'reconciled')
     LIMIT 1
   `);
-  if (finalBatch.rows.length > 0) {
+  if (activeAllocation.rows.length > 0) {
     throw new ReconciliationSyncError(
-      "Rekonsiliasi terkunci: pembayaran sudah termasuk batch settlement yang diposting atau direkonsiliasi. Gunakan prosedur koreksi settlement resmi.",
+      "Rekonsiliasi terkunci: pembayaran sudah memiliki alokasi settlement aktif. Gunakan prosedur koreksi settlement resmi.",
       423,
       "RECONCILIATION_LOCKED",
     );
@@ -86,6 +84,7 @@ export async function preparePaymentReconciliation(tx: Transaction, id: number) 
       ["matched", "approved", "rejected"].includes(linked.status) ||
       linked.accountingPosted ||
       linked.journalId != null ||
+      linked.approvedAt != null ||
       approvedLinkedMatch
     ) {
       throw new ReconciliationSyncError(
@@ -144,10 +143,24 @@ export async function preparePaymentReconciliation(tx: Transaction, id: number) 
       ["matched", "approved", "rejected"].includes(existing.status) ||
       existing.accountingPosted ||
       existing.journalId != null ||
+      existing.approvedAt != null ||
       approvedMatch
     ) {
       throw new ReconciliationSyncError(
         "Rekonsiliasi terkunci: mutation bank sudah final/approved atau posting jurnal sudah dibuat. Posting final tidak boleh diubah diam-diam.",
+        423,
+        "RECONCILIATION_LOCKED",
+      );
+    }
+  }
+
+  // Evaluate the same bank/settlement links as the matcher using the original
+  // locked rows; do not erase protected legacy links before testing them.
+  for (const row of new Map([...linkedRows, ...candidateRows].map(row => [row.id, row])).values()) {
+    const [evidence] = (await tx.execute(sql`SELECT ${hasProtectedSettlementEvidence(row)} AS protected`)).rows;
+    if (evidence?.protected !== false) {
+      throw new ReconciliationSyncError(
+        "Rekonsiliasi terkunci: bukti bank terkait dengan settlement aktif.",
         423,
         "RECONCILIATION_LOCKED",
       );
