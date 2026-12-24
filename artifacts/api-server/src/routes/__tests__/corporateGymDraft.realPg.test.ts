@@ -228,6 +228,19 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
       count(*) FILTER(WHERE sc_corporate_invoice_id IS NOT NULL)::int AS corporate_rows
       FROM public.ar_subledger`);
     expect(appAr.rows[0]).toEqual({legacy_rows:1,corporate_rows:0});
+    expect((await pool.query(`SELECT has_table_privilege('sc_cg_finance_dev_v1','sport_center.company_invoices','SELECT') AS direct_invoice_read,
+      has_table_privilege('sc_cg_finance_dev_v1','sport_center.cg_finance_bound_invoices','SELECT') AS bound_view_read`)).rows[0])
+      .toEqual({direct_invoice_read:false,bound_view_read:true});
+    const financeClient=await pool.connect();
+    try {
+      await financeClient.query("BEGIN");
+      await financeClient.query("SET LOCAL ROLE sc_cg_finance_dev_v1");
+      const bound=(await financeClient.query("SELECT count(*)::int AS n FROM sport_center.cg_finance_bound_invoices")).rows[0];
+      expect(bound.n).toBe(1);
+      await expect(financeClient.query("SELECT count(*) FROM sport_center.company_invoices")).rejects.toMatchObject({code:"42501"});
+      await financeClient.query("ROLLBACK");
+    } finally { financeClient.release(); }
+
     const arPolicy=(await pool.query(`SELECT policyname,roles::text FROM pg_policies
       WHERE schemaname='public' AND tablename='ar_subledger' AND policyname LIKE 'cg_ar_%' ORDER BY policyname`)).rows;
     expect(arPolicy).toEqual([
