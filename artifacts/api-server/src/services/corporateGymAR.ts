@@ -10,7 +10,7 @@ export async function syncCorporateGymAR(tx:IssueTx,invoiceId:number){
  SELECT 1,NULL,NULL,i.invoice_number,b.issued_on,b.due_on,'IDR',i.grand_total,i.grand_total-cash.total-wh.total,cash.total+wh.total,
   CASE WHEN cash.total+wh.total=i.grand_total THEN 'PAID' WHEN cash.total+wh.total>0 THEN 'PARTIAL' ELSE 'OPEN' END,p.public_entry_id,
   to_char(b.issued_on,'YYYY-MM'),'sport_center:corporate-gym:v1',i.id,i.company_customer_id
- FROM sport_center.corporate_gym_invoice_bindings b JOIN sport_center.company_invoices i ON i.id=b.invoice_id
+ FROM sport_center.corporate_gym_invoice_bindings b JOIN sport_center.cg_finance_bound_invoices i ON i.id=b.invoice_id
  JOIN sport_center.corporate_gym_invoice_postings p USING(finance_request_id)
  JOIN LATERAL(SELECT COALESCE(sum(s.settled_amount),0) AS total FROM sport_center.corporate_gym_settlements s WHERE s.finance_request_id=b.finance_request_id) cash ON true
  JOIN LATERAL(SELECT COALESCE(sum(w.amount),0) AS total FROM sport_center.corporate_gym_withholding_allocations w WHERE w.finance_request_id=b.finance_request_id) wh ON true
