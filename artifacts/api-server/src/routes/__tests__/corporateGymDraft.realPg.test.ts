@@ -589,7 +589,7 @@ suite("corporate GYM draft real HTTP / disposable PostgreSQL",()=>{
     expect(info).toBeDefined();
     const ar=async()=> (await pool.query("SELECT company_id,invoice_id,customer_id,sc_corporate_invoice_id,sc_corporate_customer_id,status,gross_amount::int,paid_amount::int,outstanding_amount::int FROM public.ar_subledger WHERE sc_corporate_invoice_id=$1",[info.invoice_id])).rows[0];
     expect(await ar()).toMatchObject({company_id:1,invoice_id:null,customer_id:null,sc_corporate_invoice_id:info.invoice_id,status:"OPEN",gross_amount:111000,paid_amount:0,outstanding_amount:111000});
-    expect((await appPool.query("SELECT count(*)::int n FROM public.ar_subledger WHERE invoice_id=1")).rows[0].n).toBe(0);
+    expect((await appPool.query("SELECT count(*)::int n FROM public.ar_subledger WHERE notes='sport_center:corporate-gym:v1'")).rows[0].n).toBe(0);
     await expect(appPool.query("UPDATE public.ar_subledger SET paid_amount=1,outstanding_amount=gross_amount-1,status='PARTIAL' WHERE sc_corporate_invoice_id=$1",[info.invoice_id])).rejects.toMatchObject({code:"23514"});
     const day=(await pool.query("SELECT (NOW() AT TIME ZONE 'Asia/Jakarta')::date::text AS day")).rows[0].day;
     const ep=root+"/"+info.contract_id+"/finance-request/"+info.id;
