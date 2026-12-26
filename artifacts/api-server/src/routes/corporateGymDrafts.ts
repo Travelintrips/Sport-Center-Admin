@@ -259,7 +259,7 @@ router.get(root+"/:id/credit",async(req,res)=>{
         b.invoice_id,i.invoice_number,b.issued_on::text,b.due_on::text,i.grand_total::text,i.net_amount::text,i.pph_amount::text,p.public_entry_id,i.invoice_status::text AS payment_status,i.remaining_amount::text,st.mutation_id AS settlement_mutation_id
         FROM sport_center.corporate_gym_finance_requests f LEFT JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id
         LEFT JOIN sport_center.company_invoices i ON i.id=b.invoice_id LEFT JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=f.id
-        LEFT JOIN LATERAL (SELECT mutation_id FROM sport_center.corporate_gym_settlements WHERE finance_request_id=f.id ORDER BY created_at DESC,mutation_id DESC LIMIT 1) st ON true
+        LEFT JOIN LATERAL (SELECT mutation_id FROM sport_center.corporate_gym_settlements WHERE finance_request_id=i.finance_request_id ORDER BY created_at DESC,mutation_id DESC LIMIT 1) st ON true
         WHERE f.contract_id=${id} ORDER BY f.id`);
       const replacements=await tx.execute(sql`SELECT id,old_roster_id,new_employee_code,new_employee_name,
         new_membership_id,desired_effective_date::text,CASE WHEN EXISTS(SELECT 1 FROM sport_center.corporate_gym_replacement_completions x WHERE x.replacement_id=corporate_gym_replacement_requests.id) THEN 'completed' ELSE 'pending_access_review' END AS status
@@ -424,8 +424,8 @@ router.get(root+"/:id/ar-aging",async(req,res)=>{
    JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=i.finance_request_id
    CROSS JOIN clock
    LEFT JOIN public.ar_subledger a ON a.sc_corporate_invoice_id=b.invoice_id AND a.company_id=1 AND a.notes='sport_center:corporate-gym:v1'
-   LEFT JOIN LATERAL(SELECT sum(settled_amount) AS amount FROM sport_center.corporate_gym_settlements WHERE finance_request_id=f.id) cash ON true
-   LEFT JOIN LATERAL(SELECT sum(amount) AS amount FROM sport_center.corporate_gym_withholding_allocations WHERE finance_request_id=f.id) wh ON true
+   LEFT JOIN LATERAL(SELECT sum(settled_amount) AS amount FROM sport_center.corporate_gym_settlements WHERE finance_request_id=i.finance_request_id) cash ON true
+   LEFT JOIN LATERAL(SELECT sum(amount) AS amount FROM sport_center.corporate_gym_withholding_allocations WHERE finance_request_id=i.finance_request_id) wh ON true
    WHERE i.contract_id=${id})
    SELECT (SELECT day::text FROM clock) AS as_of,
     COALESCE(jsonb_agg(jsonb_build_object('invoiceId',invoice_id,'invoiceNumber',invoice_number,'issueDate',issued_on::text,'dueDate',due_on::text,
