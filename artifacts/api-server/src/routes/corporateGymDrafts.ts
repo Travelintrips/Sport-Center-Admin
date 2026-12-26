@@ -259,7 +259,7 @@ router.get(root+"/:id/credit",async(req,res)=>{
         b.invoice_id,i.invoice_number,b.issued_on::text,b.due_on::text,i.grand_total::text,i.net_amount::text,i.pph_amount::text,p.public_entry_id,i.invoice_status::text AS payment_status,i.remaining_amount::text,st.mutation_id AS settlement_mutation_id
         FROM sport_center.corporate_gym_finance_requests f LEFT JOIN sport_center.corporate_gym_invoice_bindings b ON b.finance_request_id=f.id
         LEFT JOIN sport_center.company_invoices i ON i.id=b.invoice_id LEFT JOIN sport_center.corporate_gym_invoice_postings p ON p.finance_request_id=f.id
-        LEFT JOIN LATERAL (SELECT mutation_id FROM sport_center.corporate_gym_settlements WHERE finance_request_id=i.finance_request_id ORDER BY created_at DESC,mutation_id DESC LIMIT 1) st ON true
+        LEFT JOIN LATERAL (SELECT mutation_id FROM sport_center.corporate_gym_settlements WHERE finance_request_id=b.finance_request_id ORDER BY created_at DESC,mutation_id DESC LIMIT 1) st ON true
         WHERE f.contract_id=${id} ORDER BY f.id`);
       const replacements=await tx.execute(sql`SELECT id,old_roster_id,new_employee_code,new_employee_name,
         new_membership_id,desired_effective_date::text,CASE WHEN EXISTS(SELECT 1 FROM sport_center.corporate_gym_replacement_completions x WHERE x.replacement_id=corporate_gym_replacement_requests.id) THEN 'completed' ELSE 'pending_access_review' END AS status
