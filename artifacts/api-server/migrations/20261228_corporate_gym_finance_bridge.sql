@@ -221,4 +221,43 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,sport_center AS 
 $cg$;
 REVOKE ALL ON FUNCTION sport_center.cg_finance_posted_invoice(integer,integer) FROM PUBLIC,anon,authenticated;
 GRANT EXECUTE ON FUNCTION sport_center.cg_finance_posted_invoice(integer,integer) TO sport_center_app;
+
+-- Expose only the bound invoice fields needed for AR projection. Do not grant
+-- the bridge role direct SELECT on the shared company invoice table.
+CREATE VIEW sport_center.cg_finance_bound_invoices WITH (security_barrier=true) AS
+ SELECT i.id,i.invoice_number,i.grand_total,i.company_customer_id,b.finance_request_id,b.issued_on,b.due_on,f.contract_id
+ FROM sport_center.company_invoices i
+ JOIN sport_center.corporate_gym_invoice_bindings b ON b.invoice_id=i.id
+ JOIN sport_center.corporate_gym_finance_requests f ON f.id=b.finance_request_id;
+GRANT SELECT ON sport_center.cg_finance_bound_invoices TO sc_cg_finance_dev_v1;
+
+-- Move only the Corporate GYM AR projection into the already-created,
+-- non-inheriting finance bridge role. sport_center_app retains its pre-existing
+-- central AR permissions and policies for ordinary Sport Center/BizPortal work.
+DROP POLICY cg_ar_scope ON public.ar_subledger;
+DROP POLICY cg_ar_select ON public.ar_subledger;
+DROP POLICY cg_ar_insert ON public.ar_subledger;
+DROP POLICY cg_ar_update ON public.ar_subledger;
+GRANT SELECT ON public.ar_subledger TO sc_cg_finance_dev_v1;
+GRANT INSERT(company_id,invoice_id,customer_id,invoice_number,invoice_date,due_date,currency,gross_amount,
+ outstanding_amount,paid_amount,status,gl_entry_id,period,notes,sc_corporate_invoice_id,sc_corporate_customer_id)
+ ON public.ar_subledger TO sc_cg_finance_dev_v1;
+GRANT UPDATE(outstanding_amount,paid_amount,status,updated_at) ON public.ar_subledger TO sc_cg_finance_dev_v1;
+GRANT USAGE ON SEQUENCE public.ar_subledger_id_seq TO sc_cg_finance_dev_v1;
+CREATE POLICY cg_ar_app_legacy_scope ON public.ar_subledger AS RESTRICTIVE FOR ALL TO sport_center_app
+ USING(sc_corporate_invoice_id IS NULL AND notes IS DISTINCT FROM 'sport_center:corporate-gym:v1')
+ WITH CHECK(sc_corporate_invoice_id IS NULL AND notes IS DISTINCT FROM 'sport_center:corporate-gym:v1');
+CREATE POLICY cg_ar_scope ON public.ar_subledger AS RESTRICTIVE FOR ALL TO sc_cg_finance_dev_v1
+ USING(company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1')
+ WITH CHECK(company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1');
+CREATE POLICY cg_ar_select ON public.ar_subledger FOR SELECT TO sc_cg_finance_dev_v1 USING(
+ company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1');
+CREATE POLICY cg_ar_insert ON public.ar_subledger FOR INSERT TO sc_cg_finance_dev_v1 WITH CHECK(
+ company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1'
+ AND EXISTS(SELECT 1 FROM sport_center.corporate_gym_invoice_bindings b JOIN sport_center.corporate_gym_invoice_postings p USING(finance_request_id)
+ WHERE b.invoice_id=ar_subledger.sc_corporate_invoice_id AND p.public_entry_id=ar_subledger.gl_entry_id));
+CREATE POLICY cg_ar_update ON public.ar_subledger FOR UPDATE TO sc_cg_finance_dev_v1
+ USING(company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1')
+ WITH CHECK(company_id=1 AND sc_corporate_invoice_id IS NOT NULL AND notes='sport_center:corporate-gym:v1');
+
 COMMIT;

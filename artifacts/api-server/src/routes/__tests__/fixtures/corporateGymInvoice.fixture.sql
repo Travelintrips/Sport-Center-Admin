@@ -113,6 +113,7 @@ CREATE TABLE public.ar_subledger(id serial PRIMARY KEY,company_id int NOT NULL,i
  created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now());
 CREATE UNIQUE INDEX idx_ar_sub_invoice ON public.ar_subledger(company_id,invoice_id) WHERE invoice_id IS NOT NULL;
 ALTER TABLE public.ar_subledger ENABLE ROW LEVEL SECURITY;
+CREATE POLICY qa_legacy_ar_app ON public.ar_subledger FOR ALL TO sport_center_app USING(company_id=1) WITH CHECK(company_id=1);
 INSERT INTO public.ar_subledger(company_id,invoice_id,customer_id,invoice_number,invoice_date,due_date,gross_amount,outstanding_amount,paid_amount,status,notes)
  VALUES(1,1,1,'QA-BIZPORTAL-LEGACY','2026-01-01','2026-02-01',999,999,0,'OPEN','bizportal:customer-ar-source:v1');
 

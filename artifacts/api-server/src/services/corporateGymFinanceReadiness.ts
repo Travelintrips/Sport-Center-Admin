@@ -18,7 +18,7 @@ export async function assertCorporateFinanceReady(tx:IssueTx,phase:"issue"|"sett
     AND EXISTS(SELECT 1 FROM pg_class WHERE oid=to_regclass('public.'||x) AND relrowsecurity) AS ok
   FROM jsonb_array_elements_text(${JSON.stringify(required)}::jsonb) x
   UNION ALL SELECT COALESCE(has_column_privilege(to_regrole(${ROLE}),to_regclass('public.bank_mutations'),'canonical_key','SELECT'),false)
-  UNION ALL SELECT COALESCE(has_column_privilege(current_user,to_regclass('public.ar_subledger'),'sc_corporate_invoice_id','INSERT'),false)
+  UNION ALL SELECT COALESCE(has_column_privilege(to_regrole(${ROLE}),to_regclass('public.ar_subledger'),'sc_corporate_invoice_id','INSERT'),false)
  ) checks`);
  if(r.rows[0]?.ready!==true)throw notReady();
 }
