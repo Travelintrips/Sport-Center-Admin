@@ -1,4 +1,4 @@
-import { text, serial, timestamp, numeric, integer, boolean, uniqueIndex } from "drizzle-orm/pg-core";
+import { text, serial, timestamp, numeric, integer, boolean, uniqueIndex, jsonb } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 import { usersTable } from "./users";
@@ -51,6 +51,8 @@ export const companyInvoiceItemsTable = scSchema.table("company_invoice_items", 
   durationHours: numeric("duration_hours", { precision: 6, scale: 2 }),
   pricePerHour: numeric("price_per_hour", { precision: 12, scale: 2 }),
   subtotal: numeric("subtotal", { precision: 14, scale: 2 }),
+  // Immutable charge details captured on the invoice item, not the booking.
+  additionalChargesSnapshot: jsonb("additional_charges_snapshot").$type<Array<{ name: string; amount: number }>>(),
   taxAmount: numeric("tax_amount", { precision: 14, scale: 2 }),
   ppnRate: numeric("ppn_rate", { precision: 5, scale: 2 }),
   ppnTreatment: text("ppn_treatment"),

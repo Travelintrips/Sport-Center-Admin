@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { db, usersTable, bookingsTable, companyInvoicesTable, companyInvoiceItemsTable, facilitiesTable, auditLogsTable, corporateBookingDocumentationTable } from "@workspace/db";
-import { eq, and, gte, lt, inArray, isNull, or, desc, sql } from "drizzle-orm";
+import { eq, and, gte, lt, inArray, desc, sql } from "drizzle-orm";
 import multer from "multer";
 import path from "path";
 import { randomUUID } from "crypto";
@@ -13,6 +13,8 @@ import { uploadProofWithFallback } from "./storage";
 import { allowWhatsAppProviderSend } from "../lib/whatsappSafety";
 import { getFonnteConfig } from "../lib/fonnteConfig";
 import { allocateInvoicePphRounding, discloseInvoicePphRounding } from "../lib/invoicePphAllocation";
+import { normalizeAdditionalCharges } from "../lib/additionalCharges";
+import { enrichCompanyInvoiceCharges } from "../lib/companyInvoiceChargeDetails";
 import { allocateCorporateInvoiceNumber } from "../lib/corporateInvoiceNumber";
 import {
   calculateBookingWithholdingTax,
@@ -275,6 +277,7 @@ const invoiceBookingSelection = {
   endTime: bookingsTable.endTime,
   durationHours: bookingsTable.durationHours,
   totalPrice: bookingsTable.totalPrice,
+  additionalCharges: bookingsTable.additionalCharges,
   dpp: bookingsTable.dpp,
   ppnAmount: bookingsTable.ppnAmount,
   grandTotal: bookingsTable.grandTotal,
@@ -367,7 +370,13 @@ function mapInvoice(
       durationHours: Number(item.durationHours ?? 0),
       pricePerHour: Number(item.pricePerHour ?? 0),
       subtotal: Number(item.subtotal ?? 0),
+      additionalCharges: item.additionalCharges ?? item.additionalChargesSnapshot ?? [],
+      additionalChargesUnverified: item.additionalChargesUnverified ?? item.additionalChargesSnapshot == null,
+      additionalChargesSource: item.additionalChargesSource ?? (item.additionalChargesSnapshot != null ? "invoice_snapshot" : "unverified"),
       taxAmount: Number(item.taxAmount ?? 0),
+      ppnRate: item.ppnRate == null ? null : Number(item.ppnRate),
+      ppnTreatment: item.ppnTreatment ?? null,
+      ppnCollectedByCustomer: item.ppnCollectedByCustomer ?? false,
       totalAmount: Number(item.totalAmount ?? 0),
       pphAmount: Number(item.pphAmount ?? 0),
       roundingAdjustment: roundingByItemId.get(item.id) ?? 0,
@@ -406,6 +415,7 @@ async function buildAndInsertItems(invoiceId: number, companyId: number, booking
     durationHours: String(b.durationHours ?? 0),
     pricePerHour: String(b.pricePerHour ?? 0),
     subtotal: String(Number(b.totalPrice ?? 0)),
+    additionalChargesSnapshot: normalizeAdditionalCharges(b.additionalCharges),
     taxAmount: String(Number(b.ppnAmount ?? 0)),
     ppnRate: b.ppnRate == null ? null : String(Number(b.ppnRate)),
     ppnTreatment: b.ppnTreatment ?? null,
@@ -527,6 +537,7 @@ router.get("/company-invoices/preview", adminMiddleware, async (req, res) => {
       customerPhone: b.customerPhone,
       pricePerHour: 0,
       totalPrice: Number(b.totalPrice ?? 0),
+      additionalCharges: normalizeAdditionalCharges(b.additionalCharges),
       dpp: b.dpp == null ? null : Number(b.dpp),
       ppnAmount: b.ppnAmount == null ? null : Number(b.ppnAmount),
       grandTotal: b.grandTotal == null ? null : Number(b.grandTotal),
@@ -815,41 +826,9 @@ async function handleGenerateInvoice(req: any, res: any) {
 router.post("/company-invoices/generate", adminMiddleware, handleGenerateInvoice);
 router.post("/company-invoices", adminMiddleware, handleGenerateInvoice);
 
-async function resolveInvoiceItems(id: number, inv: typeof companyInvoicesTable.$inferSelect) {
-  const facilities = await db.select({ id: facilitiesTable.id, name: facilitiesTable.name }).from(facilitiesTable);
-  const facilityMap = Object.fromEntries(facilities.map((f) => [f.id, f.name]));
-
-  // 1. Items table
-  let items = await db.select().from(companyInvoiceItemsTable).where(eq(companyInvoiceItemsTable.invoiceId, id));
-  if (items.length > 0) return items;
-
-  // 2. Backfill from bookings with companyInvoiceId set
-  const linkedBookings = await db.select().from(bookingsTable).where(eq(bookingsTable.companyInvoiceId, id));
-  if (linkedBookings.length > 0) {
-    await buildAndInsertItems(id, inv.companyCustomerId, linkedBookings, facilityMap);
-    return db.select().from(companyInvoiceItemsTable).where(eq(companyInvoiceItemsTable.invoiceId, id));
-  }
-
-  // 3. Fallback: find billed/paid company bookings in same period not yet linked to another invoice
-  const { startDate, endDate } = periodDateRange(inv.periodMonth);
-  const periodBookings = await db.select().from(bookingsTable).where(
-    and(
-      eq(bookingsTable.companyCustomerId, inv.companyCustomerId),
-      inArray(bookingsTable.billingStatus, ["billed", "paid"]),
-      gte(bookingsTable.bookingDate, startDate),
-      lt(bookingsTable.bookingDate, endDate),
-      or(isNull(bookingsTable.companyInvoiceId), eq(bookingsTable.companyInvoiceId, id)),
-    )
-  );
-  if (periodBookings.length > 0) {
-    await buildAndInsertItems(id, inv.companyCustomerId, periodBookings, facilityMap);
-    for (const b of periodBookings) {
-      await db.update(bookingsTable).set({ companyInvoiceId: id }).where(eq(bookingsTable.id, b.id));
-    }
-    return db.select().from(companyInvoiceItemsTable).where(eq(companyInvoiceItemsTable.invoiceId, id));
-  }
-
-  return [];
+async function resolveInvoiceItems(id: number, _inv: typeof companyInvoicesTable.$inferSelect) {
+  // A detail read must not silently create invoice items or change booking links.
+  return db.select().from(companyInvoiceItemsTable).where(eq(companyInvoiceItemsTable.invoiceId, id));
 }
 
 router.get("/company-invoices/:id", adminMiddleware, async (req, res) => {
@@ -875,7 +854,8 @@ router.get("/company-invoices/:id", adminMiddleware, async (req, res) => {
       }
     }
 
-    const invoiceData = mapInvoice(inv, company?.companyName ?? company?.name, items, company);
+    const displayItems = await enrichCompanyInvoiceCharges(inv, items);
+    const invoiceData = mapInvoice(inv, company?.companyName ?? company?.name, displayItems, company);
     // Sisipkan dokumentasi ke setiap item
     const itemsWithDocs = invoiceData.items.map((item) => ({
       ...item,
@@ -899,32 +879,42 @@ router.post("/company-invoices/:id/rebuild-items", adminMiddleware, async (req, 
       return;
     }
 
-    // Delete existing items and rebuild from scratch
-    await db.delete(companyInvoiceItemsTable).where(eq(companyInvoiceItemsTable.invoiceId, id));
-
-    const { startDate, endDate } = periodDateRange(inv.periodMonth);
+    // Rebuild only from bookings already linked to this invoice. Validate
+    // membership and financial totals before replacing rows in one transaction.
     const facilities = await db.select({ id: facilitiesTable.id, name: facilitiesTable.name }).from(facilitiesTable);
     const facilityMap = Object.fromEntries(facilities.map((f) => [f.id, f.name]));
-
-    const bookings = await db.select().from(bookingsTable).where(
-      and(
-        eq(bookingsTable.companyCustomerId, inv.companyCustomerId),
-        inArray(bookingsTable.billingStatus, ["billed", "paid"]),
-        gte(bookingsTable.bookingDate, startDate),
-        lt(bookingsTable.bookingDate, endDate),
-        or(isNull(bookingsTable.companyInvoiceId), eq(bookingsTable.companyInvoiceId, id)),
-      )
-    );
-
-    if (bookings.length > 0) {
-      await buildAndInsertItems(id, inv.companyCustomerId, bookings, facilityMap);
-      for (const b of bookings) {
-        await db.update(bookingsTable).set({ companyInvoiceId: id }).where(eq(bookingsTable.id, b.id));
+    const snapshot = await db.transaction(async tx => {
+      const [locked] = await tx.select().from(companyInvoicesTable).where(eq(companyInvoicesTable.id, id)).for("update");
+      if (!locked || locked.status !== "unpaid" || Number(locked.paidAmount ?? 0) > 0) return null;
+      const bookings = await tx.select().from(bookingsTable).where(and(
+        eq(bookingsTable.companyInvoiceId, id),
+        eq(bookingsTable.companyCustomerId, locked.companyCustomerId),
+      )).for("update");
+      const previousItems = await tx.select().from(companyInvoiceItemsTable).where(eq(companyInvoiceItemsTable.invoiceId, id));
+      const previousIds = new Set(previousItems.map(item => item.bookingId));
+      if (!bookings.length || (previousItems.length && (previousIds.size !== bookings.length || bookings.some(b => !previousIds.has(b.id))))) return null;
+      const previousByBooking = new Map(previousItems.map(item => [item.bookingId, item]));
+      for (const booking of bookings) {
+        const previous = previousByBooking.get(booking.id);
+        if (previous && Number(previous.subtotal) !== Number(booking.totalPrice)) return null;
+        if (previous?.additionalChargesSnapshot != null &&
+            JSON.stringify(previous.additionalChargesSnapshot) !== JSON.stringify(normalizeAdditionalCharges(booking.additionalCharges))) return null;
       }
-    }
-
-    const [company] = await db.select().from(usersTable).where(eq(usersTable.id, inv.companyCustomerId)).limit(1);
-    const items = await db.select().from(companyInvoiceItemsTable).where(eq(companyInvoiceItemsTable.invoiceId, id));
+      const tax = summarizeBookingTax(bookings);
+      const withholding = summarizeWithholdingTax(bookings, tax);
+      // This command synchronizes line metadata only, never changes financial
+      // totals or any booking. Require a separate reviewed correction if stale.
+      if (tax.grandTotal !== Number(locked.grandTotal) || tax.ppnAmount !== Number(locked.ppnAmount) ||
+          withholding.pphAmount !== Number(locked.pphAmount)) return null;
+      await tx.delete(companyInvoiceItemsTable).where(eq(companyInvoiceItemsTable.invoiceId, id));
+      await buildAndInsertItems(id, locked.companyCustomerId, bookings, facilityMap, tx);
+      await reconcileUnpaidInvoicePphItems(tx, id, Number(locked.pphAmount));
+      const items = await tx.select().from(companyInvoiceItemsTable).where(eq(companyInvoiceItemsTable.invoiceId, id));
+      return { items, bookings, invoice: locked };
+    });
+    if (!snapshot) { res.status(409).json({ error: "Rincian booking/invoice tidak cocok; sinkronisasi dibatalkan tanpa perubahan data." }); return; }
+    const { items, bookings, invoice: syncedInvoice } = snapshot;
+    const [company] = await db.select().from(usersTable).where(eq(usersTable.id, syncedInvoice.companyCustomerId)).limit(1);
     const { ipAddress, userAgent } = getClientInfo(req);
     const userInfo = getUserFromReq(req);
     await logAudit({
@@ -941,7 +931,7 @@ router.post("/company-invoices/:id/rebuild-items", adminMiddleware, async (req, 
       ipAddress,
       userAgent,
     });
-    res.json({ ...mapInvoice(inv, company?.companyName ?? company?.name, items, company), rebuiltCount: items.length });
+    res.json({ ...mapInvoice(syncedInvoice, company?.companyName ?? company?.name, items, company), rebuiltCount: items.length });
   } catch (err) {
     req.log.error({ err }, "Rebuild invoice items error");
     res.status(500).json({ error: "Internal server error" });

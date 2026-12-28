@@ -1102,6 +1102,9 @@ CREATE TABLE IF NOT EXISTS sport_center.company_invoice_items (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE sport_center.company_invoice_items
+  ADD COLUMN IF NOT EXISTS additional_charges_snapshot jsonb;
+
 CREATE INDEX IF NOT EXISTS company_invoice_items_invoice_id_idx ON sport_center.company_invoice_items(invoice_id);
 
 -- Add unique constraint: 1 invoice per company per period

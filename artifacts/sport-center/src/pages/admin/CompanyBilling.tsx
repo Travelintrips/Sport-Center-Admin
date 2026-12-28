@@ -25,6 +25,7 @@ import { useQueryClient, useQuery, useMutation } from "@tanstack/react-query";
 import { getListCompanyInvoicesQueryKey } from "@workspace/api-client-react";
 import { getToken } from "@/lib/auth";
 import { calculateInclusiveInvoiceTax } from "@/lib/tax";
+import { buildCompanyInvoicePresentation, describeInvoiceCharge } from "@/lib/companyInvoicePresentation";
 
 const BILLING_DOC_TYPES = [
   { key: "invoice", label: "Invoice" },
@@ -162,49 +163,54 @@ async function loadDocTemplateSettings(): Promise<DocTemplateSettings> {
 // ─── PDF Print Helpers ────────────────────────────────────────────────────────
 
 
+function invoiceHtmlEscape(value: unknown) {
+  return String(value ?? "").replace(/[&<>"']/g, ch => (({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"} as Record<string, string>)[ch] ?? ch));
+}
+
+function printChargeDetails(model: ReturnType<typeof buildCompanyInvoicePresentation>) {
+  return `
+    ${model.charges.length ? `<section style="break-inside:avoid;page-break-inside:avoid;"><h3 style="font-size:12px;margin:8px 0 2px;">Biaya Tambahan</h3>
+      <table><thead><tr><th>Deskripsi</th><th>No. Booking</th><th>Qty</th><th>Harga satuan</th><th>DPP</th><th>DPP Nilai Lain</th><th>PPN</th><th>Total</th></tr></thead><tbody>
+      ${model.charges.map(row => { const c = describeInvoiceCharge(row.charge); return `<tr><td>${invoiceHtmlEscape(c.name)}</td><td>${invoiceHtmlEscape(row.orderNumber)}</td><td>${invoiceHtmlEscape(c.quantity)}</td><td>${c.unitPrice == null ? "—" : formatCurrency(c.unitPrice)}</td><td>${formatCurrency(row.dpp)}</td><td>${formatCurrency(row.dppNilaiLain)}</td><td>${formatCurrency(row.ppn)}</td><td>${formatCurrency(row.gross)}</td></tr>`; }).join("")}
+      <tr><td colspan="4">Subtotal biaya tambahan</td><td>${formatCurrency(model.chargeTotal.dpp)}</td><td>${formatCurrency(model.chargeTotal.dppNilaiLain)}</td><td>${formatCurrency(model.chargeTotal.ppn)}</td><td>${formatCurrency(model.chargeTotal.gross)}</td></tr></tbody></table></section>` : ""}
+    ${model.hasRounding ? `<p style="font-size:11px;">Penyesuaian pembulatan invoice: DPP ${formatCurrency(model.adjustment.dpp)}, DPP Nilai Lain ${formatCurrency(model.adjustment.dppNilaiLain)}, PPN ${formatCurrency(model.adjustment.ppn)}, PPh ${formatCurrency(model.adjustment.pph)} (Grand Total tidak berubah).</p>` : ""}
+    ${model.warnings.map(w => `<p style="color:#a16207;font-size:11px;">${invoiceHtmlEscape(w)}</p>`).join("")}
+  `;
+}
+
 function printInvoicePdf(invoice: any, ds: DocTemplateSettings) {
 
-  const items: any[] = invoice.items ?? [];
+  const model = buildCompanyInvoicePresentation(invoice);
+  const items = model.usage;
   const periodStr = periodLabel(invoice.periodMonth);
   const today = new Date().toLocaleDateString("id-ID", { day:"numeric", month:"long", year:"numeric" });
-
-  // Prefer server snapshots so historical invoices never change when tax
-  // settings are edited later.
-  const rowDpp   = (i: any) => Math.round(Number(i.subtotal ?? 0) / 1.11);
-  const rowDppNL = (i: any) => Math.round(rowDpp(i) * 11 / 12);
-  const rowPpn   = (i: any) => Math.round(rowDppNL(i) * 0.12);
-  const dpp         = invoice.dpp ?? items.reduce((s: number, i: any) => s + rowDpp(i), 0);
-  const dppNilaiLain = invoice.dppNilaiLain ?? items.reduce((s: number, i: any) => s + rowDppNL(i), 0);
-  const ppn         = invoice.ppnAmount ?? items.reduce((s: number, i: any) => s + rowPpn(i), 0);
-  const pph         = Number(invoice.pphAmount ?? items.reduce((s: number, i: any) => s + Number(i.pphAmount ?? 0), 0));
-  const pphRate     = Number(invoice.pphRate ?? 0);
-  const grandTotal  = invoice.grandTotal ?? invoice.totalAmount ?? 0;
-  const netAmount   = invoice.netAmount ?? Math.max(0, grandTotal - pph);
+  const {dpp, dppNilaiLain, ppn, pph, gross: grandTotal, net: netAmount} = model.header;
+  const pphRate = Number(invoice.pphRate ?? 0);
 
   const rows = items.map((item: any, i: number) => `
     <tr style="border-bottom:1px solid #e5e7eb; ${i % 2 === 1 ? "background:#f9fafb;" : ""}">
-      <td style="padding:6px 7px; font-size:11px;">${i + 1}</td>
-      <td style="padding:6px 7px; font-size:11px;">${item.customerName ?? "-"}</td>
-      <td style="padding:6px 7px; font-size:11px;">${item.customerPhone ?? "-"}</td>
-      <td style="padding:6px 7px; font-size:11px;">${item.facilityName ?? "-"}</td>
-      <td style="padding:6px 7px; font-size:11px;">${item.bookingDate ?? "-"}</td>
-      <td style="padding:6px 7px; font-size:11px;">${item.startTime ?? "-"}–${item.endTime ?? "-"}</td>
-      <td style="padding:6px 7px; font-size:11px; text-align:center;">${item.durationHours ?? 0} jam</td>
-      <td style="padding:6px 7px; font-size:11px; text-align:right;">${formatCurrency(Math.round((item.subtotal ?? 0) / 1.11))}</td>
-      <td style="padding:6px 7px; font-size:11px; text-align:right; color:#6b7280;">${formatCurrency(Math.round(Math.round(Math.round((item.subtotal ?? 0) / 1.11) * 11 / 12) * 0.12))}</td>
-       <td style="padding:6px 7px; font-size:11px; text-align:right; font-weight:600;">${formatCurrency(item.totalAmount ?? item.subtotal ?? 0)}</td>
+      <td style="padding:3px 5px; font-size:10.5px;">${i + 1}</td>
+      <td style="padding:3px 5px; font-size:10.5px;">${item.customerName ?? "-"}</td>
+      <td style="padding:3px 5px; font-size:10.5px;">${item.customerPhone ?? "-"}</td>
+      <td style="padding:3px 5px; font-size:10.5px;">${item.facilityName ?? "-"}</td>
+      <td style="padding:3px 5px; font-size:10.5px;">${item.bookingDate ?? "-"}</td>
+      <td style="padding:3px 5px; font-size:10.5px;">${item.startTime ?? "-"}–${item.endTime ?? "-"}</td>
+      <td style="padding:3px 5px; font-size:10.5px; text-align:center;">${item.durationHours ?? 0} jam</td>
+      <td style="padding:3px 5px; font-size:10.5px; text-align:right;">${formatCurrency(item.dpp)}</td>
+      <td style="padding:3px 5px; font-size:10.5px; text-align:right; color:#6b7280;">${formatCurrency(item.dppNilaiLain)}</td><td style="text-align:right;">${formatCurrency(item.ppn)}</td>
+       <td style="padding:3px 5px; font-size:10.5px; text-align:right; font-weight:600;">${formatCurrency(item.gross)}</td>
     </tr>
   `).join("");
 
   const html = `<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"/>
   <title>Invoice ${invoice.invoiceNumber}</title>
   <style>
-    @page { size: A4; margin: 18mm 16mm; }
+    @page { size: A4 landscape; margin: 10mm 12mm; }
     @media print { body { margin: 0; } }
     body { font-family: 'Segoe UI', Arial, sans-serif; margin: 28px 32px; color: #111; font-size:12px; }
     h1 { margin:0; font-size:20px; color:#ea580c; font-weight:900; }
-    table { width:100%; border-collapse:collapse; margin-top:12px; }
-    th { background:#ea580c; color:#fff; padding:7px 7px; font-size:11px; text-align:left; }
+    table { width:100%; border-collapse:collapse; margin-top:7px; }
+    th { background:#ea580c; color:#fff; padding:5px 5px; font-size:10.5px; text-align:left; }
     .total-row td { font-weight:600; background:#fff7ed; }
     .tax-row td { font-size:11px; color:#374151; }
     .grand-row td { font-weight:900; font-size:13px; background:#ea580c; color:#fff; }
@@ -213,6 +219,7 @@ function printInvoicePdf(invoice: any, ds: DocTemplateSettings) {
     .badge-unpaid { background:#fef9c3; color:#a16207; padding:3px 10px; border-radius:99px; font-size:11px; font-weight:700; }
     .badge-paid { background:#dcfce7; color:#15803d; padding:3px 10px; border-radius:99px; font-size:11px; font-weight:700; }
     .section-title { font-size:11px; color:#9ca3af; font-weight:700; text-transform:uppercase; letter-spacing:.05em; margin-bottom:6px; }
+    thead { display:table-header-group; } tr { break-inside:avoid; }
     .payment-box { border:1px solid #e5e7eb; border-radius:6px; padding:12px 14px; background:#f0fdf4; margin-top:14px; }
   </style></head><body>
 
@@ -256,25 +263,28 @@ function printInvoicePdf(invoice: any, ds: DocTemplateSettings) {
     <th>Customer</th><th>No. WA</th><th>Fasilitas</th><th>Tanggal</th><th>Jam</th>
     <th style="text-align:center;">Durasi</th>
     <th style="text-align:right;">DPP</th>
-    <th style="text-align:right;">PPN 12%</th>
+    <th style="text-align:right;">DPP Nilai Lain</th><th style="text-align:right;">PPN 12%</th>
     <th style="text-align:right;">Total</th>
   </tr></thead><tbody>
-    ${rows || `<tr><td colspan="10" style="text-align:center;padding:16px;color:#9ca3af;">Tidak ada data pemakaian</td></tr>`}
+    ${rows || `<tr><td colspan="11" style="text-align:center;padding:16px;color:#9ca3af;">Tidak ada data pemakaian</td></tr>`}
   </tbody><tfoot>
     <tr class="total-row">
-      <td colspan="7" style="padding:8px 7px;font-size:12px;border-top:2px solid #ea580c;">Total</td>
-      <td style="padding:8px 7px;text-align:right;font-size:12px;border-top:2px solid #ea580c;">${formatCurrency(dpp)}</td>
-      <td style="padding:8px 7px;text-align:right;font-size:12px;border-top:2px solid #ea580c;color:#6b7280;">${formatCurrency(ppn)}</td>
-       <td style="padding:8px 7px;text-align:right;font-size:12px;border-top:2px solid #ea580c;">${formatCurrency(items.reduce((s: number, i: any) => s + Number(i.totalAmount ?? i.subtotal ?? 0), 0))}</td>
+      <td colspan="7" style="padding:8px 7px;font-size:12px;border-top:2px solid #ea580c;">Subtotal pemakaian</td>
+      <td style="text-align:right;">${formatCurrency(model.usageTotal.dpp)}</td>
+      <td style="text-align:right;">${formatCurrency(model.usageTotal.dppNilaiLain)}</td>
+      <td style="text-align:right;">${formatCurrency(model.usageTotal.ppn)}</td>
+      <td style="text-align:right;">${formatCurrency(model.usageTotal.gross)}</td>
     </tr>
   </tfoot></table>
+  ${printChargeDetails(model)}
 
   <!-- TAX SUMMARY BOX -->
-  <div style="margin-top:14px;border:1px solid #e5e7eb;border-radius:6px;overflow:hidden;">
+  <div style="margin-top:14px;border:1px solid #e5e7eb;border-radius:6px;overflow:hidden;break-inside:avoid;page-break-inside:avoid;">
     <table style="margin:0;">
       <colgroup><col style="width:60%"/><col style="width:40%"/></colgroup>
       <tbody>
-        <tr class="tax-row"><td style="padding:7px 12px;">Subtotal Pemakaian</td><td style="padding:7px 12px;text-align:right;font-weight:600;">${formatCurrency(invoice.totalAmount ?? 0)}</td></tr>
+        <tr class="tax-row"><td style="padding:7px 12px;">Subtotal Pemakaian</td><td style="padding:7px 12px;text-align:right;font-weight:600;">${formatCurrency(model.usageTotal.gross)}</td></tr>
+        <tr><td>Subtotal Biaya Tambahan</td><td style="text-align:right;">${formatCurrency(model.chargeTotal.gross)}</td></tr>
         <tr class="tax-row" style="background:#f9fafb;"><td style="padding:7px 12px;">DPP</td><td style="padding:7px 12px;text-align:right;font-weight:600;">${formatCurrency(dpp)}</td></tr>
         <tr class="tax-row"><td style="padding:7px 12px;">DPP Nilai Lain</td><td style="padding:7px 12px;text-align:right;font-weight:600;">${formatCurrency(dppNilaiLain)}</td></tr>
         <tr class="tax-row" style="background:#f9fafb;"><td style="padding:7px 12px;">PPN 12%</td><td style="padding:7px 12px;text-align:right;font-weight:600;">${formatCurrency(ppn)}</td></tr>
@@ -301,12 +311,12 @@ function printInvoicePdf(invoice: any, ds: DocTemplateSettings) {
 
   <!-- TANDA TANGAN FINANCE — invoice perusahaan tidak memerlukan TTD PIC/customer -->
   <!-- TANDA TANGAN -->
-  <div style="margin-top:28px;display:flex;justify-content:flex-end;page-break-inside:avoid;break-inside:avoid;">
+  <section style="break-inside:avoid;page-break-inside:avoid;"><div style="margin-top:14px;display:flex;justify-content:flex-end;page-break-inside:avoid;break-inside:avoid;">
     <div style="text-align:center;min-width:200px;margin-left:auto;">
       <div style="font-size:12px;color:#374151;margin-bottom:4px;">Hormat kami,</div>
       ${ds.signatureUrl
         ? `<img src="${ds.signatureUrl}" alt="Tanda Tangan" style="height:72px;width:auto;object-fit:contain;margin:4px 0;" />`
-        : `<div style="height:80px;"></div>`
+        : `<div style="height:42px;"></div>`
       }
       <div style="border-bottom:1px solid #374151;width:140px;margin:0 auto 6px;"></div>
       <div style="font-weight:700;font-size:11.5px;color:#111827;">${ds.financeName || "Admin Sport Center"}</div>
@@ -315,8 +325,8 @@ function printInvoicePdf(invoice: any, ds: DocTemplateSettings) {
     </div>
   </div>
 
-  <hr style="margin:20px 0 10px;border:none;border-top:1px solid #e5e7eb;"/>
-  <div style="font-size:9px;color:#9ca3af;text-align:center;">Dokumen ini diterbitkan secara otomatis oleh sistem ${ds.centerName} · ${invoice.invoiceNumber} · ${today}</div>
+  <hr style="margin:10px 0 6px;border:none;border-top:1px solid #e5e7eb;"/>
+  <div style="font-size:9px;color:#9ca3af;text-align:center;">Dokumen ini diterbitkan secara otomatis oleh sistem ${ds.centerName} · ${invoice.invoiceNumber} · ${today}</div></section>
   <script>window.onload=function(){window.print();};</script>
 </body></html>`;
   const win = window.open("", "_blank");
@@ -324,34 +334,22 @@ function printInvoicePdf(invoice: any, ds: DocTemplateSettings) {
 }
 
 function printLampiranPemakaian(invoice: any, ds: DocTemplateSettings) {
-  const items: any[] = invoice.items ?? [];
+  const model = buildCompanyInvoicePresentation(invoice);
+  const items = model.usage;
   const periodStr = periodLabel(invoice.periodMonth);
-  const aggregateGross = Math.max(
-    0,
-    Math.round(Number(invoice.grandTotal ?? invoice.totalAmount ?? items.reduce(
-      (sum: number, item: any) => sum + Number(item.totalAmount ?? item.subtotal ?? 0),
-      0,
-    ))),
-  );
-  const aggregateDpp = Math.max(
-    0,
-    Math.round(Number(invoice.dpp ?? (aggregateGross > 0 ? aggregateGross / 1.11 : 0))),
-  );
-  const aggregatePpn = Math.max(
-    0,
-    Math.round(Number(invoice.ppnAmount ?? (aggregateGross - aggregateDpp))),
-  );
+  const aggregateDpp = model.usageTotal.dpp;
+  const aggregatePpn = model.usageTotal.ppn;
   const rows = items.map((item: any, i: number) => `
     <tr style="${i % 2 === 1 ? "background:#f9fafb;" : ""}">
-      <td style="padding:6px 8px;font-size:12px;border:1px solid #e5e7eb;">${i + 1}</td>
-      <td style="padding:6px 8px;font-size:12px;border:1px solid #e5e7eb;">${item.customerName ?? "-"}</td>
-      <td style="padding:6px 8px;font-size:12px;border:1px solid #e5e7eb;">${item.facilityName ?? "-"}</td>
-      <td style="padding:6px 8px;font-size:12px;border:1px solid #e5e7eb;">${item.bookingDate ?? "-"}</td>
-      <td style="padding:6px 8px;font-size:12px;border:1px solid #e5e7eb;">${item.startTime ?? "-"}–${item.endTime ?? "-"}</td>
-      <td style="padding:6px 8px;font-size:12px;border:1px solid #e5e7eb;text-align:center;">${item.durationHours ?? 0} jam</td>
-      <td style="padding:6px 8px;font-size:12px;border:1px solid #e5e7eb;text-align:right;">${formatCurrency(Math.round(Number(item.subtotal ?? 0) / 1.11))}</td>
-      <td style="padding:6px 8px;font-size:12px;border:1px solid #e5e7eb;text-align:right;color:#6b7280;">${formatCurrency(Math.round(Math.round(Math.round(Number(item.subtotal ?? 0) / 1.11) * 11 / 12) * 0.12))}</td>
-       <td style="padding:6px 8px;font-size:12px;border:1px solid #e5e7eb;text-align:right;font-weight:600;">${formatCurrency(item.totalAmount ?? item.subtotal ?? 0)}</td>
+      <td style="padding:3px 5px;font-size:10.5px;border:1px solid #e5e7eb;">${i + 1}</td>
+      <td style="padding:3px 5px;font-size:10.5px;border:1px solid #e5e7eb;">${item.customerName ?? "-"}</td>
+      <td style="padding:3px 5px;font-size:10.5px;border:1px solid #e5e7eb;">${item.facilityName ?? "-"}</td>
+      <td style="padding:3px 5px;font-size:10.5px;border:1px solid #e5e7eb;">${item.bookingDate ?? "-"}</td>
+      <td style="padding:3px 5px;font-size:10.5px;border:1px solid #e5e7eb;">${item.startTime ?? "-"}–${item.endTime ?? "-"}</td>
+      <td style="padding:3px 5px;font-size:10.5px;border:1px solid #e5e7eb;text-align:center;">${item.durationHours ?? 0} jam</td>
+      <td style="padding:3px 5px;font-size:10.5px;border:1px solid #e5e7eb;text-align:right;">${formatCurrency(item.dpp)}</td>
+      <td style="padding:3px 5px;font-size:10.5px;border:1px solid #e5e7eb;text-align:right;color:#6b7280;">${formatCurrency(item.dppNilaiLain)}</td><td style="text-align:right;">${formatCurrency(item.ppn)}</td>
+       <td style="padding:3px 5px;font-size:10.5px;border:1px solid #e5e7eb;text-align:right;font-weight:600;">${formatCurrency(item.gross)}</td>
     </tr>
   `).join("");
   const totalDurasi = items.reduce((s, i) => s + Number(i.durationHours ?? 0), 0);
@@ -359,13 +357,14 @@ function printLampiranPemakaian(invoice: any, ds: DocTemplateSettings) {
   const html = `<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"/>
   <title>Lampiran Pemakaian – ${invoice.invoiceNumber}</title>
   <style>
+    @page { size: A4 landscape; margin: 10mm 12mm; }
     @media print { body { margin: 0; } }
-    body { font-family: 'Segoe UI', Arial, sans-serif; margin: 32px; color: #111; font-size:13px; }
+    body { font-family: 'Segoe UI', Arial, sans-serif; margin: 32px; color: #111; font-size:12px; }
     h2 { color:#ea580c; margin:0 0 4px; }
-    table { width:100%; border-collapse:collapse; margin-top:16px; }
-    th { background:#ea580c; color:#fff; padding:7px 8px; font-size:12px; text-align:left; border:1px solid #c2410c; }
+    table { width:100%; border-collapse:collapse; margin-top:7px; }
+    th { background:#ea580c; color:#fff; padding:5px 6px; font-size:11px; text-align:left; border:1px solid #c2410c; }
     .total-row td { font-weight:700; background:#fff7ed; border-top:2px solid #ea580c; border:1px solid #e5e7eb; }
-    .header-row { display:flex; justify-content:space-between; margin-bottom:16px; }
+    .header-row { display:flex; justify-content:space-between; margin-bottom:8px; }
     .info-block { background:#f9fafb; border:1px solid #e5e7eb; border-radius:6px; padding:10px 14px; }
   </style></head><body>
   ${ds.logoUrl ? `<img src="${ds.logoUrl}" alt="Logo" style="max-height:40px;margin-bottom:6px;display:block;"/>` : ""}
@@ -392,23 +391,24 @@ function printLampiranPemakaian(invoice: any, ds: DocTemplateSettings) {
     <th>Jam</th>
     <th style="text-align:center;">Durasi</th>
     <th style="text-align:right;">DPP</th>
-    <th style="text-align:right;">PPN 12%</th>
+    <th style="text-align:right;">DPP Nilai Lain</th><th style="text-align:right;">PPN 12%</th>
     <th style="text-align:right;">Total</th>
   </tr></thead><tbody>
-    ${rows || `<tr><td colspan="9" style="text-align:center;padding:16px;color:#9ca3af;border:1px solid #e5e7eb;">Tidak ada data pemakaian</td></tr>`}
+    ${rows || `<tr><td colspan="10" style="text-align:center;padding:16px;color:#9ca3af;border:1px solid #e5e7eb;">Tidak ada data pemakaian</td></tr>`}
   </tbody><tfoot>
     <tr class="total-row">
       <td colspan="5" style="padding:8px;text-align:right;font-size:12px;">Total:</td>
       <td style="padding:8px;text-align:center;font-size:12px;font-weight:700;">${totalDurasi.toFixed(1)} jam</td>
-      <td style="padding:8px;text-align:right;font-size:12px;font-weight:700;">${formatCurrency(aggregateDpp)}</td>
+      <td style="padding:8px;text-align:right;font-size:12px;font-weight:700;">${formatCurrency(aggregateDpp)}</td><td style="text-align:right;">${formatCurrency(model.usageTotal.dppNilaiLain)}</td>
       <td style="padding:8px;text-align:right;font-size:12px;color:#6b7280;">${formatCurrency(aggregatePpn)}</td>
-       <td style="padding:8px;text-align:right;font-size:13px;font-weight:900;color:#ea580c;">${formatCurrency(items.reduce((s, i) => s + Number(i.totalAmount ?? i.subtotal ?? 0), 0))}</td>
+       <td style="padding:8px;text-align:right;font-size:13px;font-weight:900;color:#ea580c;">${formatCurrency(model.usageTotal.gross)}</td>
     </tr>
   </tfoot></table>
-  <div style="margin-top:32px;display:flex;justify-content:flex-end;">
+  ${printChargeDetails(model)}
+  <div style="margin-top:12px;display:flex;justify-content:flex-end;break-inside:avoid;">
     <div style="text-align:center;width:180px;">
       <div style="font-size:12px;color:#6b7280;">Mengetahui,</div>
-      ${ds.signatureUrl ? `<img src="${ds.signatureUrl}" alt="TTD" style="height:52px;margin:6px auto 0;display:block;"/>` : `<div style="margin:48px 0 0;"></div>`}
+      ${ds.signatureUrl ? `<img src="${ds.signatureUrl}" alt="TTD" style="height:52px;margin:6px auto 0;display:block;"/>` : `<div style="margin:28px 0 0;"></div>`}
       <div style="margin:4px 0 4px;border-bottom:1px solid #111;"></div>
       <div style="font-size:12px;font-weight:600;">${ds.financeName}</div>
       <div style="font-size:11px;color:#6b7280;">${ds.financeTitle}</div>
@@ -497,6 +497,7 @@ function printSpp(invoice: any, ds: DocTemplateSettings) {
   const periodStr = periodLabel(invoice.periodMonth);
   const today = new Date().toLocaleDateString("id-ID", { day:"numeric", month:"long", year:"numeric" });
   const dueDate = new Date(new Date().getFullYear(), new Date().getMonth() + 1, 10).toLocaleDateString("id-ID", { day:"numeric", month:"long", year:"numeric" });
+  const model = buildCompanyInvoicePresentation(invoice);
   const sppNo = `SPP-${invoice.invoiceNumber.replace("INV-", "")}`;
 
   const html = `<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"/>
@@ -544,7 +545,8 @@ function printSpp(invoice: any, ds: DocTemplateSettings) {
       <tr><td>Perusahaan</td><td>${invoice.companyName}</td></tr>
       <tr><td>Periode Tagihan</td><td>${periodStr}</td></tr>
       <tr><td>Jumlah Sesi Pemakaian</td><td>${invoice.items?.length ?? 0} sesi</td></tr>
-      <tr><td>Subtotal Pemakaian</td><td>${formatCurrency(invoice.totalAmount)}</td></tr>
+      <tr><td>Subtotal Pemakaian</td><td>${formatCurrency(model.usageTotal.gross)}</td></tr>
+      <tr><td>Subtotal Biaya Tambahan</td><td>${formatCurrency(model.chargeTotal.gross)}</td></tr>
       <tr><td>DPP</td><td>${formatCurrency(invoice.dpp ?? Math.round((invoice.totalAmount ?? 0) / 1.11))}</td></tr>
       <tr><td>DPP Nilai Lain</td><td>${formatCurrency(invoice.dppNilaiLain ?? Math.round(Math.round((invoice.totalAmount ?? 0) / 1.11) * 11 / 12))}</td></tr>
       <tr><td>PPN 12%</td><td>${formatCurrency(invoice.ppnAmount)}</td></tr>
@@ -874,6 +876,11 @@ function GenerateInvoiceDialog({
   const pphAmount = preview?.pphAmount ?? 0;
   const netAmount = preview?.netAmount ?? grandTotal - pphAmount;
   const existingInvoice = preview?.existingInvoice;
+  const previewModel = buildCompanyInvoicePresentation({
+    ...preview,
+    totalAmount: subtotal,
+    items: (preview?.bookings ?? []).map((b: any) => ({ ...b, bookingId: b.id, subtotal: b.totalPrice, totalAmount: b.totalPrice })),
+  });
 
   const handleGenerate = async () => {
     if (!companyId) { toast({ title: "Pilih perusahaan", variant: "destructive" }); return; }
@@ -992,15 +999,19 @@ function GenerateInvoiceDialog({
                 {preview.bookings?.length === 0 && (
                   <p className="text-xs text-muted-foreground text-center py-3">Tidak ada booking unbilled pada periode ini</p>
                 )}
-                {preview.bookings?.map((b: any) => (
+                {previewModel.usage.map((b: any) => (
                   <div key={b.id} className="flex items-center justify-between text-xs p-1.5 bg-slate-50 dark:bg-slate-800 rounded">
                     <div>
                       <div className="font-medium">{b.facilityName}</div>
                       <div className="text-muted-foreground">{b.bookingDate} · {b.startTime}–{b.endTime} · {b.durationHours}jam · {b.customerName}</div>
                     </div>
-                    <span className="font-semibold shrink-0 ml-2">{formatCurrency(b.totalPrice)}</span>
+                    <span className="font-semibold shrink-0 ml-2">{formatCurrency(b.gross)}</span>
                   </div>
                 ))}
+                {previewModel.charges.length > 0 && <div className="pt-2 border-t font-medium">Biaya Tambahan</div>}
+                {previewModel.charges.map((row, index) => <div key={index} className="flex justify-between text-xs p-1.5">
+                  <span>{row.charge.name} · {row.orderNumber}</span><span>{formatCurrency(row.gross)}</span>
+                </div>)}
               </div>
             )}
           </div>
@@ -1013,16 +1024,17 @@ function GenerateInvoiceDialog({
           const rowDpp   = (b: any) => rowTax(b).dpp;
           const rowDppNL = (b: any) => rowTax(b).dppNilaiLain;
           const rowPpn   = (b: any) => rowTax(b).ppnAmount;
-          const pvDpp         = pvRows.length > 0 ? pvRows.reduce((s, b) => s + rowDpp(b), 0) : (preview?.dpp ?? Math.round(subtotal / 1.11));
-          const pvDppNilaiLain = pvRows.length > 0 ? pvRows.reduce((s, b) => s + rowDppNL(b), 0) : (preview?.dppNilaiLain ?? Math.round(pvDpp * 11 / 12));
-          const pvPpn          = pvRows.length > 0 ? pvRows.reduce((s, b) => s + rowPpn(b), 0) : (preview?.ppnAmount ?? Math.round(pvDppNilaiLain * 0.12));
+          const pvDpp         = preview?.dpp ?? pvRows.reduce((s, b) => s + rowDpp(b), 0);
+          const pvDppNilaiLain = preview?.dppNilaiLain ?? pvRows.reduce((s, b) => s + rowDppNL(b), 0);
+          const pvPpn          = preview?.ppnAmount ?? pvRows.reduce((s, b) => s + rowPpn(b), 0);
            const pvGrandTotal  = preview?.grandTotal ?? subtotal;
            const pvPph         = preview?.pphAmount ?? 0;
            const pvNet         = preview?.netAmount ?? Math.max(0, pvGrandTotal - pvPph);
            const pvPphRate     = preview?.pphRate ?? 0;
           return (
             <div className="rounded-lg bg-muted/40 p-3 space-y-1 text-sm">
-              <div className="flex justify-between"><span className="text-muted-foreground">Subtotal Pemakaian</span><span className="font-semibold">{formatCurrency(subtotal)}</span></div>
+              <div className="flex justify-between"><span className="text-muted-foreground">Subtotal Pemakaian</span><span className="font-semibold">{formatCurrency(previewModel.usageTotal.gross)}</span></div>
+              <div className="flex justify-between"><span className="text-muted-foreground">Subtotal Biaya Tambahan</span><span className="font-semibold">{formatCurrency(previewModel.chargeTotal.gross)}</span></div>
               <div className="flex justify-between text-xs"><span className="text-muted-foreground">DPP</span><span>{formatCurrency(pvDpp)}</span></div>
               <div className="flex justify-between text-xs"><span className="text-muted-foreground">DPP Nilai Lain</span><span className="text-orange-600">{formatCurrency(pvDppNilaiLain)}</span></div>
               <div className="flex justify-between text-xs"><span className="text-muted-foreground">PPN 12%</span><span>{formatCurrency(pvPpn)}</span></div>
@@ -1352,7 +1364,8 @@ function InvoiceDetail({ invoiceId, onClose }: { invoiceId: number; onClose: () 
   }
 
   if (!invoice) return null;
-  const items: any[] = invoice.items ?? [];
+  const model = buildCompanyInvoicePresentation(invoice);
+  const items = model.usage;
   const docStatusList: any[] = billingDocStatus?.documents ?? [];
   const hasRequirements = docStatusList.length > 0;
   const docStatusOverall = billingDocStatus?.status ?? null;
@@ -1536,6 +1549,7 @@ function InvoiceDetail({ invoiceId, onClose }: { invoiceId: number; onClose: () 
                     <th className="text-left p-2.5 font-semibold text-muted-foreground whitespace-nowrap">Jam</th>
                     <th className="text-center p-2.5 font-semibold text-muted-foreground whitespace-nowrap">Durasi</th>
                     <th className="text-right p-2.5 font-semibold text-muted-foreground whitespace-nowrap">DPP</th>
+                    <th className="text-right p-2.5 font-semibold text-muted-foreground whitespace-nowrap">DPP Nilai Lain</th>
                     <th className="text-right p-2.5 font-semibold text-muted-foreground whitespace-nowrap">PPN 12%</th>
                     <th className="text-right p-2.5 font-semibold text-muted-foreground whitespace-nowrap">Total</th>
                      <th className="text-right p-2.5 font-semibold text-muted-foreground whitespace-nowrap">PPh 10%</th>
@@ -1556,13 +1570,13 @@ function InvoiceDetail({ invoiceId, onClose }: { invoiceId: number; onClose: () 
                         {item.startTime ?? "-"}{item.endTime ? `–${item.endTime}` : ""}
                       </td>
                       <td className="p-2.5 text-center whitespace-nowrap">{item.durationHours ?? 0} jam</td>
-                      <td className="p-2.5 text-right whitespace-nowrap">{formatCurrency(Math.round((item.subtotal ?? 0) / 1.11))}</td>
-                      <td className="p-2.5 text-right whitespace-nowrap text-muted-foreground">{formatCurrency(Math.round(Math.round(Math.round((item.subtotal ?? 0) / 1.11) * 11 / 12) * 0.12))}</td>
-                       <td className="p-2.5 text-right whitespace-nowrap font-semibold">{formatCurrency(item.totalAmount ?? item.subtotal ?? 0)}</td>
-                       <td className="p-2.5 text-right whitespace-nowrap text-orange-700">{Number(item.pphAmount ?? 0) > 0 ? `- ${formatCurrency(item.pphAmount)}` : "—"}</td>
+                      <td className="p-2.5 text-right whitespace-nowrap">{formatCurrency(item.dpp)}</td>
+                      <td className="p-2.5 text-right whitespace-nowrap">{formatCurrency(item.dppNilaiLain)}</td><td className="p-2.5 text-right whitespace-nowrap text-muted-foreground">{formatCurrency(item.ppn)}</td>
+                       <td className="p-2.5 text-right whitespace-nowrap font-semibold">{formatCurrency(item.gross)}</td>
+                       <td className="p-2.5 text-right whitespace-nowrap text-orange-700">{Number(item.pph) > 0 ? `- ${formatCurrency(item.pph)}` : "—"}</td>
                        <td className="p-2.5 text-right whitespace-nowrap font-semibold text-green-700">
-                         {Number(item.pphAmount ?? 0) > 0
-                           ? formatCurrency(Math.max(0, Number(item.totalAmount ?? item.subtotal ?? 0) - Number(item.pphAmount ?? 0)))
+                         {Number(item.pph) > 0
+                           ? formatCurrency(Math.max(0, Number(item.gross) - Number(item.pph)))
                            : "—"}
                        </td>
                       <td className="p-2.5 whitespace-nowrap font-mono text-[10px] text-muted-foreground">{item.orderNumber ?? "-"}</td>
@@ -1572,11 +1586,11 @@ function InvoiceDetail({ invoiceId, onClose }: { invoiceId: number; onClose: () 
                 <tfoot>
                   <tr className="border-t bg-muted/30">
                      <td colSpan={6} className="p-2.5 text-xs font-semibold text-muted-foreground">{items.length} sesi</td>
-                    <td className="p-2.5 text-right text-xs font-semibold">{formatCurrency(items.reduce((s: number, i: any) => s + Math.round((i.subtotal ?? 0) / 1.11), 0))}</td>
-                    <td className="p-2.5 text-right text-xs text-muted-foreground">{formatCurrency(items.reduce((s: number, i: any) => s + Math.round(Math.round(Math.round((i.subtotal ?? 0) / 1.11) * 11 / 12) * 0.12), 0))}</td>
-                     <td className="p-2.5 text-right text-xs font-bold text-primary">{formatCurrency(items.reduce((s: number, i: any) => s + Number(i.totalAmount ?? i.subtotal ?? 0), 0))}</td>
-                     <td className="p-2.5 text-right text-xs text-orange-700">{formatCurrency(items.reduce((s: number, i: any) => s + Number(i.pphAmount ?? 0), 0))}</td>
-                     <td className="p-2.5 text-right text-xs font-bold text-green-700">{formatCurrency(items.reduce((s: number, i: any) => s + Math.max(0, Number(i.totalAmount ?? i.subtotal ?? 0) - Number(i.pphAmount ?? 0)), 0))}</td>
+                    <td className="p-2.5 text-right text-xs font-semibold">{formatCurrency(model.usageTotal.dpp)}</td>
+                    <td className="p-2.5 text-right text-xs font-semibold">{formatCurrency(model.usageTotal.dppNilaiLain)}</td><td className="p-2.5 text-right text-xs text-muted-foreground">{formatCurrency(model.usageTotal.ppn)}</td>
+                     <td className="p-2.5 text-right text-xs font-bold text-primary">{formatCurrency(model.usageTotal.gross)}</td>
+                     <td className="p-2.5 text-right text-xs text-orange-700">{formatCurrency(model.usageTotal.pph)}</td>
+                     <td className="p-2.5 text-right text-xs font-bold text-green-700">{formatCurrency(model.usageTotal.net)}</td>
                     <td />
                   </tr>
                 </tfoot>
@@ -1585,27 +1599,33 @@ function InvoiceDetail({ invoiceId, onClose }: { invoiceId: number; onClose: () 
           )}
         </div>
 
+        {model.charges.length > 0 && <div className="space-y-2">
+          <h4 className="font-semibold text-sm">Biaya Tambahan</h4>
+          <div className="overflow-x-auto rounded-lg border">
+            <table className="w-full text-xs">
+              <thead className="bg-muted/60"><tr>{["Deskripsi","No. Booking","Qty","Harga satuan","DPP","DPP Nilai Lain","PPN","Total","PPh","Net"].map(label => <th key={label} className="p-2 whitespace-nowrap text-left">{label}</th>)}</tr></thead>
+              <tbody>{model.charges.map((row, idx) => { const c = describeInvoiceCharge(row.charge); return <tr key={idx} className="border-t">
+                <td className="p-2">{c.name}</td><td className="p-2">{row.orderNumber}</td><td className="p-2">{c.quantity}</td><td className="p-2">{c.unitPrice == null ? "—" : formatCurrency(c.unitPrice)}</td>
+                {[row.dpp,row.dppNilaiLain,row.ppn,row.gross,row.pph,row.net].map((amount,k) => <td key={k} className="p-2 text-right whitespace-nowrap">{formatCurrency(amount)}</td>)}</tr>; })}</tbody>
+              <tfoot className="bg-muted/30"><tr><td colSpan={4} className="p-2 font-semibold">Subtotal biaya tambahan</td>{[model.chargeTotal.dpp,model.chargeTotal.dppNilaiLain,model.chargeTotal.ppn,model.chargeTotal.gross,model.chargeTotal.pph,model.chargeTotal.net].map((amount,k) => <td key={k} className="p-2 text-right font-semibold whitespace-nowrap">{formatCurrency(amount)}</td>)}</tr></tfoot>
+            </table>
+          </div>
+        </div>}
+        {model.hasRounding && <div className="text-xs text-muted-foreground">Penyesuaian pembulatan invoice: DPP {formatCurrency(model.adjustment.dpp)}, DPP Nilai Lain {formatCurrency(model.adjustment.dppNilaiLain)}, PPN {formatCurrency(model.adjustment.ppn)}, PPh {formatCurrency(model.adjustment.pph)}. Grand Total tidak berubah.</div>}
+        {model.warnings.map(w => <div key={w} className="text-xs text-amber-700" role="alert">{w}</div>)}
         {/* Totals */}
          {(() => {
-           const rowTax      = (i: any) => calculateInclusiveInvoiceTax(Number(i.subtotal ?? 0));
-           const rowDpp      = (i: any) => rowTax(i).dpp;
-           const rowDppNL    = (i: any) => rowTax(i).dppNilaiLain;
-           const rowPpn      = (i: any) => rowTax(i).ppnAmount;
-           const dpp         = invoice.dpp ?? items.reduce((s: number, i: any) => s + rowDpp(i), 0);
-           const dppNilaiLain = invoice.dppNilaiLain ?? items.reduce((s: number, i: any) => s + rowDppNL(i), 0);
-           const ppn         = invoice.ppnAmount ?? items.reduce((s: number, i: any) => s + rowPpn(i), 0);
-           const pph         = Number(invoice.pphAmount ?? items.reduce((s: number, i: any) => s + Number(i.pphAmount ?? 0), 0));
-           const pphRate     = Number(invoice.pphRate ?? 0);
-           const grand       = invoice.grandTotal ?? invoice.totalAmount ?? 0;
-           const net         = invoice.netAmount ?? Math.max(0, grand - pph);
+           const { dpp, dppNilaiLain, ppn, pph, gross: grand, net } = model.header;
+           const pphRate = Number(invoice.pphRate ?? 0);
           return (
             <div className="rounded-lg border overflow-hidden text-sm">
               <div className="bg-muted/30 px-4 py-2 text-xs font-semibold text-muted-foreground uppercase tracking-wide">Ringkasan Pajak</div>
               <div className="divide-y">
                 <div className="flex justify-between px-4 py-2.5">
                   <span className="text-muted-foreground">Subtotal Pemakaian</span>
-                  <span className="font-semibold">{formatCurrency(invoice.totalAmount)}</span>
+                  <span className="font-semibold">{formatCurrency(model.usageTotal.gross)}</span>
                 </div>
+                <div className="flex justify-between px-4 py-2.5"><span className="text-muted-foreground">Subtotal Biaya Tambahan</span><span className="font-semibold">{formatCurrency(model.chargeTotal.gross)}</span></div>
                 <div className="flex justify-between px-4 py-2.5 bg-muted/20">
                   <span className="text-muted-foreground">DPP</span>
                   <span className="font-semibold">{formatCurrency(dpp)}</span>
@@ -2094,7 +2114,7 @@ export default function AdminCompanyBilling() {
                             </div>
                           </td>
                           <td className="py-3 pr-4 text-muted-foreground">{label}</td>
-                          <td className="py-3 pr-4">{formatCurrency(Math.round((inv.totalAmount ?? 0) / 1.11))}</td>
+                          <td className="py-3 pr-4">{formatCurrency(Math.max(0, Math.round((inv.grandTotal ?? inv.totalAmount ?? 0) - (inv.ppnAmount ?? 0))))}</td>
                           <td className="py-3 pr-4 text-muted-foreground">{formatCurrency(inv.ppnAmount)}</td>
                           <td className="py-3 pr-4 text-orange-700">{Number(inv.pphAmount ?? 0) > 0 ? `- ${formatCurrency(inv.pphAmount)}` : "—"}</td>
                           <td className="py-3 pr-4 font-semibold">{formatCurrency(inv.grandTotal)}</td>
