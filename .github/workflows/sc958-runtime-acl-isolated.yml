@@ -1,0 +1,31 @@
+name: SC958 runtime ACL isolated
+on:
+  push:
+    branches: [audit/sc958-runtime-acl-20261228]
+permissions:
+  contents: read
+jobs:
+  acl-fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: disposable_fixture_only
+          POSTGRES_DB: sc958_acl_isolated
+        ports:
+          - 127.0.0.1:55447:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d sc958_acl_isolated"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run disposable ACL regression
+        env:
+          PGPASSWORD: disposable_fixture_only
+        run: |
+          set -euo pipefail
+          psql -X -h 127.0.0.1 -p 55447 -U postgres -d sc958_acl_isolated -v ON_ERROR_STOP=1 -f scripts/parity/sc958-runtime-acl-audit.test.sql
