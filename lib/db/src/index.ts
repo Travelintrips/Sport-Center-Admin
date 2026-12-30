@@ -59,6 +59,7 @@ console.info(
   `isDevUsingProdDb=${isDevUsingProdDb} | allowDevOnProd=${ALLOW_DEV_ON_PROD}`
 );
 
+const dedicatedReadOnly = process.env.SC_DEV_ADMIN_INGRESS_ONLY === "true";
 const useSsl = /supabase\.(co|com|in)/.test(connectionString);
 
 const configuredPoolMax = Number(process.env.DB_POOL_MAX);
@@ -71,7 +72,9 @@ const poolMax =
 
 export const pool = new Pool({
   connectionString,
-  ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+  ...(dedicatedReadOnly
+    ? { options: "-c default_transaction_read_only=on", ssl: { rejectUnauthorized: true } }
+    : useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
   // Semua aplikasi production berbagi project Supabase yang sama. Jangan biarkan
   // satu Hostinger process memakai default pg-pool=10 dan menghabiskan limit
   // Supavisor session pool saat rolling deploy.

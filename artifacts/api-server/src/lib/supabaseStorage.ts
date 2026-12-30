@@ -27,7 +27,10 @@ let SERVICE_KEY: string;
 export let storageProjectSource: string;
 export let isDevUsingProdStorage = false;
 
-if (IS_DEV) {
+if (process.env.SC_DEV_ADMIN_INGRESS_ONLY === "true" && IS_DEV) {
+  SERVICE_KEY = "";
+  storageProjectSource = "DISABLED_READ_ONLY_DEV_ADMIN";
+} else if (IS_DEV) {
   const devKey = process.env.SUPABASE_SERVICE_ROLE_KEY_DEV ?? "";
   if (devKey) {
     SERVICE_KEY = devKey;
@@ -122,6 +125,7 @@ export const bucketStatus: Record<string, { ok: boolean; checkedAt: string | nul
 let client: SupabaseClient | null = null;
 
 function getClient(): SupabaseClient {
+  if (process.env.SC_DEV_ADMIN_INGRESS_ONLY === "true") throw Error("DEV_ADMIN_STORAGE_DISABLED");
   if (isIsolatedPaymentEventE2E()) {
     const devRef = "xssrfshdrtdfupgqwfdw";
     const keyRef = getProjectRef(process.env.SUPABASE_SERVICE_ROLE_KEY_DEV ?? "");
@@ -152,6 +156,7 @@ function getClient(): SupabaseClient {
 }
 
 export function isStorageConfigured(): boolean {
+  if (process.env.SC_DEV_ADMIN_INGRESS_ONLY === "true") return false;
   const serviceKey =
     SERVICE_KEY ||
     (IS_DEV ? process.env.SUPABASE_SERVICE_ROLE_KEY_DEV : process.env.SUPABASE_SERVICE_ROLE_KEY) ||

@@ -55,3 +55,4 @@ Thumbs.db
 /attached_assets/wa-proof-*
 
 /artifacts/api-server/dev-staging-dist/
+/artifacts/api-server/dev-admin-read-only-dist/

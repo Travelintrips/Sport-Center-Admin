@@ -2,7 +2,7 @@ import {jest,describe,it,expect,beforeEach} from "@jest/globals";
 import crypto from "node:crypto";
 import {usersTable} from "../../../../lib/db/src/schema/users";
 const secret=process.env.SESSION_SECRET!;
-Object.assign(process.env,{NODE_ENV:"development",APP_ENV:"development",SC_DEV_ADMIN_INGRESS_ONLY:"true",SC_DEV_ADMIN_INGRESS_IDS:"101,102,103",SC_DEV_ADMIN_INGRESS_SESSION_SECRET:"synthetic-key-for-dev-admin-login-test-only",SC_DEV_ADMIN_INGRESS_GOOGLE_CLIENT_ID:"synthetic-dev-audience",SUPABASE_DATABASE_URL_DEV:"postgresql://qa:qa@127.0.0.1:1/qa"});
+Object.assign(process.env,{NODE_ENV:"development",APP_ENV:"development",SC_DEV_ADMIN_INGRESS_ONLY:"true",SC_DEV_ADMIN_INGRESS_IDS:"101,102,103",SC_DEV_ADMIN_INGRESS_SESSION_SECRET:"synthetic-key-for-dev-admin-login-test-only",SC_DEV_ADMIN_INGRESS_GOOGLE_CLIENT_ID:"synthetic-dev-audience",SC_DEV_ADMIN_INGRESS_PROXY_SECRET:"a".repeat(64),SC_DEV_ADMIN_INGRESS_GOOGLE_SUBJECTS:"101:synthetic-sub",SUPABASE_DATABASE_URL_DEV:"postgresql://qa:qa@127.0.0.1:1/qa"});
 type Row = {id:number;email:string;name:string;role:string;accountStatus:string;registrationSource:string;googleId:string|null;passwordHash:string};
 const admin:Row={id:101,email:"admin@example.invalid",name:"Synthetic",role:"admin",accountStatus:"active",registrationSource:"web",googleId:null,passwordHash:crypto.createHmac("sha256",secret).update("synthetic-password").digest("hex")};
 const mockLimit=jest.fn<()=>Promise<Row[]>>();
@@ -34,11 +34,23 @@ describe("actual DEV login handlers, synthetic DB and verified Google payload",(
    const r=await http.post("/auth/admin-login").send({email:admin.email,password:"synthetic-password"});
    expect(r.status).toBe(403);expect(r.body.token).toBeUndefined();expect(mutation).not.toHaveBeenCalled();
  });
- it("uses dedicated Google audience and allows existing verified-email admin without link",async()=>{
+ it("uses dedicated Google audience and explicitly bound subject without link",async()=>{
    mockLimit.mockResolvedValueOnce([]).mockResolvedValueOnce([admin]);
    const r=await http.post("/auth/admin-google").send({idToken:"synthetic-google-token"});
    expect(r.status).toBe(200);expect(verifyToken(r.body.token)?.userId).toBe(101);
    expect(verifyGoogle).toHaveBeenCalledWith({idToken:"synthetic-google-token",audience:"synthetic-dev-audience"});expect(mutation).not.toHaveBeenCalled();
+ });
+ it("rejects verified email alone when Google subject is not authorized",async()=>{
+   mockLimit.mockResolvedValue([admin]);
+   verifyGoogle.mockResolvedValue({getPayload:()=>({sub:"unapproved-sub",email:admin.email,email_verified:true})});
+   mockLimit.mockResolvedValueOnce([]);
+   const r=await http.post("/auth/admin-google").send({idToken:"synthetic-google-token"});
+   expect(r.status).toBe(403);expect(mutation).not.toHaveBeenCalled();
+ });
+ it("rejects ambiguous Google subject matches",async()=>{
+   mockLimit.mockResolvedValue([{...admin,googleId:"synthetic-sub"},{...admin,id:102,googleId:"synthetic-sub"}]);
+   const r=await http.post("/auth/admin-google").send({idToken:"synthetic-google-token"});
+   expect(r.status).toBe(403);expect(mutation).not.toHaveBeenCalled();
  });
  it.each([{id:104},{role:"customer",registrationSource:"admin_invitation",accountStatus:"pending_verification"},{role:"finance"},{accountStatus:"suspended"},{googleId:"other-sub"}])("rejects incompatible Google account scope %# without writing",async override=>{
    mockLimit.mockResolvedValueOnce([]).mockResolvedValueOnce([{...admin,...override}]);
