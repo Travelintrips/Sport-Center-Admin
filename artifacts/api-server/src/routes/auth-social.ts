@@ -11,6 +11,7 @@ import { getBaseUrl } from "../lib/appUrl";
 import { createPasswordResetLimiter, createPasswordResetToken, isValidResetPassword, matchesPasswordResetUser, verifyPasswordResetToken } from "../lib/passwordReset";
 import { getPasswordResetEmailConfig, sendPasswordResetEmail } from "../lib/passwordResetEmail";
 import { shouldAllowReadOnlyDevGoogleAdminLogin } from "../lib/adminGoogleReadOnlyFallback";
+import { devAdminIngressPolicy, isAllowedDevAdmin } from "../lib/devAdminIngressPolicy";
 
 const router = Router();
 
@@ -168,7 +169,7 @@ router.post("/auth/admin-google", async (req, res) => {
     }
     // Resolve the backend audience at request time. A missing Hostinger runtime
     // setting is a configuration fault, not an invalid credential.
-    const adminGoogleAudience = (process.env.GOOGLE_CLIENT_ID ?? "").trim();
+    const adminGoogleAudience = devAdminIngressPolicy?.googleAudience ?? (process.env.GOOGLE_CLIENT_ID ?? "").trim();
     if (!adminGoogleAudience) {
       req.log.error({ route: "admin-google", missingConfig: "GOOGLE_CLIENT_ID" }, "Google admin login runtime configuration missing");
       res.status(503).json({ error: "Login Google admin belum dikonfigurasi di server." });
@@ -198,6 +199,21 @@ router.post("/auth/admin-google", async (req, res) => {
       .where(eq(usersTable.googleId, payload.sub)).limit(1);
     if (user && user.email?.trim().toLowerCase() !== verifiedEmail) {
       res.status(403).json({ error: "Identitas Google tidak cocok dengan akun administrator." });
+      return;
+    }
+
+    if (devAdminIngressPolicy) {
+      // No invitation promotion or persistent identity link in dedicated DEV.
+      if (!user) {
+        const { account: existing, ambiguous } = await findVerifiedEmailAccount(verifiedEmail);
+        if (!ambiguous && existing && !existing.googleId) user = existing;
+      }
+      if (!user || !isAllowedDevAdmin(devAdminIngressPolicy, user)) {
+        res.status(403).json({error:"Akses administrator DEV ditolak."});
+        return;
+      }
+      const token = createToken(user.id, user.role, null);
+      res.json({token,user:{id:user.id,name:user.name,email:user.email,role:user.role,phone:user.phone,tenantId:null,createdAt:user.createdAt}});
       return;
     }
 

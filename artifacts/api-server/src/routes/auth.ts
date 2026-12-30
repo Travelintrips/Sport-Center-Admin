@@ -3,6 +3,7 @@ import { db, usersTable, bookingsTable, facilitiesTable } from "@workspace/db";
 import { eq, isNotNull, ilike, or } from "drizzle-orm";
 import { createToken, hashPassword, verifyPassword, authMiddleware } from "../lib/auth";
 import { withTransientDbRetry } from "../lib/dbRetry";
+import { devAdminIngressPolicy, isAllowedDevAdmin } from "../lib/devAdminIngressPolicy";
 
 async function generateCustomerCode(): Promise<string> {
   const rows = await db.select({ customerCode: usersTable.customerCode }).from(usersTable).where(isNotNull(usersTable.customerCode));
@@ -149,8 +150,12 @@ router.post("/auth/admin-login", async (req, res) => {
       res.status(401).json({ error: "Email atau password salah" });
       return;
     }
-    // Lazy migration: rehash with bcrypt if still on old HMAC scheme
-    if (legacy) {
+    if (devAdminIngressPolicy && !isAllowedDevAdmin(devAdminIngressPolicy, user)) {
+      res.status(403).json({error:"Akses administrator DEV ditolak."});
+      return;
+    }
+    // Never mutate an existing account on the dedicated read-only ingress.
+    if (legacy && !devAdminIngressPolicy) {
       const newHash = await hashPassword(password);
       await db.update(usersTable).set({ passwordHash: newHash }).where(eq(usersTable.id, user.id));
     }

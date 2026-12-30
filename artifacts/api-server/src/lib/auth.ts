@@ -4,6 +4,7 @@ import * as bcrypt from "bcryptjs";
 import { db, usersTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { isSessionCurrent } from "./roleAuthorization";
+import { devAdminIngressPolicy } from "./devAdminIngressPolicy";
 
 /**
  * requireEnv — reads a required env var and throws a safe startup error if missing.
@@ -25,9 +26,9 @@ const TOKEN_EXPIRY = 7 * 24 * 60 * 60 * 1000;
 const BCRYPT_ROUNDS = 12;
 
 export function createToken(userId: number, role: string, tenantId?: number | null): string {
-  const payload = { userId, role, tenantId: tenantId ?? null, exp: Date.now() + TOKEN_EXPIRY };
+  const payload = { userId, role, tenantId: tenantId ?? null, exp: Date.now() + TOKEN_EXPIRY, ...(devAdminIngressPolicy ? { aud: devAdminIngressPolicy.host } : {}) };
   const data = JSON.stringify(payload);
-  const hmac = crypto.createHmac("sha256", SECRET).update(data).digest("hex");
+  const hmac = crypto.createHmac("sha256", devAdminIngressPolicy?.sessionSecret ?? SECRET).update(data).digest("hex");
   return Buffer.from(data).toString("base64") + "." + hmac;
 }
 
@@ -36,10 +37,11 @@ export function verifyToken(token: string): { userId: number; role: string; tena
     const [dataB64, hmac] = token.split(".");
     if (!dataB64 || !hmac) return null;
     const data = Buffer.from(dataB64, "base64").toString("utf-8");
-    const expectedHmac = crypto.createHmac("sha256", SECRET).update(data).digest("hex");
+    const expectedHmac = crypto.createHmac("sha256", devAdminIngressPolicy?.sessionSecret ?? SECRET).update(data).digest("hex");
     if (hmac !== expectedHmac) return null;
     const payload = JSON.parse(data);
-    if (payload.exp < Date.now()) return null;
+    if (payload.exp < Date.now() || (devAdminIngressPolicy && !Number.isFinite(payload.exp))) return null;
+    if (devAdminIngressPolicy ? payload.aud !== devAdminIngressPolicy.host : payload.aud !== undefined) return null;
     return { userId: payload.userId, role: payload.role, tenantId: payload.tenantId ?? null };
   } catch {
     return null;

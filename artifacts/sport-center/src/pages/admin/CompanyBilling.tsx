@@ -124,11 +124,33 @@ interface DocTemplateSettings {
   prefixes: { invoice: string; kwitansi: string; spp: string; lampiran: string; berita_acara: string };
 }
 
+// Only the dedicated DEV hostname needs protected versions of these formerly
+// public reads. Never send a session to a configured cross-origin base URL.
+function isDedicatedDevBillingOrigin() {
+  return typeof window !== "undefined" && window.location.hostname === "sc-dev.travelintrips.co.id";
+}
+async function fetchBillingSetting(path: string, legacyUrl: string) {
+  if (!isDedicatedDevBillingOrigin()) return fetch(legacyUrl);
+  const token = getToken();
+  if (!token) throw new Error("Sesi administrator DEV diperlukan.");
+  const response = await fetch("/api/" + path, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+    redirect: "error",
+  });
+  if (!response.ok) throw new Error("Pengaturan invoice DEV tidak tersedia.");
+  return response;
+}
+
 async function loadDocTemplateSettings(): Promise<DocTemplateSettings> {
   const base = (import.meta as any).env?.VITE_API_BASE_URL ?? "/api";
   const [docRows, site] = await Promise.all([
-    fetch(`${base}/document-settings/public`).then(r => r.json()).catch(() => []),
-    fetch(`${base}/settings`).then(r => r.json()).catch(() => ({})),
+    isDedicatedDevBillingOrigin()
+      ? fetchBillingSetting("document-settings/public", "").then(r => r.json())
+      : fetch(`${base}/document-settings/public`).then(r => r.json()).catch(() => []),
+    isDedicatedDevBillingOrigin()
+      ? fetchBillingSetting("settings", "").then(r => r.json())
+      : fetch(`${base}/settings`).then(r => r.json()).catch(() => ({})),
   ]);
   const inv = docRows.find((r: any) => r.documentType === "invoice") ?? {};
   const gen = docRows.find((r: any) => r.documentType === "general") ?? {};
@@ -1117,12 +1139,12 @@ function InvoiceDetail({ invoiceId, onClose }: { invoiceId: number; onClose: () 
 
   const { data: siteSettings } = useQuery({
     queryKey: ["settings-public"],
-    queryFn: () => fetch("/api/settings").then(r => r.json()),
+    queryFn: () => fetchBillingSetting("settings", "/api/settings").then(r => r.json()),
   });
   const { data: invoiceSettings } = useQuery({
     queryKey: ["invoice-settings-public"],
     queryFn: async () => {
-      const res = await fetch("/api/invoice-settings/public");
+      const res = await fetchBillingSetting("invoice-settings/public", "/api/invoice-settings/public");
       if (!res.ok) return null;
       return res.json();
     },
