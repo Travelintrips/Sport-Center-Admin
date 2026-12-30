@@ -11,6 +11,7 @@ import { getBaseUrl } from "../lib/appUrl";
 import { createPasswordResetLimiter, createPasswordResetToken, isValidResetPassword, matchesPasswordResetUser, verifyPasswordResetToken } from "../lib/passwordReset";
 import { getPasswordResetEmailConfig, sendPasswordResetEmail } from "../lib/passwordResetEmail";
 import { shouldAllowReadOnlyDevGoogleAdminLogin } from "../lib/adminGoogleReadOnlyFallback";
+import { devAdminIngressPolicy, isAllowedDevAdmin } from "../lib/devAdminIngressPolicy";
 
 const router = Router();
 
@@ -168,7 +169,7 @@ router.post("/auth/admin-google", async (req, res) => {
     }
     // Resolve the backend audience at request time. A missing Hostinger runtime
     // setting is a configuration fault, not an invalid credential.
-    const adminGoogleAudience = (process.env.GOOGLE_CLIENT_ID ?? "").trim();
+    const adminGoogleAudience = devAdminIngressPolicy?.googleAudience ?? (process.env.GOOGLE_CLIENT_ID ?? "").trim();
     if (!adminGoogleAudience) {
       req.log.error({ route: "admin-google", missingConfig: "GOOGLE_CLIENT_ID" }, "Google admin login runtime configuration missing");
       res.status(503).json({ error: "Login Google admin belum dikonfigurasi di server." });
@@ -194,10 +195,40 @@ router.post("/auth/admin-google", async (req, res) => {
     // Accept only an explicitly pre-provisioned invitation after Google verifies
     // the email and subject. A normal Google sign-in can never elevate privileges.
     const verifiedEmail = payload.email.trim().toLowerCase();
-    let [user] = await db.select().from(usersTable)
-      .where(eq(usersTable.googleId, payload.sub)).limit(1);
+    const linked = await db.select().from(usersTable)
+      .where(eq(usersTable.googleId, payload.sub)).limit(devAdminIngressPolicy ? 2 : 1);
+    if (devAdminIngressPolicy && linked.length > 1) {
+      res.status(403).json({error:"Akses administrator DEV ditolak."});
+      return;
+    }
+    let [user] = linked;
     if (user && user.email?.trim().toLowerCase() !== verifiedEmail) {
       res.status(403).json({ error: "Identitas Google tidak cocok dengan akun administrator." });
+      return;
+    }
+
+    if (devAdminIngressPolicy) {
+      // No invitation promotion or persistent identity link in dedicated DEV.
+      if (!user) {
+        // Operator may explicitly bind an existing unlinked account to its
+        // independently verified immutable Google subject (no database write).
+        const id = devAdminIngressPolicy.googleSubjects.get(payload.sub);
+        if (id !== undefined) {
+          const rows = await db.select().from(usersTable).where(eq(usersTable.id,id)).limit(2);
+          const existing = rows[0];
+          if (rows.length === 1 && existing.id === id && !existing.googleId &&
+              existing.email?.trim().toLowerCase() === verifiedEmail) user=existing;
+        }
+      }
+      const configuredId = devAdminIngressPolicy.googleSubjects.get(payload.sub);
+      const configuredSubject = user && [...devAdminIngressPolicy.googleSubjects].find(([,id])=>id===user.id)?.[0];
+      if (!user || (configuredId !== undefined && configuredId !== user.id) ||
+          (configuredSubject && configuredSubject !== payload.sub) || !isAllowedDevAdmin(devAdminIngressPolicy, user)) {
+        res.status(403).json({error:"Akses administrator DEV ditolak."});
+        return;
+      }
+      const token = createToken(user.id, user.role, null);
+      res.json({token,user:{id:user.id,name:user.name,email:user.email,role:user.role,phone:user.phone,tenantId:null,createdAt:user.createdAt}});
       return;
     }
 

@@ -10,13 +10,16 @@ globalThis.require = createRequire(import.meta.url);
 
 const artifactDir = path.dirname(fileURLToPath(import.meta.url));
 const devStaging = process.argv.includes("--dev-staging");
+const devAdminReadOnly = process.argv.includes("--dev-admin-read-only");
+if (devStaging && devAdminReadOnly) throw Error("Only one dedicated build mode is allowed");
 
 async function buildAll() {
-  const distDir = path.resolve(artifactDir, devStaging ? "dev-staging-dist" : "dist");
+  const distDir = path.resolve(artifactDir, devAdminReadOnly ? "dev-admin-read-only-dist" : devStaging ? "dev-staging-dist" : "dist");
   await rm(distDir, { recursive: true, force: true });
 
-  await esbuild({
-    entryPoints: [path.resolve(artifactDir, devStaging ? "src/devStaging.ts" : "src/bootstrap.ts")],
+  const bundle = await esbuild({
+    metafile: devAdminReadOnly,
+    entryPoints: [path.resolve(artifactDir, devAdminReadOnly ? "src/devAdminReadOnly.ts" : devStaging ? "src/devStaging.ts" : "src/bootstrap.ts")],
     platform: "node",
     bundle: true,
     format: "esm",
@@ -138,12 +141,18 @@ globalThis.__dirname = __bannerPath.dirname(globalThis.__filename);
     },
   });
 
+  if (devAdminReadOnly) {
+    const forbidden = new Set(["app", "index", "bootstrap", "devStaging", "routes/index"].map(file => path.resolve(artifactDir,"src",file+".ts")));
+    if (!bundle.metafile || Object.keys(bundle.metafile.inputs).some(file => forbidden.has(path.resolve(file))))
+      throw Error("DEV_ADMIN_READ_ONLY_NORMAL_BOOTSTRAP_IMPORTED");
+  }
+
   // Artifact service metadata launches dist/index.mjs, while the application
   // entry point must be bootstrap.mjs so Secret Manager runs before modules
   // read production configuration. Keep a tiny compatibility launcher for
   // the registered artifact command and the explicit bootstrap artifact used
   // by the workspace deployment configuration.
-  await writeFile(path.join(distDir, "index.mjs"), devStaging
+  await writeFile(path.join(distDir, "index.mjs"), devAdminReadOnly ? 'import "./devAdminReadOnly.mjs";\n' : devStaging
     ? 'import "./devStaging.mjs";\n'
     : 'import "./bootstrap.mjs";\n');
 }

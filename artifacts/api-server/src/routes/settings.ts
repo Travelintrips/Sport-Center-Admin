@@ -2,6 +2,7 @@ import { Router } from "express";
 import { db, settingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { adminMiddleware, superAdminMiddleware } from "../lib/auth";
+import { devAdminIngressPolicy } from "../lib/devAdminIngressPolicy";
 import multer from "multer";
 import path from "path";
 import { randomUUID } from "crypto";
@@ -32,6 +33,7 @@ const upload = multer({
 async function getOrCreateSettings() {
   const [settings] = await db.select().from(settingsTable).limit(1);
   if (settings) return settings;
+  if (devAdminIngressPolicy) throw new Error("Read-only DEV settings are not provisioned");
   const [newSettings] = await db.insert(settingsTable).values({
     centerName: "PT Cahaya Sejati Teknologi",
     address: "Cabang Soekarno Hatta",

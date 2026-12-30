@@ -1,5 +1,9 @@
 
 import { discloseInvoicePphRounding } from "./invoicePphAllocation";
+import { buildCompanyInvoicePresentation } from "@workspace/api-zod/company-invoice-presentation";
+import { enrichCompanyInvoiceCharges } from "./companyInvoiceChargeDetails";
+import { renderCompanyInvoiceDetails } from "./companyInvoiceDocumentTable";
+import { calculateInclusiveInvoiceTax, calculateWithholdingTax } from "./tax";
 import {
   db,
   companyDocumentTemplatesTable,
@@ -118,37 +122,6 @@ function buildDefaultFooterHtml(vars: Record<string, string>): string {
 <div style="margin-top:24px;border-top:1px solid #e5e7eb;padding-top:12px;font-size:11px;color:#9ca3af;text-align:center;">
   Dokumen ini diterbitkan secara resmi oleh ${vars.companyDisplayName || "Sport Center Bandara Soekarno Hatta"}
 </div>`;
-}
-
-function buildInvoiceTableHtml(items: any[]): string {
-  const rows = items.map((item, i) => `
-    <tr style="background:${i % 2 === 0 ? "#fff" : "#fafafa"};">
-      <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">${i + 1}</td>
-      <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">${item.orderNumber || "-"}</td>
-      <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">${item.facilityName || "-"}</td>
-      <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">${item.bookingDate ? formatDate(item.bookingDate) : "-"}</td>
-      <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">${item.startTime || ""} – ${item.endTime || ""}</td>
-      <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;text-align:right;">${formatIDR(item.subtotal)}</td>
-      <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;text-align:right;">${formatIDR(item.taxAmount)}</td>
-      <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;text-align:right;">${formatIDR(item.totalAmount)}</td>
-    </tr>`).join("");
-
-  return `
-<table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:16px;">
-  <thead>
-    <tr style="background:#ea580c;color:#fff;">
-      <th style="padding:10px;text-align:left;">#</th>
-      <th style="padding:10px;text-align:left;">Order</th>
-      <th style="padding:10px;text-align:left;">Fasilitas</th>
-      <th style="padding:10px;text-align:left;">Tanggal</th>
-      <th style="padding:10px;text-align:left;">Jam</th>
-      <th style="padding:10px;text-align:right;">Subtotal</th>
-      <th style="padding:10px;text-align:right;">PPN</th>
-      <th style="padding:10px;text-align:right;">Total</th>
-    </tr>
-  </thead>
-  <tbody>${rows}</tbody>
-</table>`;
 }
 
 
@@ -304,15 +277,28 @@ export async function renderDocument(params: {
     }
 
     const docTitle = documentType === "invoice" ? "INVOICE" : documentType === "lampiran" ? "LAMPIRAN INVOICE" : "BERITA ACARA PEMBAYARAN";
-    const subtotal = Number(inv.totalAmount);
-    const grand = Number(inv.grandTotal);
-    const ppnCorp = Math.max(0, Number(inv.ppnAmount ?? 0));
-    const dppCorp = Math.max(0, grand - ppnCorp);
-    const dppNilaiLainCorp = ppnCorp > 0 ? Math.round(dppCorp * 11 / 12) : 0;
-    const grandAligned = grand;
+    const storedTotal = Number(inv.totalAmount ?? 0);
+    const storedGrand = Number(inv.grandTotal ?? storedTotal);
+    const storedPpn = Number(inv.ppnAmount ?? 0);
+    const additive = storedPpn > 0 && storedGrand > storedTotal &&
+      Math.abs(storedGrand - storedTotal - storedPpn) <= 1;
+    const fallback = calculateInclusiveInvoiceTax(storedTotal);
+    const grandAligned = additive ? fallback.grandTotal : storedGrand;
+    const ppnCorp = additive ? fallback.ppnAmount : Math.max(0, storedPpn);
+    const dppCorp = Math.max(0, grandAligned - ppnCorp);
+    const dppNilaiLainCorp = additive ? fallback.dppNilaiLain :
+      Number(inv.dppNilaiLain ?? 0) || (ppnCorp ? Math.round(dppCorp * 11 / 12) : 0);
+    const configuredRate = Math.max(0, Number(inv.pphRate ?? 0));
+    const pphEnabled = configuredRate > 0 || Number(inv.pphAmount ?? 0) > 0;
+    const pphRate = configuredRate || (pphEnabled ? 10 : 0);
+    const withholding = calculateWithholdingTax(grandAligned, dppCorp, pphEnabled, pphRate);
     const collectedByCustomer = inv.ppnCollectedByCustomer === true || inv.ppnTreatment === "collected_by_customer";
-
-    const itemsTable = buildInvoiceTableHtml(items);
+    const model = buildCompanyInvoicePresentation({
+      ...inv, grandTotal: grandAligned, dpp: dppCorp, dppNilaiLain: dppNilaiLainCorp, ppnAmount: ppnCorp,
+      pphAmount: withholding.amount, netAmount: withholding.netAmount,
+      items: await enrichCompanyInvoiceCharges(inv, items),
+    });
+    const itemsTable = renderCompanyInvoiceDetails(model);
     const roundingNotes = discloseInvoicePphRounding(
       items, Number(inv.pphRate ?? 0), Number(inv.pphAmount ?? 0),
     );
@@ -325,12 +311,12 @@ export async function renderDocument(params: {
         }. Total PPh dan neto mengikuti invoice; harga bruto booking tidak berubah.</div>`
       : "";
 
-    const corpTaxRows = dppCorp > 0 ? `
-          <tr><td style="padding:4px 16px;">Subtotal</td><td style="text-align:right;font-weight:600;">${formatIDR(subtotal)}</td></tr>
+    const corpTaxRows = `
+          <tr><td style="padding:4px 16px;">Subtotal Pemakaian</td><td style="text-align:right;font-weight:600;">${formatIDR(model.usageTotal.gross)}</td></tr>
+          <tr><td style="padding:4px 16px;">Subtotal Biaya Tambahan</td><td style="text-align:right;font-weight:600;">${formatIDR(model.chargeTotal.gross)}</td></tr>
           <tr><td style="padding:4px 16px;">DPP</td><td style="text-align:right;font-weight:600;">${formatIDR(dppCorp)}</td></tr>
-          <tr><td style="padding:4px 16px;color:#6b7280;font-size:12px;">DPP Nilai Lain <span style="font-weight:400;">(11/12 × DPP)</span></td><td style="text-align:right;color:#6b7280;font-size:12px;">${formatIDR(dppNilaiLainCorp)}</td></tr>
-           <tr><td style="padding:4px 16px;">PPN ${Number(inv.ppnRate ?? 0) || 11}%${collectedByCustomer ? " (dipungut customer)" : ""}</td><td style="text-align:right;font-weight:600;">${formatIDR(ppnCorp)}</td></tr>` : `
-          <tr><td style="padding:4px 16px;">Subtotal</td><td style="text-align:right;font-weight:600;">${formatIDR(subtotal)}</td></tr>`;
+          <tr><td style="padding:4px 16px;">DPP Nilai Lain (11/12 × DPP)</td><td style="text-align:right;">${formatIDR(dppNilaiLainCorp)}</td></tr>
+          <tr><td style="padding:4px 16px;">PPN ${ppnCorp ? "12%" : "0%"}${collectedByCustomer ? " (dipungut customer)" : ""}</td><td style="text-align:right;">${formatIDR(ppnCorp)}</td></tr>`;
 
     bodyContent = `
       ${kopHtml}
@@ -357,14 +343,14 @@ export async function renderDocument(params: {
             <td style="padding:8px 16px;font-weight:700;">GRAND TOTAL</td>
             <td style="padding:8px 16px;text-align:right;font-weight:900;font-size:15px;">${formatIDR(grandAligned)}</td>
           </tr>
-          ${Number(inv.pphAmount ?? 0) > 0 ? `
+          ${withholding.amount > 0 ? `
           <tr>
-            <td style="padding:6px 16px;">PPh dipotong ${Number(inv.pphRate ?? 0)}%</td>
-            <td style="padding:6px 16px;text-align:right;color:#b45309;">- ${formatIDR(inv.pphAmount)}</td>
+            <td style="padding:6px 16px;">PPh dipotong ${pphRate}%</td>
+            <td style="padding:6px 16px;text-align:right;color:#b45309;">- ${formatIDR(withholding.amount)}</td>
           </tr>
           <tr style="background:#fff7ed;">
             <td style="padding:8px 16px;font-weight:700;">NET DIBAYAR</td>
-            <td style="padding:8px 16px;text-align:right;font-weight:900;">${formatIDR(inv.netAmount)}</td>
+            <td style="padding:8px 16px;text-align:right;font-weight:900;">${formatIDR(withholding.netAmount)}</td>
           </tr>` : ""}
         </table>
       </div>

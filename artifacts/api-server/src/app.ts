@@ -13,7 +13,11 @@ import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "node:url";
 
+import { dedicatedDevAdminIngressGate } from "./lib/devAdminIngressGate";
+
 const app: Express = express();
+// Scope the new dedicated ingress before static content, CORS or API routes.
+if (dedicatedDevAdminIngressGate) app.use(dedicatedDevAdminIngressGate);
 
 const uploadsDir = path.resolve(process.cwd(), "uploads");
 if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });

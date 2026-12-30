@@ -3,6 +3,14 @@ import { loadSecretsFromGSM } from "./lib/secretLoader";
 
 type RequestHandler = (req: IncomingMessage, res: ServerResponse) => void;
 
+// The standard runtime performs migrations, provisioning and background work.
+// Dedicated read-only ingress requires its own verified runtime before activation.
+function rejectDedicatedIngressInStandardBootstrap() {
+  const value = process.env.SC_DEV_ADMIN_INGRESS_ONLY;
+  if (value && value !== "false") throw new Error("Dedicated DEV admin ingress is not supported by standard bootstrap");
+}
+rejectDedicatedIngressInStandardBootstrap();
+
 const rawPort = process.env.PORT?.trim() || "3000";
 const port = Number(rawPort);
 const host = process.env.HOST?.trim() || "0.0.0.0";
@@ -135,6 +143,7 @@ async function initializeAfterListen(): Promise<void> {
   // Import application modules only after Secret Manager has populated env.
   // This preserves the existing rule that database/storage clients must never
   // initialize from stale or arbitrary runtime values.
+  rejectDedicatedIngressInStandardBootstrap();
   const runtime = await import("./index");
 
   // Keep the bootstrap handler active until required runtime initialization

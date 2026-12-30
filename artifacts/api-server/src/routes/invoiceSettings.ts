@@ -2,6 +2,7 @@ import { Router } from "express";
 import { db, companyInvoiceSettingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { adminMiddleware } from "../lib/auth";
+import { devAdminIngressPolicy } from "../lib/devAdminIngressPolicy";
 import { logAudit, getClientInfo, getUserFromReq } from "../lib/auditLog";
 import multer from "multer";
 import { uploadFile, BUCKETS } from "../lib/storage";
@@ -21,6 +22,7 @@ const upload = multer({
 async function getOrCreate(): Promise<typeof companyInvoiceSettingsTable.$inferSelect> {
   const [existing] = await db.select().from(companyInvoiceSettingsTable).limit(1);
   if (existing) return existing;
+  if (devAdminIngressPolicy) throw new Error("Read-only DEV settings are not provisioned");
   const [created] = await db.insert(companyInvoiceSettingsTable).values({}).returning();
   return created;
 }
