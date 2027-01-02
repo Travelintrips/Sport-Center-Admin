@@ -4189,7 +4189,7 @@ type BookingPageData = {
     completed: number;
     cancelled: number;
   };
-  paymentPeriod?: { amount: number; count: number; mdr: number | null; net: number | null; incompleteCount: number | null };
+  paymentPeriod?: { amount: number; count: number; mdr: number | null; net: number | null; incompleteCount: number | null; pph: number | null; beforeDeductions: number | null };
   revenue: {
     total: number;
     lunas: number;
@@ -4398,6 +4398,8 @@ export default function AdminBookings() {
           amount: numberHeader("X-Payment-Period-Amount"),
           count: numberHeader("X-Payment-Period-Count"),
           mdr: optionalNumberHeader("X-Payment-Period-Mdr"),
+          pph: optionalNumberHeader("X-Payment-Period-Pph"),
+          beforeDeductions: optionalNumberHeader("X-Payment-Period-Before-Deductions"),
           net: optionalNumberHeader("X-Payment-Period-Net"),
           incompleteCount: optionalNumberHeader("X-Payment-Period-Incomplete-Count"),
         } : undefined,
@@ -5626,7 +5628,7 @@ export default function AdminBookings() {
                 </div>
                 <p className="mt-1 max-w-xl text-[11px] leading-relaxed text-emerald-800/80 dark:text-emerald-200/80">
                   {paidDateFrom || paidDateTo
-                    ? "Pembayaran terkonfirmasi pada rentang tanggal pembayaran WIB setelah MDR tercatat; bukan bukti settlement bank."
+                    ? "Pembayaran terkonfirmasi pada rentang tanggal pembayaran WIB setelah PPh perusahaan dan MDR QRIS tercatat; bukan bukti settlement bank."
                     : paymentFilter === "confirmed"
                       ? "Nilai booking dengan pembayaran lunas dan terkonfirmasi sesuai filter tanggal booking."
                       : "Total nilai seluruh booking sesuai filter, termasuk booking yang sudah lunas, belum lunas, dan masih menunggu pembayaran."}
@@ -5643,7 +5645,9 @@ export default function AdminBookings() {
             )}
             {(paidDateFrom || paidDateTo) && bookingPage?.paymentPeriod && (
               <div className="text-sm text-emerald-900 dark:text-emerald-200" data-testid="payment-period-mdr-breakdown">
-                <div>Bruto: <strong>{formatCurrency(bookingPage.paymentPeriod.amount)}</strong></div>
+                <div>Pembayaran sebelum potongan: <strong>{bookingPage.paymentPeriod.beforeDeductions == null ? "—" : formatCurrency(bookingPage.paymentPeriod.beforeDeductions)}</strong></div>
+                <div>PPh perusahaan tercatat: <strong>{bookingPage.paymentPeriod.pph == null ? "—" : formatCurrency(bookingPage.paymentPeriod.pph)}</strong></div>
+                <div>Pembayaran setelah PPh, sebelum MDR: <strong>{formatCurrency(bookingPage.paymentPeriod.amount)}</strong></div>
                 <div>MDR QRIS tercatat: <strong>{bookingPage.paymentPeriod.mdr == null ? "—" : formatCurrency(bookingPage.paymentPeriod.mdr)}</strong></div>
                 {bookingPage.paymentPeriod.incompleteCount !== 0 && (
                   <p className="mt-1 text-xs font-semibold text-amber-700 dark:text-amber-400">

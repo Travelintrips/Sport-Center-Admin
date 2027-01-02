@@ -25,9 +25,11 @@ describe("booking status update financial boundary", () => {
   });
 
   it("requires the canonical invoice settlement fields before treating a company booking as paid", () => {
-    expect(route).toContain("function isCompanyInvoicePaymentConfirmed(");
-    expect(route).toContain('invoice.status !== "paid"');
-    expect(route).toContain("paid >= due - 0.005 && remaining <= 0.005");
+    const receiptHelper = readFileSync(resolve(process.cwd(), "src/lib/bookingCsvQrisMdr.ts"), "utf8");
+    expect(route).toContain("isCompanyInvoicePaymentConfirmed");
+    expect(receiptHelper).toContain("function isCompanyInvoicePaymentConfirmed(");
+    expect(receiptHelper).toContain('invoice.status !== "paid"');
+    expect(receiptHelper).toContain("paid >= due - 0.005 && remaining <= 0.005");
     expect(route).toContain("companyInvoicePaymentConfirmed: isCompanyInvoicePaymentConfirmed(invoice)");
   });
 

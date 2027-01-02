@@ -2,7 +2,7 @@ import { Router } from "express";
 import { db, bookingsTable, facilitiesTable, paymentsTable, companyInvoicesTable, companyInvoiceItemsTable, gymMembershipsTable, expensesTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { adminMiddleware } from "../lib/auth";
-import { csvQrisReportColumns } from "../lib/bookingCsvQrisMdr";
+import { csvQrisReportColumns, confirmedCompanyInvoiceReceipt } from "../lib/bookingCsvQrisMdr";
 
 const router = Router();
 
@@ -236,13 +236,14 @@ router.get("/admin/bookings/export", adminMiddleware, async (req, res) => {
         if (id != null && !invoicedBookings.has(id)) invoicedBookings.set(id, b);
       }
       for (const invoice of invoices) {
-        if (invoice.status !== "paid") continue;
+        const invoiceReceiptAmount = confirmedCompanyInvoiceReceipt(invoice);
+        if (invoiceReceiptAmount === null) continue;
         const day = dateWib(invoice.paidAt);
         if (!day || (startDate && day < String(startDate)) || (endDate && day > String(endDate))) continue;
         const b = invoicedBookings.get(invoice.id);
         if (!b || b.payerType !== "company") continue;
         const fac = facilities.find((facility) => facility.id === b.facilityId);
-        const invoiceQrisCsv = csvQrisReportColumns([], invoice.grandTotal ?? invoice.totalAmount);
+        const invoiceQrisCsv = csvQrisReportColumns([], invoiceReceiptAmount);
         rows.push(csvRow([
           b.orderNumber, b.customerName, b.customerEmail, b.customerPhone,
           fac?.name ?? "", b.bookingDate, b.startTime, b.endTime, b.durationHours,
