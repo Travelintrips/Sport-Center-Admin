@@ -1,4 +1,4 @@
-import { text, serial, timestamp, integer, boolean, date, unique, primaryKey } from "drizzle-orm/pg-core";
+import { text, serial, timestamp, integer, boolean, date, unique, primaryKey, numeric } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 import { scSchema } from "./_schema";
@@ -20,6 +20,9 @@ export const paymentSettlementConfigsTable = scSchema.table(
     effectiveUntil: date("effective_until"),
     isActive: boolean("is_active").notNull().default(true),
     source: text("source").notNull().default("admin_config"),
+    mdrRate: numeric("mdr_rate", { precision: 12, scale: 8 }),
+    fixedProviderFee: numeric("fixed_provider_fee", { precision: 18, scale: 2 }),
+    ruleVersion: text("rule_version"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

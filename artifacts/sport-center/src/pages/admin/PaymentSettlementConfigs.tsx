@@ -18,7 +18,7 @@ const headers = () => ({ Authorization: `Bearer ${getToken()}`, "Content-Type": 
 type ConfigData = {
   companies: Array<{ id: number; code: string | null; name: string }>;
   bankAccounts: Array<{ id: number; company_id: number; bank_name: string; name: string; account_number: string; coa_id: number | null; is_active: boolean }>;
-  configs: Array<{ id: number; companyId: number; providerCode: string; bankAccountId: string; effectiveFrom: string; effectiveUntil: string | null; settlementDelayBusinessDays: number; source: string; isActive: boolean; status?: "active" | "scheduled" | "ended" | "inactive" }>;
+  configs: Array<{ id: number; companyId: number; providerCode: string; bankAccountId: string; effectiveFrom: string; effectiveUntil: string | null; settlementDelayBusinessDays: number; source: string; isActive: boolean; mdrRate?: string | null; fixedProviderFee?: string | null; ruleVersion?: string | null; status?: "active" | "scheduled" | "ended" | "inactive" }>;
 };
 
 type OverlapRule = {
@@ -47,7 +47,7 @@ export default function PaymentSettlementConfigs() {
   const queryClient = useQueryClient();
   const [companyId, setCompanyId] = useState("");
   const [accountForm, setAccountForm] = useState({ bankName: "Bank Mandiri", name: "Bank Mandiri CST", accountNumber: "", coaId: "" });
-  const [ruleForm, setRuleForm] = useState({ bankAccountId: "", effectiveFrom: new Date().toISOString().slice(0, 10), effectiveUntil: "", delay: "1" });
+  const [ruleForm, setRuleForm] = useState({ bankAccountId: "", effectiveFrom: new Date().toISOString().slice(0, 10), effectiveUntil: "", delay: "1", mdrPercent: "", fixedProviderFee: "", ruleVersion: "" });
   const [overlapRules, setOverlapRules] = useState<OverlapRule[] | null>(null);
   const [closingRule, setClosingRule] = useState<ConfigData["configs"][number] | null>(null);
   const [closeDate, setCloseDate] = useState("");
@@ -72,7 +72,7 @@ export default function PaymentSettlementConfigs() {
     onError: (error: Error) => toast({ title: "Gagal membuat rekening", description: error.message, variant: "destructive" }),
   });
   const createRule = useMutation({
-    mutationFn: ({ closeRuleIds = [] }: { closeRuleIds?: number[] } = {}) => request("/admin/payment-settlement-configs/rules", { method: "POST", body: JSON.stringify({ companyId: Number(companyId), bankAccountId: ruleForm.bankAccountId, effectiveFrom: ruleForm.effectiveFrom, effectiveUntil: ruleForm.effectiveUntil || null, settlementDelayBusinessDays: Number(ruleForm.delay), closeRuleIds }) }),
+    mutationFn: ({ closeRuleIds = [] }: { closeRuleIds?: number[] } = {}) => request("/admin/payment-settlement-configs/rules", { method: "POST", body: JSON.stringify({ companyId: Number(companyId), bankAccountId: ruleForm.bankAccountId, effectiveFrom: ruleForm.effectiveFrom, effectiveUntil: ruleForm.effectiveUntil || null, settlementDelayBusinessDays: Number(ruleForm.delay), mdrRate: ruleForm.mdrPercent.trim() === "" ? "" : (Number(ruleForm.mdrPercent) / 100).toFixed(8), fixedProviderFee: ruleForm.fixedProviderFee, ruleVersion: ruleForm.ruleVersion, closeRuleIds }) }),
     onSuccess: () => { toast({ title: "Rule QRIS Mandiri CST dibuat" }); setOverlapRules(null); queryClient.invalidateQueries({ queryKey: ["payment-settlement-configs"] }); },
     onError: (error: Error) => {
       if (error instanceof ApiRequestError && error.status === 409 && error.body.code === "SETTLEMENT_RULE_OVERLAP") {
@@ -203,7 +203,10 @@ export default function PaymentSettlementConfigs() {
                 </p>
                 <Label>Efektif sampai (opsional)</Label><Input type="date" value={ruleForm.effectiveUntil} onChange={(e) => setRuleForm({ ...ruleForm, effectiveUntil: e.target.value })} />
                 <Label>Delay settlement (hari kerja)</Label><Input type="number" min="0" value={ruleForm.delay} onChange={(e) => setRuleForm({ ...ruleForm, delay: e.target.value })} />
-                <Button disabled={!ruleForm.bankAccountId || createRule.isPending} onClick={() => createRule.mutate({})}><Plus size={16} className="mr-2" /> Buat rule `mandiri_direct`</Button>
+                <Label>MDR QRIS (%)</Label><Input type="number" min="0" max="100" step="0.000001" value={ruleForm.mdrPercent} onChange={(e) => setRuleForm({ ...ruleForm, mdrPercent: e.target.value })} />
+                <Label>Biaya tetap provider (Rp)</Label><Input type="number" min="0" step="0.01" value={ruleForm.fixedProviderFee} onChange={(e) => setRuleForm({ ...ruleForm, fixedProviderFee: e.target.value })} />
+                <Label>Versi rule yang disetujui</Label><Input maxLength={100} value={ruleForm.ruleVersion} onChange={(e) => setRuleForm({ ...ruleForm, ruleVersion: e.target.value })} />
+                <Button disabled={!ruleForm.bankAccountId || !ruleForm.mdrPercent.trim() || !ruleForm.fixedProviderFee.trim() || !ruleForm.ruleVersion.trim() || createRule.isPending} onClick={() => createRule.mutate({})}><Plus size={16} className="mr-2" /> Buat rule `mandiri_direct`</Button>
                 <div className="border-t pt-4 space-y-3">
                   <div>
                     <h3 className="font-medium">Rule tersimpan</h3>
@@ -221,6 +224,7 @@ export default function PaymentSettlementConfigs() {
                           <Badge variant={statusVariant[status]}>{statusLabel[status]}</Badge>
                         </div>
                         <div className="text-sm text-muted-foreground">Efektif: {formatRange(config)} · sumber {config.source}</div>
+                        <div className="text-sm text-muted-foreground">MDR: {config.mdrRate == null ? "Belum dikonfigurasi" : `${Number(config.mdrRate) * 100}%`} · Biaya tetap: {config.fixedProviderFee ?? "Belum dikonfigurasi"} · Versi: {config.ruleVersion ?? "Belum dikonfigurasi"}</div>
                         {config.isActive && (
                           <div className="flex flex-wrap gap-2 pt-1">
                             {!config.effectiveUntil && (

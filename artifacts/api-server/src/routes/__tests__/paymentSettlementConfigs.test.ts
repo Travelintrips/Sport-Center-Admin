@@ -10,6 +10,9 @@ type Config = {
   effectiveUntil: string | null;
   isActive: boolean;
   source: string;
+  mdrRate?: string | null;
+  fixedProviderFee?: string | null;
+  ruleVersion?: string | null;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -126,6 +129,9 @@ function makeTransaction() {
               effective_until: config.effectiveUntil,
               is_active: config.isActive,
               source: config.source,
+              mdr_rate: config.mdrRate,
+              fixed_provider_fee: config.fixedProviderFee,
+              rule_version: config.ruleVersion,
               created_at: config.createdAt,
               updated_at: config.updatedAt,
             })),
@@ -163,6 +169,9 @@ function makeTransaction() {
             effectiveUntil: values.effectiveUntil ?? null,
             isActive: values.isActive,
             source: values.source,
+            mdrRate: values.mdrRate,
+            fixedProviderFee: values.fixedProviderFee,
+            ruleVersion: values.ruleVersion,
             createdAt: new Date(),
             updatedAt: new Date(),
           };
@@ -299,6 +308,9 @@ function createRule(effectiveFrom: string, extra: Record<string, unknown> = {}) 
     bankAccountId: ACCOUNT_A,
     effectiveFrom,
     settlementDelayBusinessDays: 1,
+    mdrRate: "0.00700000",
+    fixedProviderFee: "0.00",
+    ruleVersion: "QA-MANDIRI-v1",
     ...extra,
   });
 }
@@ -306,6 +318,28 @@ function createRule(effectiveFrom: string, extra: Record<string, unknown> = {}) 
 beforeEach(resetState);
 
 describe("payment settlement rule periods", () => {
+  it("persists all approved financial metadata and audit in the same rule creation", async () => {
+    const response = await createRule(isoDate(20));
+    expect(response.status).toBe(201);
+    const terms = { mdrRate: "0.00700000", fixedProviderFee: "0.00", ruleVersion: "QA-MANDIRI-v1" };
+    expect(state.configs[0]).toMatchObject(terms);
+    expect(state.audits[0].after).toMatchObject(terms);
+  });
+
+  it.each([
+    { mdrRate: undefined },
+    { mdrRate: "1.01" },
+    { mdrRate: "-0.007" },
+    { fixedProviderFee: undefined },
+    { fixedProviderFee: "-1" },
+    { ruleVersion: "" },
+  ])("rejects incomplete or invalid financial metadata before writing: %j", async (invalid) => {
+    const response = await createRule(isoDate(20), invalid);
+    expect(response.status).toBe(400);
+    expect(state.configs).toHaveLength(0);
+    expect(state.audits).toHaveLength(0);
+  });
+
   it("allows adjacent periods and preserves both active rules without overlap", async () => {
     const firstStart = isoDate(10);
     const first = seedConfig({ effectiveFrom: firstStart, effectiveUntil: isoDate(19) });

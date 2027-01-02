@@ -600,6 +600,9 @@ CREATE TABLE IF NOT EXISTS sport_center.payment_settlement_configs (
   effective_until date,
   is_active boolean NOT NULL DEFAULT true,
   source text NOT NULL DEFAULT 'admin_config',
+  mdr_rate numeric(12,8),
+  fixed_provider_fee numeric(18,2),
+  rule_version text,
   created_at timestamptz NOT NULL DEFAULT NOW(),
   updated_at timestamptz NOT NULL DEFAULT NOW(),
   UNIQUE (company_id, provider_code, bank_account_id, effective_from)
