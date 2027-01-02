@@ -187,7 +187,7 @@ suite(
       INSERT INTO public.companies VALUES(5,'CST','TEST MERCHANT','TEST MERCHANT',true);
       INSERT INTO sport_center.sport_settings(bank_account,app_url) VALUES('TEST-ACCOUNT','https://isolated.invalid');
       INSERT INTO sport_center.facility_company_mappings(facility_id,company_id,effective_from) VALUES(6,5,'2026-01-01');
-      ALTER TABLE sport_center.payment_settlement_configs ADD COLUMN mdr_rate numeric DEFAULT 0, ADD COLUMN fixed_provider_fee numeric DEFAULT 0, ADD COLUMN fee_tax_rate numeric DEFAULT 0, ADD COLUMN rule_version text DEFAULT 'ISOLATED', ADD COLUMN calculation_method text DEFAULT 'percentage_of_gross';
+      ALTER TABLE sport_center.payment_settlement_configs ALTER COLUMN mdr_rate SET DEFAULT 0, ALTER COLUMN fixed_provider_fee SET DEFAULT 0, ADD COLUMN fee_tax_rate numeric DEFAULT 0, ALTER COLUMN rule_version SET DEFAULT 'ISOLATED', ADD COLUMN calculation_method text DEFAULT 'percentage_of_gross';
       INSERT INTO sport_center.payment_settlement_configs(company_id,provider_code,bank_account_id,effective_from) VALUES(5,'mandiri_direct','TEST-ACCOUNT','2026-01-01');
       CREATE TABLE sport_center.payment_business_calendar(calendar_date date,is_business_day boolean);
       CREATE SEQUENCE sport_center.booking_order_no_seq START WITH 9000;
