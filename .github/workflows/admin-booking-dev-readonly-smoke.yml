@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/admin-booking-dev-readonly-smoke.yml'
       - 'artifacts/api-server/src/routes/__tests__/adminBookingDevReadonlySmoke.test.ts'
+      - 'artifacts/api-server/scripts/cst-dev-connection.*'
       - 'artifacts/api-server/src/routes/bookings.ts'
       - 'artifacts/api-server/src/routes/waBookingsAdmin.ts'
       - 'artifacts/api-server/src/services/x904NonmemberDailyAccessWorker.ts'
@@ -48,6 +49,8 @@ jobs:
           test -n "$SESSION_SECRET"
       - run: pnpm install --frozen-lockfile
       - run: pnpm run typecheck:libs
+      - name: Verify DEV-only connection parser without network access
+        run: pnpm --filter @workspace/api-server exec node --test scripts/cst-dev-connection.test.mjs
       - name: Verify public HTTPS DEV staging access gate (external runner)
         shell: bash
         run: |

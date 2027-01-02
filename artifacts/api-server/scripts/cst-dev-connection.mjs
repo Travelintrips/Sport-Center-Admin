@@ -11,7 +11,7 @@ export const CST_DEV_PROJECT_REF = "xssrfshdrtdfupgqwfdw";
 export const CST_DEV_SHARED_POOLER_HOST = "aws-1-ap-southeast-2.pooler.supabase.com";
 const DEDICATED_HOST = `db.${CST_DEV_PROJECT_REF}.supabase.co`;
 
-export function normalizeCstDevTransactionPooler(raw) {
+export function normalizeCstDevTransactionPooler(raw, {ciRoleOnly = false} = {}) {
   let uri, passwordText, user;
   try {
     if (typeof raw !== "string" || /[\u0000-\u001F\u007F]/.test(raw)) throw new Error("INVALID");
@@ -26,10 +26,11 @@ export function normalizeCstDevTransactionPooler(raw) {
     throw new Error("CST_DEV_PASSWORD_PLACEHOLDER_NOT_REPLACED");
   }
   const validProtocol = ["postgresql:", "postgres:"].includes(uri.protocol);
+  const sharedUser = ciRoleOnly ? `sport_center_ci_login_1005.${CST_DEV_PROJECT_REF}` : `postgres.${CST_DEV_PROJECT_REF}`;
   const shared = uri.hostname === CST_DEV_SHARED_POOLER_HOST &&
-    user === `postgres.${CST_DEV_PROJECT_REF}` &&
+    user === sharedUser &&
     ["5432", "6543"].includes(uri.port);
-  const dedicated = uri.hostname === DEDICATED_HOST &&
+  const dedicated = !ciRoleOnly && uri.hostname === DEDICATED_HOST &&
     user === "postgres" && uri.port === "6543";
   if (!validProtocol || !uri.password || uri.pathname !== "/postgres" ||
       !(dedicated || shared) || uri.hash) {
@@ -44,7 +45,7 @@ export function normalizeCstDevTransactionPooler(raw) {
   }
   uri.search = "";
   uri.hostname = CST_DEV_SHARED_POOLER_HOST;
-  uri.username = `postgres.${CST_DEV_PROJECT_REF}`;
+  uri.username = sharedUser;
   uri.port = "6543";
   return { connectionString: uri.toString(), source: dedicated ? "dedicated" : "shared" };
 }
@@ -54,8 +55,8 @@ export function normalizeCstDevTransactionPooler(raw) {
 // Do not fall back to an untrusted certificate or disable hostname validation.
 const CST_DEV_CA_FINGERPRINT =
   "80:70:25:AD:50:D4:ED:21:9D:2C:9C:7D:29:9C:00:4F:82:4E:B0:0C:F7:F6:5A:FE:F6:07:D0:7B:72:E6:CA:FA";
-export function createCstDevTransactionPoolerClientConfig(raw) {
-  const {connectionString} = normalizeCstDevTransactionPooler(raw);
+export function createCstDevTransactionPoolerClientConfig(raw, options) {
+  const {connectionString} = normalizeCstDevTransactionPooler(raw, options);
   const ca = readFileSync(new URL("./supabase-root-ca-2021.crt",import.meta.url),"utf8");
   const certificate = new X509Certificate(ca);
   if (!certificate.ca || certificate.fingerprint256 !== CST_DEV_CA_FINGERPRINT ||
