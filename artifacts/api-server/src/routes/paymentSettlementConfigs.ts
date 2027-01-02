@@ -183,6 +183,17 @@ router.post("/admin/payment-settlement-configs/rules", adminMiddleware, async (r
     const effectiveUntil = req.body.effectiveUntil ? String(req.body.effectiveUntil).trim() : null;
     const delay = Number(req.body.settlementDelayBusinessDays ?? 1);
     const closeRuleIds = parseRuleIds(req.body.closeRuleIds ?? req.body.closeRuleId);
+    // New rules must carry complete, explicit financial provenance. No silent zero MDR
+    // or default rule version: the canonical payment mirror rejects incomplete rules.
+    const mdrRate = typeof req.body.mdrRate === "string" ? req.body.mdrRate.trim() : "";
+    const fixedProviderFee = typeof req.body.fixedProviderFee === "string" ? req.body.fixedProviderFee.trim() : "";
+    const ruleVersion = typeof req.body.ruleVersion === "string" ? req.body.ruleVersion.trim() : "";
+    if (!/^(?:0(?:\.\d{1,8})?|1(?:\.0{1,8})?)$/.test(mdrRate) ||
+        !/^\d{1,16}(?:\.\d{1,2})?$/.test(fixedProviderFee) ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(ruleVersion)) {
+      res.status(400).json({ error: "MDR, biaya tetap, dan versi rule wajib diisi dengan nilai yang valid" });
+      return;
+    }
     if (!bankAccountId || !isValidIsoDate(effectiveFrom) || (effectiveUntil != null && !isValidIsoDate(effectiveUntil)) || !Number.isInteger(delay) || delay < 0) {
       res.status(400).json({ error: "Rekening, tanggal efektif, dan delay settlement tidak valid" });
       return;
@@ -217,7 +228,7 @@ router.post("/admin/payment-settlement-configs/rules", adminMiddleware, async (r
       const overlappingResult = await tx.execute(sql`
         SELECT id, company_id, provider_code, bank_account_id,
                settlement_delay_business_days, effective_from::text,
-               effective_until::text, is_active, source, created_at, updated_at
+               effective_until::text, is_active, source, mdr_rate, fixed_provider_fee, rule_version, created_at, updated_at
           FROM sport_center.payment_settlement_configs
          WHERE company_id = ${companyId}
            AND provider_code = ${SETTLEMENT_PROVIDER}
@@ -305,6 +316,9 @@ router.post("/admin/payment-settlement-configs/rules", adminMiddleware, async (r
             effectiveUntil,
             isActive: true,
             source: "OWNER_APPROVED",
+            mdrRate,
+            fixedProviderFee,
+            ruleVersion,
             updatedAt: new Date(),
           })
           .where(eq(paymentSettlementConfigsTable.id, Number(revisionRule.id)))
@@ -322,6 +336,9 @@ router.post("/admin/payment-settlement-configs/rules", adminMiddleware, async (r
             effectiveUntil,
             isActive: true,
             source: "OWNER_APPROVED",
+            mdrRate,
+            fixedProviderFee,
+            ruleVersion,
           })
           .returning();
         config = created as Record<string, unknown>;
