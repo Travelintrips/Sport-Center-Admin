@@ -52,9 +52,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --connect-timeout 8 --max-time 20 https://dev.cstlogistic.co.id:8443/)
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --connect-timeout 8 --max-time 20 https://sc-dev.travelintrips.co.id/admin/dashboard)
           if [ "$status" != "401" ]; then
             echo "::error::Sport Center DEV HTTPS staging unavailable or unauthenticated ($status)"
+            exit 1
+          fi
+          # The dedicated DEV host uses the existing public TLS port. Its API
+          # must remain inaccessible without the staging session, and the
+          # original DEV HTTPS service must still be reachable.
+          api_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --connect-timeout 8 --max-time 20 https://sc-dev.travelintrips.co.id/api/bookings)
+          if [ "$api_status" != "404" ]; then
+            echo "::error::Sport Center DEV unauthenticated API ingress is not fail-closed ($api_status)"
             exit 1
           fi
           curl --fail --silent --show-error --output /dev/null --connect-timeout 8 --max-time 20 https://dev.cstlogistic.co.id/
