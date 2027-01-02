@@ -107,3 +107,62 @@ export function csvQrisReportColumns(
     : Math.round((total - m.recordedMdr) * 100) / 100;
   return [rule, m.recordedMdr ?? "", netPrice, m.count, m.gross, m.settlement];
 }
+
+/** Aggregate the same recorded-MDR columns used by the payment-date CSV.
+ * Each input is already a unique confirmed receipt. Invoice receipts use an
+ * empty payment array, as in the CSV. Unknown fees are never estimated.
+ */
+export function summarizeBookingPaymentPeriod(
+  receipts: readonly { amount: number; payments: readonly CsvQrisPayment[]; invoicePph?: number | string | null }[],
+) {
+  let gross = 0;
+  let mdr = 0;
+  let net = 0;
+  let incompleteCount = 0;
+  let pph = 0;
+  let pphIncomplete = false;
+  for (const receipt of receipts) {
+    if (receipt.invoicePph !== undefined) {
+      const recordedPph = toMoney(receipt.invoicePph);
+      if (recordedPph === null) pphIncomplete = true;
+      else pph += recordedPph;
+    }
+    const [, fee, price] = csvQrisReportColumns(receipt.payments, receipt.amount);
+    gross += receipt.amount;
+    if (typeof fee === "number") mdr += fee;
+    if (typeof price === "number") net += price;
+    else incompleteCount++;
+  }
+  return { gross: Math.round(gross * 100) / 100,
+    recordedMdr: Math.round(mdr * 100) / 100,
+    net: Math.round(net * 100) / 100,
+    incompleteCount,
+    recordedPph: pphIncomplete ? null : Math.round(pph * 100) / 100,
+    beforeDeductions: pphIncomplete ? null : Math.round((gross + pph) * 100) / 100 };
+}
+
+// An uploaded proof or a legacy paid badge is not a verified settlement.
+// Company invoices have one canonical receipt at invoice level, not one payment per booking.
+export function isCompanyInvoicePaymentConfirmed(invoice: {
+  status?: string | null;
+  legacyStatus?: string | null;
+  paidAt?: Date | string | null;
+  netAmount?: string | number | null;
+  grandTotal?: string | number | null;
+  totalAmount?: string | number | null;
+  paidAmount?: string | number | null;
+  remainingAmount?: string | number | null;
+} | null | undefined): boolean {
+  if (!invoice || invoice.status !== "paid" || invoice.legacyStatus !== "paid" || !invoice.paidAt) return false;
+  const due = Number(invoice.netAmount ?? invoice.grandTotal ?? invoice.totalAmount ?? 0);
+  const paid = Number(invoice.paidAmount ?? 0);
+  const remaining = Number(invoice.remainingAmount ?? due - paid);
+  return Number.isFinite(due) && due > 0 && Number.isFinite(paid) && Number.isFinite(remaining) && paid >= due - 0.005 && remaining <= 0.005;
+}
+
+/** Actual confirmed invoice receipt, already net of PPh. Never apply QRIS MDR
+ * or a second withholding deduction to this amount. */
+export function confirmedCompanyInvoiceReceipt(invoice: Parameters<typeof isCompanyInvoicePaymentConfirmed>[0]): number | null {
+  if (!isCompanyInvoicePaymentConfirmed(invoice) || !invoice) return null;
+  return Number(invoice.paidAmount);
+}

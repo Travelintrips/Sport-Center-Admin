@@ -13,6 +13,7 @@ import { broadcastAvailabilityChange } from "../lib/supabase";
 import { checkSlotAvailable, closeTimeToMinutes, getEffectiveCloseTime } from "../lib/availability";
 import { checkInBooking, completeBooking, hasBookingSessionEnded } from "../lib/bookingLifecycle";
 import { calculateEventDiscount } from "../lib/bookingPricing";
+import { summarizeBookingPaymentPeriod, isCompanyInvoicePaymentConfirmed, confirmedCompanyInvoiceReceipt, type CsvQrisPayment } from "../lib/bookingCsvQrisMdr";
 
 import {
   notifyBookingCreated,
@@ -52,25 +53,6 @@ import {
 
 const INACTIVE_STATUSES = ["cancelled", "expired", "rejected", "refunded"];
 const AP_MULTIGUNA_HOURLY_PRICE = 300000;
-
-// An uploaded proof or a legacy paid badge is not a verified settlement.
-// Company invoices have one canonical receipt at invoice level, not one payment per booking.
-function isCompanyInvoicePaymentConfirmed(invoice: {
-  status?: string | null;
-  legacyStatus?: string | null;
-  paidAt?: Date | string | null;
-  netAmount?: string | number | null;
-  grandTotal?: string | number | null;
-  totalAmount?: string | number | null;
-  paidAmount?: string | number | null;
-  remainingAmount?: string | number | null;
-} | null | undefined): boolean {
-  if (!invoice || invoice.status !== "paid" || invoice.legacyStatus !== "paid" || !invoice.paidAt) return false;
-  const due = Number(invoice.netAmount ?? invoice.grandTotal ?? invoice.totalAmount ?? 0);
-  const paid = Number(invoice.paidAmount ?? 0);
-  const remaining = Number(invoice.remainingAmount ?? due - paid);
-  return Number.isFinite(due) && due > 0 && paid >= due - 0.005 && remaining <= 0.005;
-}
 
 function taxSnapshotFields(taxCalc: Awaited<ReturnType<typeof resolveCustomerTax>>) {
   return {
@@ -1021,13 +1003,14 @@ router.get("/bookings", adminMiddleware, async (req, res) => {
       // Company invoice settlement is one canonical payment at invoice level.
       // Expose a read-only synthetic representation per booking for display,
       // without inserting duplicate booking-level payment rows.
-      const companyInvoicePayment = invoice && isCompanyInvoicePaymentConfirmed(invoice)
+      const invoiceReceiptAmount = confirmedCompanyInvoiceReceipt(invoice);
+      const companyInvoicePayment = invoice && invoiceReceiptAmount !== null
         ? {
             id: -invoice.id,
             bookingId: b.id,
             // The invoice is the only payment at this level. Never expose the
             // individual invoice item/session amount as the paid payment.
-            amount: Number(invoice.netAmount ?? invoice.grandTotal ?? invoice.totalAmount ?? 0),
+            amount: invoiceReceiptAmount,
             proofUrl: invoice.paymentProofUrl,
             paymentMethod: invoice.paymentMethod,
             paymentProvider: "company_invoice",
@@ -1422,7 +1405,8 @@ router.get("/bookings", adminMiddleware, async (req, res) => {
           timeZone: "Asia/Jakarta", year: "numeric", month: "2-digit", day: "2-digit",
         }).format(date);
       };
-      const confirmedPaymentAmounts = new Map<string, number>();
+      const confirmedPaymentAmounts = new Map<string, { amount: number; payments: CsvQrisPayment[]; invoicePph?: number | string | null }>();
+      const rawPaymentsById = new Map(allPayments.map(payment => [payment.id, payment]));
       for (const booking of filteredResult) {
         const candidates = [
           ...(Array.isArray(booking.payments) ? booking.payments : []),
@@ -1438,17 +1422,30 @@ router.get("/bookings", adminMiddleware, async (req, res) => {
             ? receipt.sourceMembershipPaymentId : null;
           const isInvoiceReceipt = "isCompanyInvoicePayment" in receipt &&
             receipt.isCompanyInvoicePayment === true;
+          // Corporate cash is represented only by its canonical confirmed invoice.
+          if (booking.payerType === "company" && !isInvoiceReceipt) continue;
           const key = linkedMembershipId != null ? `membership:${linkedMembershipId}` :
             isInvoiceReceipt ? `invoice:${Math.abs(Number(receipt.id))}` :
             `payment:${receipt.id}`;
           if (!confirmedPaymentAmounts.has(key)) {
-            confirmedPaymentAmounts.set(key, Math.max(0, Number(receipt.amount ?? 0)));
+            // Use the stored payment method/MDR, not the UI display label or expected tariff.
+            confirmedPaymentAmounts.set(key, {
+              amount: Math.max(0, Number(receipt.amount ?? 0)),
+              payments: isInvoiceReceipt ? [] : [rawPaymentsById.get(Number(receipt.id)) ?? receipt],
+              invoicePph: isInvoiceReceipt ? (companyInvoiceById.get(Math.abs(Number(receipt.id)))?.pphAmount ?? null) : undefined,
+            });
           }
         }
       }
       if (paymentRangeActive) {
-        res.setHeader("X-Payment-Period-Amount",
-          String([...confirmedPaymentAmounts.values()].reduce((sum, amount) => sum + amount, 0)));
+        const period = summarizeBookingPaymentPeriod([...confirmedPaymentAmounts.values()]);
+        // Retain the existing gross header for backwards-compatible consumers.
+        res.setHeader("X-Payment-Period-Amount", String(period.gross));
+        res.setHeader("X-Payment-Period-Mdr", String(period.recordedMdr));
+        if (period.recordedPph !== null) res.setHeader("X-Payment-Period-Pph", String(period.recordedPph));
+        if (period.beforeDeductions !== null) res.setHeader("X-Payment-Period-Before-Deductions", String(period.beforeDeductions));
+        res.setHeader("X-Payment-Period-Net", String(period.net));
+        res.setHeader("X-Payment-Period-Incomplete-Count", String(period.incompleteCount));
         res.setHeader("X-Payment-Period-Count", String(confirmedPaymentAmounts.size));
       }
 

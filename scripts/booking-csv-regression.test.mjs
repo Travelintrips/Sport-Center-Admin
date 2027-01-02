@@ -28,7 +28,8 @@ test("group booking total is metadata, never booked as paid receipt", () => {
   assert.ok(route.includes("csvQrisReportColumns([p], p.amount)"));
 });
 test("corporate invoice emits one paid invoice receipt, not one receipt per item", () => {
-  assert.match(route, /invoice\.status !== "paid"/);
+  assert.match(route, /confirmedCompanyInvoiceReceipt\(invoice\)/);
+  assert.match(route, /if \(invoiceReceiptAmount === null\) continue/);
   assert.match(route, /invoicedBookings\.has\(id\)/);
   assert.match(route, /companyInvoiceItemsTable/);
 });
@@ -43,7 +44,7 @@ test("CSV places rule, recorded MDR and net Total Price immediately after Durati
   }
   assert.ok(route.includes("csvQrisReportColumns([p], p.amount)"));
   assert.ok(route.includes("csvQrisReportColumns(confirmedPaymentsByBooking.get(b.id) ?? [], b.totalPrice)"));
-  assert.ok(route.includes("csvQrisReportColumns([], invoice.grandTotal ?? invoice.totalAmount)"));
+  assert.ok(route.includes("csvQrisReportColumns([], invoiceReceiptAmount)"));
   assert.ok(route.includes("...qrisCsv.slice(0, 3), b.status"));
   assert.ok(route.includes("...bookingQrisCsv.slice(0, 3), b.status"));
   assert.ok(route.includes('p.paymentMethod ?? "", ...qrisCsv.slice(3)'));

@@ -71,3 +71,16 @@ test("raw and encoded control characters in credentials fail before network acce
     assert.throws(()=>normalizeCstDevTransactionPooler(shared.replace(secret,"a"+bad+"b")),/CST_DEV_DSN_INVALID/);
   }
 });
+
+test("explicit CI-only mode retains the exact least-privilege role and rejects postgres", () => {
+  const ci = shared.replace("postgres.", "sport_center_ci_login_1005.");
+  const config = createCstDevTransactionPoolerClientConfig(ci, {ciRoleOnly:true});
+  assert.equal(new URL(config.connectionString).username, "sport_center_ci_login_1005."+CST_DEV_PROJECT_REF);
+  assert.equal(new URL(config.connectionString).port, "6543");
+  assert.equal(config.ssl.rejectUnauthorized,true);
+  assert.throws(()=>normalizeCstDevTransactionPooler(ci), /SCOPE_OR_FORMAT_DENIED/);
+  for(const invalid of [shared,dedicated,ci.replace("sport_center_ci_login_1005","sport_center_app"),ci.replace(CST_DEV_PROJECT_REF,"nzdweipzckfszczzqtuw")]) {
+    assert.throws(()=>normalizeCstDevTransactionPooler(invalid,{ciRoleOnly:true}),/SCOPE_OR_FORMAT_DENIED/);
+  }
+  assert.throws(()=>normalizeCstDevTransactionPooler(ci+"?user=postgres",{ciRoleOnly:true}),/OPTIONS_DENIED/);
+});
