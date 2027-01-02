@@ -4189,7 +4189,7 @@ type BookingPageData = {
     completed: number;
     cancelled: number;
   };
-  paymentPeriod?: { amount: number; count: number };
+  paymentPeriod?: { amount: number; count: number; mdr: number | null; net: number | null; incompleteCount: number | null };
   revenue: {
     total: number;
     lunas: number;
@@ -4371,6 +4371,13 @@ export default function AdminBookings() {
         return Number.isFinite(value) ? value : fallback;
       };
 
+      const optionalNumberHeader = (name: string): number | null => {
+        const raw = response.headers.get(name);
+        if (raw == null || raw.trim() === "") return null;
+        const value = Number(raw);
+        return Number.isFinite(value) ? value : null;
+      };
+
       return {
         items: Array.isArray(items) ? items : [],
         totalRows: numberHeader("X-Total-Count"),
@@ -4390,6 +4397,9 @@ export default function AdminBookings() {
         paymentPeriod: paidDateFrom || paidDateTo ? {
           amount: numberHeader("X-Payment-Period-Amount"),
           count: numberHeader("X-Payment-Period-Count"),
+          mdr: optionalNumberHeader("X-Payment-Period-Mdr"),
+          net: optionalNumberHeader("X-Payment-Period-Net"),
+          incompleteCount: optionalNumberHeader("X-Payment-Period-Incomplete-Count"),
         } : undefined,
         revenue: {
           total: numberHeader("X-Revenue-Total"),
@@ -5604,15 +5614,19 @@ export default function AdminBookings() {
               <div>
                 <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 uppercase tracking-wide">
                   {paidDateFrom || paidDateTo
-                    ? "Total Pembayaran Diterima"
+                    ? "Total Pembayaran Neto"
                     : paymentFilter === "confirmed" ? "Total Nilai Booking Lunas" : "Total Nilai Booking"} ({paidDateFrom || paidDateTo ? bookingPage?.paymentPeriod?.count ?? 0 : totalBookings} {paidDateFrom || paidDateTo ? "transaksi" : "booking"})
                 </div>
                 <div className="text-2xl font-black text-emerald-800 dark:text-emerald-300">
-                  {formatCurrency(paidDateFrom || paidDateTo ? bookingPage?.paymentPeriod?.amount ?? 0 : revenueStats.total)}
+                  {paidDateFrom || paidDateTo
+                    ? bookingPage?.paymentPeriod?.net == null || bookingPage.paymentPeriod.incompleteCount !== 0
+                      ? "—"
+                      : formatCurrency(bookingPage.paymentPeriod.net)
+                    : formatCurrency(revenueStats.total)}
                 </div>
                 <p className="mt-1 max-w-xl text-[11px] leading-relaxed text-emerald-800/80 dark:text-emerald-200/80">
                   {paidDateFrom || paidDateTo
-                    ? "Total pembayaran yang dikonfirmasi pada rentang tanggal pembayaran WIB. Satu booking dapat memiliki beberapa transaksi pada tanggal berbeda; tidak termasuk settlement bank yang belum terbukti."
+                    ? "Pembayaran terkonfirmasi pada rentang tanggal pembayaran WIB setelah MDR tercatat; bukan bukti settlement bank."
                     : paymentFilter === "confirmed"
                       ? "Nilai booking dengan pembayaran lunas dan terkonfirmasi sesuai filter tanggal booking."
                       : "Total nilai seluruh booking sesuai filter, termasuk booking yang sudah lunas, belum lunas, dan masih menunggu pembayaran."}
@@ -5625,6 +5639,19 @@ export default function AdminBookings() {
                 <span className="font-semibold">Total nilai booking terkait: </span>
                 <span className="font-bold">{formatCurrency(revenueStats.total)}</span>
                 <span className="ml-1 text-xs">({totalBookings} booking; bukan total kas pada tanggal terpilih)</span>
+              </div>
+            )}
+            {(paidDateFrom || paidDateTo) && bookingPage?.paymentPeriod && (
+              <div className="text-sm text-emerald-900 dark:text-emerald-200" data-testid="payment-period-mdr-breakdown">
+                <div>Bruto: <strong>{formatCurrency(bookingPage.paymentPeriod.amount)}</strong></div>
+                <div>MDR QRIS tercatat: <strong>{bookingPage.paymentPeriod.mdr == null ? "—" : formatCurrency(bookingPage.paymentPeriod.mdr)}</strong></div>
+                {bookingPage.paymentPeriod.incompleteCount !== 0 && (
+                  <p className="mt-1 text-xs font-semibold text-amber-700 dark:text-amber-400">
+                    {bookingPage.paymentPeriod.incompleteCount == null
+                      ? "Rincian neto belum tersedia."
+                      : `${bookingPage.paymentPeriod.incompleteCount} transaksi belum memiliki nilai neto lengkap; total neto belum dapat dipastikan.`}
+                  </p>
+                )}
               </div>
             )}
             {/* Breakdown */}

@@ -13,6 +13,7 @@ import { broadcastAvailabilityChange } from "../lib/supabase";
 import { checkSlotAvailable, closeTimeToMinutes, getEffectiveCloseTime } from "../lib/availability";
 import { checkInBooking, completeBooking, hasBookingSessionEnded } from "../lib/bookingLifecycle";
 import { calculateEventDiscount } from "../lib/bookingPricing";
+import { summarizeBookingPaymentPeriod, type CsvQrisPayment } from "../lib/bookingCsvQrisMdr";
 
 import {
   notifyBookingCreated,
@@ -1422,7 +1423,8 @@ router.get("/bookings", adminMiddleware, async (req, res) => {
           timeZone: "Asia/Jakarta", year: "numeric", month: "2-digit", day: "2-digit",
         }).format(date);
       };
-      const confirmedPaymentAmounts = new Map<string, number>();
+      const confirmedPaymentAmounts = new Map<string, { amount: number; payments: CsvQrisPayment[] }>();
+      const rawPaymentsById = new Map(allPayments.map(payment => [payment.id, payment]));
       for (const booking of filteredResult) {
         const candidates = [
           ...(Array.isArray(booking.payments) ? booking.payments : []),
@@ -1442,13 +1444,21 @@ router.get("/bookings", adminMiddleware, async (req, res) => {
             isInvoiceReceipt ? `invoice:${Math.abs(Number(receipt.id))}` :
             `payment:${receipt.id}`;
           if (!confirmedPaymentAmounts.has(key)) {
-            confirmedPaymentAmounts.set(key, Math.max(0, Number(receipt.amount ?? 0)));
+            // Use the stored payment method/MDR, not the UI display label or expected tariff.
+            confirmedPaymentAmounts.set(key, {
+              amount: Math.max(0, Number(receipt.amount ?? 0)),
+              payments: isInvoiceReceipt ? [] : [rawPaymentsById.get(Number(receipt.id)) ?? receipt],
+            });
           }
         }
       }
       if (paymentRangeActive) {
-        res.setHeader("X-Payment-Period-Amount",
-          String([...confirmedPaymentAmounts.values()].reduce((sum, amount) => sum + amount, 0)));
+        const period = summarizeBookingPaymentPeriod([...confirmedPaymentAmounts.values()]);
+        // Retain the existing gross header for backwards-compatible consumers.
+        res.setHeader("X-Payment-Period-Amount", String(period.gross));
+        res.setHeader("X-Payment-Period-Mdr", String(period.recordedMdr));
+        res.setHeader("X-Payment-Period-Net", String(period.net));
+        res.setHeader("X-Payment-Period-Incomplete-Count", String(period.incompleteCount));
         res.setHeader("X-Payment-Period-Count", String(confirmedPaymentAmounts.size));
       }
 

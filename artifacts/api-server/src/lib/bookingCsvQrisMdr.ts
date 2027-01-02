@@ -107,3 +107,27 @@ export function csvQrisReportColumns(
     : Math.round((total - m.recordedMdr) * 100) / 100;
   return [rule, m.recordedMdr ?? "", netPrice, m.count, m.gross, m.settlement];
 }
+
+/** Aggregate the same recorded-MDR columns used by the payment-date CSV.
+ * Each input is already a unique confirmed receipt. Invoice receipts use an
+ * empty payment array, as in the CSV. Unknown fees are never estimated.
+ */
+export function summarizeBookingPaymentPeriod(
+  receipts: readonly { amount: number; payments: readonly CsvQrisPayment[] }[],
+) {
+  let gross = 0;
+  let mdr = 0;
+  let net = 0;
+  let incompleteCount = 0;
+  for (const receipt of receipts) {
+    const [, fee, price] = csvQrisReportColumns(receipt.payments, receipt.amount);
+    gross += receipt.amount;
+    if (typeof fee === "number") mdr += fee;
+    if (typeof price === "number") net += price;
+    else incompleteCount++;
+  }
+  return { gross: Math.round(gross * 100) / 100,
+    recordedMdr: Math.round(mdr * 100) / 100,
+    net: Math.round(net * 100) / 100,
+    incompleteCount };
+}

@@ -64,3 +64,36 @@ test("SC-1809: 200k QRIS recorded zero displays expected MDR 1,400 without chang
     mismatch: true, recordedMdr: 0,
   });
 });
+
+import { summarizeBookingPaymentPeriod, csvQrisReportColumns } from "../artifacts/api-server/src/lib/bookingCsvQrisMdr.ts";
+test("December payment-period regression: 36 synthetic receipts, recorded MDR exactly matches CSV", () => {
+  const amounts = [700000, ...Array(9).fill(300000), ...Array(4).fill(200000), 350000, 400000];
+  const receipts = [
+    ...amounts.map(amount => ({amount, payments: [{amount, paymentMethod: "qris", mdrAmount: amount * 0.007}]})),
+    ...[...Array(10).fill(30000), 100000].map(amount => ({amount, payments: [{amount, paymentMethod: "QRIS", mdrAmount: 0}]})),
+    ...[...Array(8).fill(1500000), 2254955].map(amount => ({amount, payments: []})),
+  ];
+  assert.equal(receipts.length, 36);
+  const sum = receipts.reduce((total, row) => total + Number(csvQrisReportColumns(row.payments, row.amount)[2]), 0);
+  assert.deepEqual(summarizeBookingPaymentPeriod(receipts), {
+    gross: 19604955, recordedMdr: 34650, net: 19570305, incompleteCount: 0,
+  });
+  assert.equal(sum, 19570305);
+});
+test("summary uses recorded MDR even for historical mismatch and flags missing MDR", () => {
+  assert.deepEqual(summarizeBookingPaymentPeriod([
+    {amount: 200000, payments: [{amount: 200000, paymentMethod: "QRIS", mdrAmount: 0}]},
+    {amount: 300000, payments: [{amount: 300000, paymentMethod: "QRIS", mdrAmount: null}]},
+    {amount: 100000, payments: []},
+  ]), {gross: 600000, recordedMdr: 0, net: 300000, incompleteCount: 1});
+});
+test("payment-period UI reads net/MDR headers without silently showing gross or zero when absent", () => {
+  const route = readFileSync("artifacts/api-server/src/routes/bookings.ts", "utf8");
+  const ui = readFileSync("artifacts/sport-center/src/pages/admin/Bookings.tsx", "utf8");
+  for (const header of ["X-Payment-Period-Net", "X-Payment-Period-Mdr", "X-Payment-Period-Incomplete-Count"]) {
+    assert.ok(route.includes(header));
+    assert.ok(ui.includes(header));
+  }
+  assert.ok(route.includes("summarizeBookingPaymentPeriod([...confirmedPaymentAmounts.values()])"));
+  assert.ok(ui.includes("bookingPage.paymentPeriod.incompleteCount !== 0"));
+});
